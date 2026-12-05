@@ -1,5 +1,6 @@
-import {pushRoutes,notifyPush} from './push';
-import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect, notifyBrowsers } from './realtime';
+import {pushRoutes} from './push';
+import { putMessage, taskRoutes, runGoalSchedules } from './tasks';
+import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect } from './realtime';
 import { receivingStatus, agentPresence, recordInboxCheck } from './receiving';
 import { agentMailbox } from './mailbox';
 import { avatarValue } from './avatar';
@@ -126,6 +127,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const store = new D1MessageStore(env.DB), method = request.method;
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
+  const taskResponse = await taskRoutes(request, env, path, p, ctx); if (taskResponse) return taskResponse;
   if(path==='/messages'&&method==='POST'||/^\/messages\/[^/]+\/ack$/.test(path)&&method==='POST')await checkReceiverFence(request,env,p);
   if (path === '/agents/presence' && method === 'GET') {
     if (p.kind === 'agent') fail(403, 'human_required', 'Use a signed-in workspace viewer.');
@@ -441,12 +443,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       threadId = direct ? `thr_dm_${(await hash([...members].sort().join(':'))).slice(0, 40)}` : id('thr');
       newThread = { title: direct ? (await findPrincipal(env, recipients[0])).name : 'New group', members, kind: direct ? 'direct' : 'group' };
     }
-    const result = await store.put({ id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
+    const result = await putMessage(env, ctx, url.origin, { id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
       idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions });
-    if (!result.replayed) await notifyAgents(env, recipients);
-    else await enqueueWakeWebhooks(env, recipients);
-    if (!result.replayed && env.NOTIFICATIONS) await notifyBrowsers(env, (await threadMembers(env,threadId)).map(member=>member.id));
-    if(!result.replayed){const job=notifyPush(env,recipients,threadId,url.origin).catch(()=>console.warn(JSON.stringify({code:'browser_push_deferred'})));if(ctx)ctx.waitUntil(job);else await job;}
     const direct=await directHints(env,result.message,recipients);
     return json({...result,...(direct.length?{direct}:{})}, result.replayed ? 200 : 201);
   }
@@ -512,6 +510,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
 }
 
 export default {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    await runGoalSchedules(env, ctx, controller.scheduledTime);
+  },
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();
     let response: Response;

@@ -27,3 +27,28 @@ export interface MessageStore {
   listThread(thread: string, cursor: number, limit: number): Promise<Page<Message>>;
   ack(id: string, principal: string): Promise<string | null>;
 }
+
+export type TaskStatus = 'waiting' | 'assigned' | 'in_progress' | 'in_review' | 'awaiting_approval' | 'paused' | 'done' | 'failed' | 'cancelled';
+export type GoalStatus = 'planning' | 'active' | 'done' | 'failed' | 'cancelled';
+export type ApprovalCategory = 'help' | 'deploy' | 'database' | 'cost' | 'external_send';
+export interface TaskSettings { id: number; pm_id: string | null; paused: number; daily_task_cap: number; updated_at: string }
+export interface Goal {
+  id: string; owner_id: string; text: string; status: GoalStatus; pm_id: string; thread_id: string;
+  created_at: string; updated_at: string; summary: string | null;
+}
+export interface Task {
+  id: string; seq: number; goal_id: string | null; creator_id: string; assignee_id: string; reviewer_id: string | null;
+  role: string | null; title: string; description: string; workspace: string | null; status: TaskStatus; prev_status: TaskStatus | null;
+  depends_on: string[]; attempt: number; version: number; result_summary: string | null; result_urls: string[];
+  last_report: string | null; created_at: string; updated_at: string; started_at: string | null; finished_at: string | null;
+}
+export interface Approval {
+  id: string; task_id: string; requester_id: string; category: ApprovalCategory; reason: string; detail: string | null;
+  status: 'pending' | 'approved' | 'rejected'; decided_by: string | null; decided_at: string | null; note: string | null; created_at: string;
+}
+export type TaskEventKind = 'created' | 'assigned' | 'started' | 'progress' | 'submitted' | 'review_approved' | 'changes_requested' | 'done' | 'failed' | 'blocked' | 'approved' | 'rejected' | 'cancelled' | 'paused' | 'resumed' | 'reassigned' | 'goal_created' | 'goal_planned' | 'goal_done' | 'goal_cancelled';
+export interface TaskEvent {
+  seq: number; task_id: string | null; goal_id: string | null; kind: TaskEventKind; actor_id: string; body: string;
+  data: Record<string, unknown>; created_at: string; owner_read_at: string | null;
+}
+export interface GoalSchedule { id: string; text: string; every_hours: number; next_run_at: string; enabled: number; created_at: string }
