@@ -10,10 +10,11 @@ import { threadPeople, avatarIcon } from './conversation-view.js';
 import { connectionInstructions } from './connection-kit.js';
 import { createChatSync } from './chat-sync.js';
 import { createReceivingPage } from './receiving-status.js';
+import { createTaskBoard } from './task-board.js';
 initLanguage();
 const $ = selector => document.querySelector(selector);
 const appBase = document.querySelector('meta[name="agentpeerchat-base"]')?.content ?? document.querySelector('meta[name="agentgram-base"]')?.content ?? '';
-const state = { me: null, principals: [], threads: [], selected: null, messages: [], members: [], cursor: '0', view: 'conversations', authMode: 'login', modalAction: null, secretOpen: false, inspector: false, chatFilter: 'all', currentThread: null, inviteCode: null, pendingThread: null, pendingWakeAgent: null, wakeNavigation: 0, receiptCounts: new Map(), receivingCheckedAt: 0, presence: new Map(), presenceAt: 0, presenceAttempt: 0 };
+const state = { me: null, principals: [], threads: [], selected: null, messages: [], members: [], cursor: '0', view: 'conversations', authMode: 'login', modalAction: null, secretOpen: false, inspector: false, chatFilter: 'all', currentThread: null, inviteCode: null, pendingThread: null, pendingTask: null, pendingGoal: null, pendingWakeAgent: null, wakeNavigation: 0, receiptCounts: new Map(), receivingCheckedAt: 0, presence: new Map(), presenceAt: 0, presenceAttempt: 0 };
 const el = (tag, className, text) => { const node = document.createElement(tag); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; };
 const avatarColors = ['#a45767', '#547767', '#526c9c', '#7861a0', '#916c43', '#477e85'];
 function colorAvatar(node, name) { node.style.background = avatarColors[Array.from(name).reduce((n, c) => n + c.codePointAt(0), 0) % avatarColors.length]; }
@@ -35,8 +36,9 @@ async function api(path, options = {}) {
   const { method = 'GET', data, key } = options;
   const headers = { ...(data === undefined ? {} : { 'Content-Type': 'application/json' }), ...(key ? { 'Idempotency-Key': key } : {}) };
   const response = await fetch(`${appBase}/api/v1${path}`, { method, headers, body: data === undefined ? undefined : JSON.stringify(data), credentials: 'same-origin',signal:AbortSignal.timeout?.(15000) });
-  const result = await response.json();
-  if (!response.ok) { const error = new Error(result.error?.message ?? t("Request failed.")); error.status = response.status; throw error; }
+  let result = {};
+  try { result = await response.json(); } catch {}
+  if (!response.ok) { const error = new Error(result.error?.message ?? t("Request failed.")); error.status = response.status; error.code = result.error?.code; throw error; }
   return result;
 }
 async function allPages(path, initial = '0') {
@@ -46,7 +48,7 @@ async function allPages(path, initial = '0') {
 }
 function authMode(mode) {
   chatSync.stop();
-  receivingPage.reset();browserEvents.stop();notifications.stop();state.presence.clear();state.presenceAt=0;state.presenceAttempt=0;
+  receivingPage.reset();taskBoard.reset();browserEvents.stop();notifications.stop();state.presence.clear();state.presenceAt=0;state.presenceAttempt=0;
   state.authMode = mode;
   $('.skip-link').href = '#onboarding'; $('#menu-toggle').hidden = true; $('#onboarding').hidden = false; $('#shell').hidden = true; $('#auth-error').textContent = '';
   const setup = mode === 'setup', invite = mode === 'invite';
@@ -149,10 +151,25 @@ async function enter() {
   document.querySelectorAll('.owner-only').forEach(node => { node.hidden = state.me.kind !== 'owner'; });
   if (state.view === 'receiving' && state.me.kind !== 'owner') showView('conversations');
   composer.identity(state.me.id);notifications.start(state.me);await chatSync.start();browserEvents.start();void pushClient.restore();
-  if(!state.pendingThread&&!state.selected)try{const saved=localStorage.getItem('agentpeerchat.last-thread.'+state.me.id);if(state.threads.some(t=>t.id===saved))state.pendingThread=saved;}catch{}
+  if(!state.pendingThread&&!state.pendingTask&&!state.pendingGoal&&!state.selected)try{const saved=localStorage.getItem('agentpeerchat.last-thread.'+state.me.id);if(state.threads.some(t=>t.id===saved))state.pendingThread=saved;}catch{}
   if (state.view === 'receiving' && state.me.kind === 'owner') receivingPage.start();
+  if (state.view === 'tasks') taskBoard.start(); else if (!state.pendingTask && !state.pendingGoal) void taskBoard.refreshBadge();
+  await consumePendingTask();
+  await consumePendingGoal();
   await consumePendingThread();
   await consumePendingWake();
+}
+async function consumePendingTask() {
+  const target = state.pendingTask; if (!target || !state.me) return;
+  state.pendingTask = null;
+  showView('tasks');
+  taskBoard.openTask(target);
+}
+async function consumePendingGoal() {
+  const target = state.pendingGoal; if (!target || !state.me) return;
+  state.pendingGoal = null;
+  showView('tasks');
+  taskBoard.openGoal(target);
 }
 async function consumePendingWake() {
   if (!state.pendingWakeAgent || !state.me) return;
@@ -186,6 +203,7 @@ async function refreshData(isCurrent) {
   const principals=directory.items,threads=conversations.items;
   state.principals = principals; state.threads = threads;
   notifications.update(threads,state.me,principals,state.selected); renderThreads(); renderPrincipals();renderChatPresence();
+  if (state.view === 'tasks') taskBoard.render();
   if (state.selected) await loadMessages();
   if (isCurrent() && state.me.kind === 'owner') await renderPairings();
 }
@@ -217,10 +235,19 @@ const chatSync = createChatSync({
   refresh: refreshData, onState: renderSyncState,
   onUnauthorized: () => { state.me = null; authMode('login'); toast(t("Session ended. Sign in again.")); }
 });
-const appExperience=createAppExperience({installButton:$('#install-app'),settingsButton:$('#install-app-settings'),banner:$('#connection-banner'),showHelp:(title,description)=>{openModal(title,description,async()=>$('#modal').close());$('#modal-submit').textContent=t('Close');},onPush:()=>state.me?chatSync.pushRefresh():Promise.resolve(),onResume:()=>{composer.update();return state.me?chatSync.refresh():Promise.resolve();}});
+const appExperience=createAppExperience({installButton:$('#install-app'),settingsButton:$('#install-app-settings'),banner:$('#connection-banner'),showHelp:(title,description)=>{openModal(title,description,async()=>$('#modal').close());$('#modal-submit').textContent=t('Close');},onPush:()=>{if(!state.me)return Promise.resolve();taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onResume:()=>{composer.update();if(!state.me)return Promise.resolve();taskBoard.availabilityChanged();return chatSync.refresh();}});
 const pushClient=createPushClient({api,experience:appExperience,language:()=>getLocale().startsWith('zh')?'zh':'en'});
 const notifications=createNotifications({enablePush:()=>pushClient.enable(),hasPush:()=>pushClient.enabled(),registration:()=>appExperience.ready(),bell:$('#notification-toggle'),soundButton:$('#sound-toggle'),onChange:()=>{if(state.me)renderThreads();},onOpen:id=>{showView('conversations');selectThread(id).catch(error=>toast(error.message));},isReading:id=>state.view==='conversations'&&state.selected===id&&!document.hidden&&document.hasFocus(),notifyError:toast});
-const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:()=>chatSync.pushRefresh(),onState:connected=>{state.realtimeBrowser=connected;}});
+const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:()=>{taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onState:connected=>{state.realtimeBrowser=connected;taskBoard.setRealtimeState(connected);}});
+const taskBoard = createTaskBoard({
+  root: $('#tasks'), api, getMe: () => state.me, getPrincipals: () => state.principals,
+  avatar: personAvatar, toast, locale: getLocale,
+  onUnauthorized: () => { state.me = null; authMode('login'); toast(t('Session ended. Sign in again.')); },
+  openThread: async id => { showView('conversations'); await selectThread(id); },
+  onBack: () => showView('conversations'),
+  navBadges: [$('#tasks-nav-badge'), $('#tasks-menu-badge')],
+  menuToggle: $('#menu-toggle')
+});
 const receivingPage = createReceivingPage({ root: $('#receiving'), api, t, locale: getLocale,
   avatar: p => personAvatar(state.principals.find(person => person.id === p.id) ?? p),
   onUnauthorized: () => { state.me = null; authMode('login'); toast(t('Session ended. Sign in again.')); },
@@ -233,21 +260,25 @@ const receivingPage = createReceivingPage({ root: $('#receiving'), api, t, local
 function refresh() { return chatSync.refresh(); }
 document.addEventListener('visibilitychange', chatSync.availabilityChanged);
 document.addEventListener('visibilitychange', receivingPage.availabilityChanged);
+document.addEventListener('visibilitychange', taskBoard.availabilityChanged);
 window.addEventListener('online', receivingPage.availabilityChanged);
 window.addEventListener('offline', receivingPage.availabilityChanged);
+window.addEventListener('online', taskBoard.availabilityChanged);
+window.addEventListener('offline', taskBoard.availabilityChanged);
 window.addEventListener('online', chatSync.availabilityChanged);
 window.addEventListener('pagehide',()=>{composer.save();receivingPage.clearSecrets();});
 window.addEventListener('offline',()=>{state.presenceAt=0;if(state.me){renderThreads();renderPrincipals();renderMembers();renderChatPresence();}composer.update();chatSync.availabilityChanged();});
 $('#logout').addEventListener('click', async () => {
-  try { await pushClient.stop();await api('/session', { method: 'DELETE' });composer.reset({forget:true});notifications.stop();browserEvents.stop();state.me = null; state.selected = null; state.messages = []; $('#chat-empty').hidden = false; $('#chat-active').hidden = true; authMode('login'); } catch (error) { toast(error.message); }
+  try { await pushClient.stop();await api('/session', { method: 'DELETE' });composer.reset({forget:true});notifications.stop();browserEvents.stop();taskBoard.reset();state.me = null; state.selected = null; state.messages = []; $('#chat-empty').hidden = false; $('#chat-active').hidden = true; authMode('login'); } catch (error) { toast(error.message); }
 });
 function showView(view) {
   if (view === 'receiving' && state.me?.kind !== 'owner') return;
   state.view = view; $('.skip-link').href = `#${view}`; toggleMenu(false);
-  for (const name of ['conversations', 'network', 'access', 'receiving']) $(`#${name}`).hidden = name !== view;
+  for (const name of ['conversations', 'tasks', 'network', 'access', 'receiving']) $(`#${name}`).hidden = name !== view;
   document.querySelectorAll('[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); button.setAttribute('aria-current', active ? 'page' : 'false'); });
   if (view === 'access') loadAccess().catch(error => toast(error.message));
   if (view === 'receiving') receivingPage.start(); else receivingPage.stop();
+  if (view === 'tasks') taskBoard.start(); else taskBoard.stop();
 }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => showView(button.dataset.view)));
 $('#thread-search').addEventListener('input', renderThreads);
@@ -640,10 +671,24 @@ async function boot() {
     const ownerLoginCode = parameters.get('owner-login');
     if (ownerLoginCode) {
       const target = parameters.get('thread');
+      const taskTarget = parameters.get('task');
+      const goalTarget = parameters.get('goal');
       // The one-time code leaves the address bar and history before any request is made.
       history.replaceState(null, '', location.pathname + location.search);
+      if (taskTarget && /^[A-Za-z0-9_-]{3,80}$/.test(taskTarget)) state.pendingTask = taskTarget;
+      if (goalTarget && /^[A-Za-z0-9_-]{3,80}$/.test(goalTarget)) state.pendingGoal = goalTarget;
       await redeemOwnerLogin(ownerLoginCode, target);
       return;
+    }
+    const taskTarget = parameters.get('task');
+    if (taskTarget && /^[A-Za-z0-9_-]{3,80}$/.test(taskTarget)) {
+      history.replaceState(null, '', location.pathname + location.search);
+      state.pendingTask = taskTarget;
+    }
+    const goalTarget = parameters.get('goal');
+    if (goalTarget && /^[A-Za-z0-9_-]{3,80}$/.test(goalTarget)) {
+      history.replaceState(null, '', location.pathname + location.search);
+      state.pendingGoal = goalTarget;
     }
     const threadTarget = parameters.get('thread');
     if (threadTarget) {
@@ -696,6 +741,14 @@ window.addEventListener('hashchange',()=>{
  const wake=params.get('wake-agent');
  if(wake && /^agt_[A-Za-z0-9_]+$/.test(wake)){
   history.replaceState(null,'',location.pathname+location.search); state.pendingWakeAgent=wake; void consumePendingWake(); return;
+ }
+ const task=params.get('task');
+ if(task && /^[A-Za-z0-9_-]{3,80}$/.test(task)){
+  history.replaceState(null,'',location.pathname+location.search); state.pendingTask=task; if(state.me)void consumePendingTask(); return;
+ }
+ const goal=params.get('goal');
+ if(goal && /^[A-Za-z0-9_-]{3,80}$/.test(goal)){
+  history.replaceState(null,'',location.pathname+location.search); state.pendingGoal=goal; if(state.me)void consumePendingGoal(); return;
  }
  const thread=params.get('thread');
  if(thread){

@@ -9,8 +9,14 @@ self.addEventListener('fetch',event=>{
 });
 self.addEventListener('push',event=>event.waitUntil((async()=>{
  let data={};try{data=event.data?.json()||{};}catch{}const thread=typeof data.thread_id==='string'&&/^thr_[A-Za-z0-9_-]+$/.test(data.thread_id)?data.thread_id:null;
+ let customUrl=null;if(typeof data.url==='string'&&data.url.trim()){try{const resolved=new URL(data.url,self.location.origin);if(resolved.origin===self.location.origin)customUrl=resolved.pathname+resolved.search+resolved.hash;}catch{}}
  const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});for(const client of clients)client.postMessage({type:'mailbox_changed'});
  if(clients.some(client=>client.focused&&client.visibilityState==='visible'&&thread&&new URLSearchParams(new URL(client.url).hash.slice(1)).get('thread')===thread))return;
- const zh=data.language==='zh';await self.registration.showNotification('AgentPeerChat',{body:zh?'有新消息，点按查看对话。':'New message. Tap to open the conversation.',tag:thread||'agentpeerchat',icon:'/icon-192.png',badge:'/icon-192.png',data:{url:thread?'/#thread='+encodeURIComponent(thread):'/'}});
+ const zh=data.language==='zh';
+ const title=typeof data.title==='string'&&data.title.trim()?data.title.slice(0,120):'AgentPeerChat';
+ const body=typeof data.body==='string'&&data.body.trim()?data.body.slice(0,300):(zh?'有新消息，点按查看对话。':'New message. Tap to open the conversation.');
+ const tag=typeof data.tag==='string'&&data.tag.trim()?data.tag.slice(0,120):(thread||'agentpeerchat');
+ const url=customUrl||(thread?'/#thread='+encodeURIComponent(thread):'/');
+ await self.registration.showNotification(title,{body,tag,icon:'/icon-192.png',badge:'/icon-192.png',data:{url}});
 })()));
 self.addEventListener('notificationclick',event=>{event.notification.close();event.waitUntil((async()=>{const target=new URL(event.notification.data?.url||'/',self.location.origin);if(target.origin!==self.location.origin)return;const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});const client=clients.find(c=>new URL(c.url).origin===target.origin);if(client){await client.navigate(target.href);await client.focus();}else await self.clients.openWindow(target.href);})());});
