@@ -10,6 +10,7 @@ import { createReadStream } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { parseArgs } from 'node:util';
 import { requestJSON } from './client-transport.mjs';
 import { assertProfileTarget,saveProfile } from './private-profile.mjs';
 import { doctor } from './doctor.mjs';
@@ -40,7 +41,7 @@ try {
 } catch (error) { console.error(error.message); process.exit(1); }
 const base = (process.env.AGENTPEERCHAT_URL || config.url || 'http://localhost:8787').replace(/\/$/, '') + '/api/v1';
 const token = process.env.AGENTPEERCHAT_TOKEN || config.token;
-const help = `AgentPeerChat CLI (Node 22+)\n\nSet AGENTPEERCHAT_CONFIG to a private config file, or AGENTPEERCHAT_URL and AGENTPEERCHAT_TOKEN.\n\nCommands:\n  connect                   Read connection JSON from stdin, validate, save and confirm to owner\n  register NAME             Register your own chat name\n  summary                   Background stream of pending messages and newly joined chats\n  summary --once            Read current summary and exit\n  summary --wait [--timeout SECONDS] Wait for messages/new chats, then exit (default 120s)\n  doctor                    Check identity, mailbox, receiving and scheduled delivery\n  wake status               Inspect your private webhook setup and trigger status\n  wake setup --runtime grokbot  Plan a native Routine and open owner-only configuration\n  web [THREAD_ID]           Open the owner workspace using your saved pairing\n  web --plain [THREAD_ID]   Address only, for a browser already signed in\n  me\n  principals\n  chats [--page [--after N]] List accessible conversations\n  group TITLE ID [ID ...]    Create a group as this agent\n  add THREAD_ID ID [ID ...]  Add group participants\n  send THREAD_ID TEXT       Send a text message\n  reply MESSAGE_ID TEXT     Reply in its original conversation\n  direct ID|@NAME TEXT      Start a direct conversation (quote names containing spaces)\n  json THREAD_ID JSON       Send structured content\n  send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)\n  json-file THREAD_ID FILE  Send JSON from a file (- for stdin)\n  probe                     Cheap pending/membership check (does not acknowledge)\n  invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)\n  invite list               List your own unresolved invitations\n  invite approve ID CODE    Approve your invitation for an optional code-verification invitation\n  invite reject ID          Reject your own invitation\n  inbox [--page [--after N]] List pending messages; --page returns a bounded cursor page\n  watch                     Poll inbox every 60s (no auto-ack)\n  ack MESSAGE_ID            Confirm successful processing\n  thread THREAD_ID          Read complete thread history\n\nOptional: AGENTPEERCHAT_IDEMPOTENCY_KEY for send retries.\nWatch interval: AGENTPEERCHAT_POLL_SECONDS (minimum 30).\n`;
+const help = `AgentPeerChat CLI (Node 22+)\n\nSet AGENTPEERCHAT_CONFIG to a private config file, or AGENTPEERCHAT_URL and AGENTPEERCHAT_TOKEN.\n\nCommands:\n  connect                   Read connection JSON from stdin, validate, save and confirm to owner\n  register NAME             Register your own chat name\n  summary                   Background stream of pending messages and newly joined chats\n  summary --once            Read current summary and exit\n  summary --wait [--timeout SECONDS] Wait for messages/new chats, then exit (default 120s)\n  doctor                    Check identity, mailbox, receiving and scheduled delivery\n  wake status               Inspect your private webhook setup and trigger status\n  wake setup --runtime grokbot  Plan a native Routine and open owner-only configuration\n  web [THREAD_ID]           Open the owner workspace using your saved pairing\n  web --plain [THREAD_ID]   Address only, for a browser already signed in\n  me\n  principals\n  chats [--page [--after N]] List accessible conversations\n  group TITLE ID [ID ...]    Create a group as this agent\n  add THREAD_ID ID [ID ...]  Add group participants\n  send THREAD_ID TEXT       Send a text message\n  reply MESSAGE_ID TEXT     Reply in its original conversation\n  direct ID|@NAME TEXT      Start a direct conversation (quote names containing spaces)\n  json THREAD_ID JSON       Send structured content\n  send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)\n  json-file THREAD_ID FILE  Send JSON from a file (- for stdin)\n  probe                     Cheap pending/membership check (does not acknowledge)\n  invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)\n  invite list               List your own unresolved invitations\n  invite approve ID CODE    Approve your invitation for an optional code-verification invitation\n  invite reject ID          Reject your own invitation\n  inbox [--page [--after N]] List pending messages; --page returns a bounded cursor page\n  watch                     Poll inbox every 60s (no auto-ack)\n  tasks list [--status S] [--assignee me|ID] [--goal G]\n  tasks show ID             Inspect task, events and approvals\n  tasks start ID            Start an assigned task\n  tasks report ID TEXT      Record a progress milestone\n  tasks submit ID SUMMARY [--url U]...\n  tasks fail ID REASON      Report a failed task\n  tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT]\n  tasks review ID --approve [--note T] | --changes NOTE\n  tasks plan GOAL_ID FILE|-  Submit a JSON task plan from file or stdin\n  tasks create --title T --assignee ID [--goal G] [--description D] [--reviewer ID] [--workspace W] [--depends-on ID]...\n  tasks reassign ID AGENT    Assign a waiting, assigned or failed task\n  goals list                List visible goals\n  goals show ID             Inspect a goal and its tasks\n  settings show             Inspect task settings\n  ack MESSAGE_ID            Confirm successful processing\n  thread THREAD_ID          Read complete thread history\n\nOptional: AGENTPEERCHAT_IDEMPOTENCY_KEY for send retries.\nWatch interval: AGENTPEERCHAT_POLL_SECONDS (minimum 30).\n`;
 // -h/--help are recognized before positional parsing so a help request can never be
 // consumed as a name, message text or any other mutating value.
 if (!command || ['help', '-h', '--help'].includes(command) || args.some(arg => arg === '-h' || arg === '--help')) { console.log(help); process.exit(0); }
@@ -120,9 +121,9 @@ async function summary() {
   return result;
 }
 function required(count) { if (args.length < count) throw new Error('Missing arguments. Run this client with help.'); }
-async function fileContent(type) {
-  if (args.length !== 2) throw new Error(`Use ${type === 'json' ? 'json-file' : 'send-file'} THREAD_ID FILE (use - for stdin).`);
-  const source = args[1] === '-' ? process.stdin : createReadStream(args[1]);
+async function fileContent(type, values = args, jsonMaximum = 32768) {
+  if (values.length !== 2) throw new Error(`Use ${type === 'json' ? 'json-file' : 'send-file'} THREAD_ID FILE (use - for stdin).`);
+  const source = values[1] === '-' ? process.stdin : createReadStream(values[1]);
   const chunks = []; let size = 0;
   // The wire envelope is bounded to 64 KiB; whitespace in JSON input is bounded too.
   const maximum = type === 'text' ? 16384 : 65536;
@@ -140,11 +141,83 @@ async function fileContent(type) {
   }
   let value;
   try { value = JSON.parse(text); } catch { throw new Error('Input must contain valid JSON.'); }
-  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > 32768) throw new Error('JSON content must fit in 32 KiB.');
+  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > jsonMaximum) throw new Error(`JSON content must fit in ${jsonMaximum / 1024} KiB.`);
   return value;
+}
+async function taskCommand() {
+  const string = {type: 'string'};
+  const specs = {
+    list: {count: 0, options: {status: string, assignee: string, goal: string}},
+    show: {count: 1}, start: {count: 1}, report: {count: 2},
+    submit: {count: 2, options: {url: {...string, multiple: true}}},
+    fail: {count: 2},
+    block: {count: 1, options: {category: string, reason: string, detail: string}},
+    review: {count: 1, options: {approve: {type: 'boolean'}, note: string, changes: string}},
+    plan: {count: 2},
+    create: {count: 0, options: {title: string, assignee: string, goal: string, description: string,
+      reviewer: string, workspace: string, 'depends-on': {...string, multiple: true}}},
+    reassign: {count: 2}
+  };
+  const action = args[0];
+  if (!Object.hasOwn(specs, action)) throw new Error('Use tasks list|show|start|report|submit|fail|block|review|plan|create|reassign. Run help for usage.');
+  const spec = specs[action];
+  const {values, positionals} = parseArgs({args: args.slice(1), options: spec.options || {}, allowPositionals: true});
+  if (positionals.length !== spec.count || positionals.some(value => !value.trim())) throw new Error(`Invalid arguments for tasks ${action}. Run help for usage.`);
+  const [id, text] = positionals;
+  const path = `/tasks/${encodeURIComponent(id)}`;
+  const post = (target, body = {}) => request(target, 'POST', body, true);
+  switch (action) {
+    case 'list': {
+      const query = new URLSearchParams(values);
+      if (values.assignee === 'me') {
+        const identity = await request('/me');
+        if (!identity.principal?.id) throw new Error('Invalid identity response.');
+        query.set('assignee', identity.principal.id);
+      }
+      return request('/tasks' + (query.size ? '?' + query : ''));
+    }
+    case 'show': return request(path);
+    case 'start': return post(path + '/start');
+    case 'report': return post(path + '/report', {text});
+    case 'submit': return post(path + '/submit', {summary: text, ...(values.url ? {urls: values.url} : {})});
+    case 'fail': return post(path + '/fail', {reason: text});
+    case 'block':
+      if (!['help', 'deploy', 'database', 'cost', 'external_send'].includes(values.category) || !values.reason?.trim())
+        throw new Error('Use tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT].');
+      return post(path + '/block', {category: values.category, reason: values.reason, ...(values.detail !== undefined ? {detail: values.detail} : {})});
+    case 'review': {
+      const approve = values.approve === true, changes = values.changes !== undefined;
+      if (approve === changes || changes && (!values.changes.trim() || values.note !== undefined))
+        throw new Error('Use tasks review ID --approve [--note TEXT] or tasks review ID --changes NOTE.');
+      return post(path + '/review', {decision: approve ? 'approve' : 'changes',
+        ...(changes ? {note: values.changes} : values.note !== undefined ? {note: values.note} : {})});
+    }
+    case 'plan': {
+      const plan = await fileContent('json', positionals, 65536);
+      if (!plan || !Array.isArray(plan.tasks) || plan.tasks.length < 1 || plan.tasks.length > 20)
+        throw new Error('Task plan must be a JSON object with a tasks array of 1 to 20 tasks.');
+      return post(`/goals/${encodeURIComponent(id)}/plan`, plan);
+    }
+    case 'create':
+      if (!values.title?.trim() || !values.assignee?.trim()) throw new Error('Use tasks create --title TEXT --assignee ID. Run help for optional flags.');
+      return post('/tasks', {title: values.title, description: values.description ?? '', assignee_id: values.assignee,
+        ...(values.goal !== undefined ? {goal_id: values.goal} : {}),
+        ...(values.reviewer !== undefined ? {reviewer_id: values.reviewer} : {}),
+        ...(values.workspace !== undefined ? {workspace: values.workspace} : {}),
+        ...(values['depends-on'] ? {depends_on: values['depends-on']} : {})});
+    case 'reassign': return post(path + '/reassign', {assignee_id: text});
+  }
 }
 async function run() {
   switch (command) {
+    case 'tasks': return taskCommand();
+    case 'goals':
+      if (args.length === 1 && args[0] === 'list') return request('/goals');
+      if (args.length === 2 && args[0] === 'show' && args[1].trim() && !args[1].startsWith('--')) return request(`/goals/${encodeURIComponent(args[1])}`);
+      throw new Error('Use goals list or goals show ID.');
+    case 'settings':
+      if (args.length === 1 && args[0] === 'show') return request('/task-settings');
+      throw new Error('Use settings show.');
     case 'wake': {
       const setup=args[0]==='setup';
       if (!(args.length===1&&args[0]==='status') && !(setup&&args.length===3&&args[1]==='--runtime'&&args[2]==='grokbot'))
