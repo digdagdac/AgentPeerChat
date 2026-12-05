@@ -26,8 +26,11 @@ test('list and settings normalizers handle all contract response shapes safely',
     pm_id: 'agt_pm', paused: true, daily_task_cap: 15, updated_at: '2026-01-01T00:00:00Z'
   });
   assert.deepEqual(normalizeSettings({ settings: { pm_id: '', paused: 0, daily_task_cap: 0 } }), {
-    pm_id: null, paused: false, daily_task_cap: 20, updated_at: null
+    pm_id: null, paused: false, daily_task_cap: 0, updated_at: null
   });
+  assert.equal(normalizeSettings({ daily_task_cap: 1200 }).daily_task_cap, 1200);
+  assert.equal(normalizeSettings({ daily_task_cap: -1 }).daily_task_cap, 20);
+  assert.equal(normalizeSettings({ daily_task_cap: 1.5 }).daily_task_cap, 20);
 
   assert.deepEqual(parseJsonArray(['a', 'b']), ['a', 'b']);
   assert.deepEqual(parseJsonArray('["tsk_1","tsk_2"]'), ['tsk_1', 'tsk_2']);

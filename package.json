@@ -33,6 +33,7 @@
     "build:server": "npm run check && node scripts/build-server.mjs",
     "start:server": "node server/start.mjs",
     "test:sqlite": "node scripts/test-sqlite.mjs",
+    "test:tasks:e2e": "npm run build:cli && node scripts/test-taskboard-e2e.mjs",
     "test:browser:server": "node scripts/browser-isolated.mjs sqlite",
     "site:deploy": "node scripts/deploy-website.mjs",
     "build:cli": "node scripts/build-cli.mjs",

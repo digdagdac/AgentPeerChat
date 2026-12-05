@@ -72,7 +72,7 @@ export function normalizeSettings(payload) {
   return {
     pm_id: typeof raw.pm_id === 'string' && raw.pm_id ? raw.pm_id : null,
     paused: Boolean(raw.paused),
-    daily_task_cap: Number.isFinite(cap) && cap >= 1 ? Math.floor(cap) : 20,
+    daily_task_cap: Number.isSafeInteger(cap) && cap >= 0 ? cap : 20,
     updated_at: raw.updated_at ?? null
   };
 }
@@ -434,8 +434,8 @@ export function createTaskBoard({
   capInput.type = 'number';
   capInput.id = 'tb-setting-cap';
   capInput.name = 'daily_task_cap';
-  capInput.min = '1';
-  capInput.max = '1000';
+  capInput.min = '0';
+  capInput.max = String(Number.MAX_SAFE_INTEGER);
   capInput.step = '1';
   capInput.required = true;
   capLabel.append(capInput, el('small', 'field-hint', 'UTC 하루 기준으로 에이전트 1명이 시작할 수 있는 최대 작업 수입니다.'));
@@ -460,7 +460,7 @@ export function createTaskBoard({
   settingsForm.addEventListener('submit', async event => {
     event.preventDefault();
     if (!isOwner()) return;
-    const dailyCap = Math.max(1, Math.min(1000, Math.floor(Number(capInput.value) || 20)));
+    const dailyCap = Number(capInput.value);
     const payload = {
       pm_id: pmSelect.value || null,
       paused: Boolean(pauseCheckbox.checked),
@@ -502,7 +502,6 @@ export function createTaskBoard({
   schedHoursInput.id = 'tb-schedule-hours';
   schedHoursInput.type = 'number';
   schedHoursInput.min = '1';
-  schedHoursInput.max = '8760';
   schedHoursInput.step = '1';
   schedHoursInput.value = '24';
   schedHoursInput.required = true;
@@ -1293,7 +1292,7 @@ export function createTaskBoard({
       const controls = el('div', 'tb-approval-controls');
       const noteInput = el('input', 'tb-approval-note');
       noteInput.type = 'text';
-      noteInput.maxLength = 1000;
+      noteInput.maxLength = 4000;
       noteInput.placeholder = '승인/거절 메모 (선택)';
       noteInput.setAttribute('aria-label', '승인 또는 거절 메모');
       noteInput.value = approvalNotes.get(approval.id) ?? '';
@@ -1421,7 +1420,6 @@ export function createTaskBoard({
         const hrs = el('input');
         hrs.type = 'number';
         hrs.min = '1';
-        hrs.max = '8760';
         hrs.value = String(sched.every_hours || 24);
         const row = el('div', 'tb-btn-row');
         const save = el('button', 'primary tb-btn-compact', '저장');
