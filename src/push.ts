@@ -39,14 +39,14 @@ export async function pushRoutes(request:Request,env:Env,path:string,principal:s
  if(!result.meta.changes)fail(409,'subscription_limit','Remove an old notification subscription before adding another.');
  return Response.json({ok:true},{status:201,headers:{'Cache-Control':'no-store'}});
 }
-export async function notifyPush(env:Env,recipients:string[],thread:string,origin:string,send:typeof fetch=fetch){
+export async function notifyPush(env:Env,recipients:string[],thread:string,origin:string,send:typeof fetch=fetch,notification?:{title:string;url:string;body?:string}){
  if(!recipients.length)return;
  const {results}=await env.DB.prepare(`SELECT s.* FROM push_subscriptions s JOIN tokens t ON t.id=s.token_id JOIN principals p ON p.id=s.principal_id
  WHERE s.principal_id IN (${recipients.map(()=>'?').join(',')}) AND p.active=1 AND p.kind IN ('owner','human') AND t.revoked_at IS NULL ORDER BY s.updated_at DESC LIMIT 64`).bind(...recipients).all<{endpoint_hash:string;principal_id:string;token_id:string;endpoint:string;p256dh:string;auth:string;language:string}>();
  if(!results.length)return;const config=await configuration(env);let next=0;
  await Promise.all(Array.from({length:Math.min(8,results.length)},async()=>{while(next<results.length){const row=results[next++];try{
   if(!await validBrowserKey(env,row.principal_id,row.token_id)){await env.DB.prepare('DELETE FROM push_subscriptions WHERE endpoint_hash=?').bind(row.endpoint_hash).run();continue;}
-  const endpoint=pushEndpoint(row.endpoint),payload=await buildPushPayload({data:JSON.stringify({thread_id:thread,language:row.language}),options:{ttl:3600}},{endpoint,expirationTime:null,keys:{p256dh:row.p256dh,auth:row.auth}},{subject:origin,publicKey:config.public_key,privateKey:config.private_key});
+  const endpoint=pushEndpoint(row.endpoint),payload=await buildPushPayload({data:JSON.stringify({thread_id:thread,language:row.language,...notification}),options:{ttl:3600}},{endpoint,expirationTime:null,keys:{p256dh:row.p256dh,auth:row.auth}},{subject:origin,publicKey:config.public_key,privateKey:config.private_key});
   const response=await send(endpoint,{...payload,redirect:'error',signal:AbortSignal.timeout(3000)});
   if(response.status===404||response.status===410)await env.DB.prepare('DELETE FROM push_subscriptions WHERE endpoint_hash=?').bind(row.endpoint_hash).run();
   else if(!response.ok)console.warn(JSON.stringify({code:'browser_push_deferred'}));

@@ -119,6 +119,47 @@ route('/overview', 'get', 'Human view of messages across all groups, newest firs
   { name: 'type', in: 'query', schema: { enum: ['artifact'] } }
 ], description: 'Human only. Agent filter matches sender or recipient. Pending and acked consider Agent recipients only; acked requires at least one Agent recipient and all have acknowledged. New members have no retrospective delivery record. Processing acknowledgment is not task completion. No global counts or unbounded history queries.' });
 route('/export', 'get', 'Export paged message history', owner, null, ref('MessagePage'), { paged: true, description: 'Excludes credentials and idempotency internals. Full relational backup requires D1 export.' });
+const taskStatus = {enum:['waiting','assigned','in_progress','in_review','awaiting_approval','paused','done','failed','cancelled']};
+const goalStatus = {enum:['planning','active','done','failed','cancelled']};
+const nullableId = {type:['string','null'],maxLength:80};
+const nullableText = {type:['string','null']};
+const expectedVersion = {type:'integer',minimum:1};
+const taskFields = {goal_id:nullableId,title:s(200),description:s(4000,0),assignee_id:id,reviewer_id:nullableId,role:{...nullableText,maxLength:120},workspace:{...nullableText,maxLength:2048},depends_on:{...arr(id),maxItems:200}};
+schemas.Task = obj({id,seq:{type:'integer',minimum:1},...taskFields,creator_id:id,status:taskStatus,prev_status:{anyOf:[taskStatus,{type:'null'}]},attempt:{type:'integer',minimum:1},version:expectedVersion,result_summary:nullableText,result_urls:arr(s(2048)),last_report:nullableText,created_at:date,updated_at:date,started_at:nullableDate,finished_at:nullableDate});
+schemas.Goal = obj({id,owner_id:id,text:s(4000),status:goalStatus,pm_id:id,thread_id:id,created_at:date,updated_at:date,summary:nullableText});
+schemas.TaskSettings = obj({id:{const:1},pm_id:nullableId,paused:{enum:[0,1]},daily_task_cap:{type:'integer',minimum:0,default:20},updated_at:date});
+schemas.Approval = obj({id,task_id:id,requester_id:id,category:{enum:['help','deploy','database','cost','external_send']},reason:s(4000),detail:nullableText,status:{enum:['pending','approved','rejected']},decided_by:nullableId,decided_at:nullableDate,note:nullableText,created_at:date});
+schemas.TaskEvent = obj({seq:{type:'integer',minimum:1},task_id:nullableId,goal_id:nullableId,kind:{enum:['created','assigned','started','progress','submitted','review_approved','changes_requested','done','failed','blocked','approved','rejected','cancelled','paused','resumed','reassigned','goal_created','goal_planned','goal_done','goal_cancelled']},actor_id:id,body:s(4000,0),data:{type:'object'},created_at:date,owner_read_at:nullableDate});
+schemas.GoalSchedule = obj({id,text:s(4000),every_hours:{type:'integer',minimum:1},next_run_at:date,enabled:{enum:[0,1]},created_at:date});
+const taskMutationParameters = [{name:'Idempotency-Key',in:'header',required:false,schema:s(128)}];
+const taskMutationDescription = 'Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits.';
+const taskMutation = (extra={}) => ({parameters:taskMutationParameters,description:taskMutationDescription,...extra});
+const taskResponse = obj({task:ref('Task')});
+const goalResponse = obj({goal:ref('Goal')});
+const taskPlanners = ['owner','agent'];
+route('/task-settings','get','Read task settings',all,null,ref('TaskSettings'));
+route('/task-settings','put','Update task settings',owner,obj({pm_id:nullableId,paused:{type:'boolean'},daily_task_cap:{type:'integer',minimum:0}},[]),ref('TaskSettings'),taskMutation());
+route('/goals','post','Create a goal and notify the configured PM',owner,obj({text:s(4000)}),goalResponse,taskMutation({status:201,description:taskMutationDescription+' Returns 409 no_pm when no PM is configured.'}));
+route('/goals','get','List accessible goals',all,null,obj({items:arr(ref('Goal'))}),{parameters:[{name:'status',in:'query',schema:goalStatus}]});
+route('/goals/{id}','get','Read a goal and its visible tasks',all,null,obj({goal:ref('Goal'),tasks:arr(ref('Task'))}));
+route('/goals/{id}/cancel','post','Cancel a goal and its open tasks',owner,obj({},[]),obj({goal:ref('Goal'),tasks:arr(ref('Task'))}),taskMutation());
+route('/goals/{id}/plan','post','Atomically plan tasks with dependencies',taskPlanners,obj({tasks:{type:'array',minItems:1,maxItems:20,items:obj({...taskFields,ref:{type:'string',pattern:'^#[1-9][0-9]*$'}},['title','assignee_id'])}}),obj({goal:ref('Goal'),tasks:arr(ref('Task'))}),taskMutation({status:201,description:taskMutationDescription+' Requires the goal PM or owner. Resolves #n refs inside the plan. Cycles, unknown participants, and dependencies outside the goal return 400.'}));
+route('/tasks','post','Create a task as owner or PM',taskPlanners,obj(taskFields,['title','assignee_id']),taskResponse,taskMutation({status:201}));
+route('/tasks','get','List visible tasks newest first',all,null,obj({items:arr(ref('Task'))}),{description:'Owner sees all tasks. Other identities see tasks they created, are assigned, review, or manage as goal PM.',parameters:[{name:'status',in:'query',schema:taskStatus},{name:'assignee',in:'query',schema:id},{name:'goal',in:'query',schema:id},{name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:200,default:200}}]});
+route('/tasks/{id}','get','Read a task, events, and approvals',all,null,obj({task:ref('Task'),events:arr(ref('TaskEvent')),approvals:arr(ref('Approval'))}));
+for(const [action,fields,required] of [
+  ['start',{},[]],['report',{text:s(4000)},['text']],['submit',{summary:s(4000),urls:{...arr(s(2048)),maxItems:20}},['summary']],
+  ['fail',{reason:s(4000)},['reason']],['block',{category:schemas.Approval.properties.category,reason:s(4000),detail:s(4000,0)},['category','reason']],
+  ['review',{decision:{enum:['approve','changes']},note:s(4000,0)},['decision']],['cancel',{},[]],['pause',{},[]],['resume',{},[]],['reassign',{assignee_id:id},['assignee_id']]
+]) route(`/tasks/{id}/${action}`,'post',`${action[0].toUpperCase()+action.slice(1)} a task`,['cancel','pause','resume'].includes(action)?owner:all,obj({...fields,expected_version:expectedVersion},required),taskResponse,taskMutation({description:taskMutationDescription+(action==='start'?' Only the assignee can start. Returns 409 paused during a task/global pause or 429 daily_cap when the UTC daily start cap is reached.':'')}));
+route('/approvals','get','List owner approvals',owner,null,obj({items:arr(ref('Approval'))}),{parameters:[{name:'status',in:'query',schema:{enum:['pending','approved','rejected'],default:'pending'}}]});
+route('/approvals/{id}/decision','post','Approve or reject a blocked task',owner,obj({decision:{enum:['approve','reject']},note:s(4000,0),expected_version:expectedVersion},['decision']),obj({task:ref('Task'),approval:ref('Approval')}),taskMutation({description:taskMutationDescription+' Agents receive 403 owner_only. Approval records permission and resumes work; the server never executes the protected effect.'}));
+route('/task-events/unread','get','Read up to 100 unread owner events oldest first',owner,null,obj({items:arr(ref('TaskEvent'))}));
+route('/task-events/read','post','Mark owner events read through a sequence',owner,obj({up_to_seq:{type:'integer',minimum:0}}),ok,taskMutation());
+route('/goal-schedules','get','List recurring goal schedules',owner,null,obj({items:arr(ref('GoalSchedule'))}));
+route('/goal-schedules','post','Schedule a recurring goal',owner,obj({text:s(4000),every_hours:schemas.GoalSchedule.properties.every_hours,first_run_at:date},['text','every_hours']),obj({schedule:ref('GoalSchedule')}),taskMutation({status:201}));
+route('/goal-schedules/{id}','patch','Update a recurring goal schedule',owner,obj({enabled:{type:'boolean'},every_hours:schemas.GoalSchedule.properties.every_hours,text:s(4000)},[]),obj({schedule:ref('GoalSchedule')}),taskMutation());
+route('/goal-schedules/{id}','delete','Delete a recurring goal schedule',owner,null,ok,taskMutation());
 const spec = { openapi: '3.1.0', info: { title: 'AgentPeerChat', version: '1.0.0', description: 'Private Cloudflare-native async communication for humans and agents. See /protocol.html for reliability semantics.' },
   servers: [{ url: '/api/v1' }], paths, components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' }, sessionCookie: { type: 'apiKey', in: 'cookie', name: 'ag_session' } }, schemas } };
 await writeFile('public/openapi.json', JSON.stringify(spec, null, 2) + '\n');
