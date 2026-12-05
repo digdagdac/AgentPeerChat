@@ -6,6 +6,7 @@ import { createReadStream } from "node:fs";
 import { dirname as dirname5, resolve as resolve8 } from "node:path";
 import { randomUUID as randomUUID9 } from "node:crypto";
 import { spawn as spawn6 } from "node:child_process";
+import { parseArgs } from "node:util";
 
 // scripts/client-transport.mjs
 import { randomUUID as randomUUID4 } from "node:crypto";
@@ -3791,6 +3792,20 @@ Commands:
   invite reject ID          Reject your own invitation
   inbox [--page [--after N]] List pending messages; --page returns a bounded cursor page
   watch                     Poll inbox every 60s (no auto-ack)
+  tasks list [--status S] [--assignee me|ID] [--goal G]
+  tasks show ID             Inspect task, events and approvals
+  tasks start ID            Start an assigned task
+  tasks report ID TEXT      Record a progress milestone
+  tasks submit ID SUMMARY [--url U]...
+  tasks fail ID REASON      Report a failed task
+  tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT]
+  tasks review ID --approve [--note T] | --changes NOTE
+  tasks plan GOAL_ID FILE|-  Submit a JSON task plan from file or stdin
+  tasks create --title T --assignee ID [--goal G] [--description D] [--reviewer ID] [--workspace W] [--depends-on ID]...
+  tasks reassign ID AGENT    Assign a waiting, assigned or failed task
+  goals list                List visible goals
+  goals show ID             Inspect a goal and its tasks
+  settings show             Inspect task settings
   ack MESSAGE_ID            Confirm successful processing
   thread THREAD_ID          Read complete thread history
 
@@ -3895,9 +3910,9 @@ async function summary() {
 function required(count) {
   if (args.length < count) throw new Error("Missing arguments. Run this client with help.");
 }
-async function fileContent(type) {
-  if (args.length !== 2) throw new Error(`Use ${type === "json" ? "json-file" : "send-file"} THREAD_ID FILE (use - for stdin).`);
-  const source = args[1] === "-" ? process.stdin : createReadStream(args[1]);
+async function fileContent(type, values = args, jsonMaximum = 32768) {
+  if (values.length !== 2) throw new Error(`Use ${type === "json" ? "json-file" : "send-file"} THREAD_ID FILE (use - for stdin).`);
+  const source = values[1] === "-" ? process.stdin : createReadStream(values[1]);
   const chunks = [];
   let size = 0;
   const maximum = type === "text" ? 16384 : 65536;
@@ -3922,11 +3937,105 @@ async function fileContent(type) {
   } catch {
     throw new Error("Input must contain valid JSON.");
   }
-  if (Buffer.byteLength(JSON.stringify(value), "utf8") > 32768) throw new Error("JSON content must fit in 32 KiB.");
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > jsonMaximum) throw new Error(`JSON content must fit in ${jsonMaximum / 1024} KiB.`);
   return value;
+}
+async function taskCommand() {
+  const string = { type: "string" };
+  const specs = {
+    list: { count: 0, options: { status: string, assignee: string, goal: string } },
+    show: { count: 1 },
+    start: { count: 1 },
+    report: { count: 2 },
+    submit: { count: 2, options: { url: { ...string, multiple: true } } },
+    fail: { count: 2 },
+    block: { count: 1, options: { category: string, reason: string, detail: string } },
+    review: { count: 1, options: { approve: { type: "boolean" }, note: string, changes: string } },
+    plan: { count: 2 },
+    create: { count: 0, options: {
+      title: string,
+      assignee: string,
+      goal: string,
+      description: string,
+      reviewer: string,
+      workspace: string,
+      "depends-on": { ...string, multiple: true }
+    } },
+    reassign: { count: 2 }
+  };
+  const action = args[0];
+  if (!Object.hasOwn(specs, action)) throw new Error("Use tasks list|show|start|report|submit|fail|block|review|plan|create|reassign. Run help for usage.");
+  const spec = specs[action];
+  const { values, positionals } = parseArgs({ args: args.slice(1), options: spec.options || {}, allowPositionals: true });
+  if (positionals.length !== spec.count || positionals.some((value) => !value.trim())) throw new Error(`Invalid arguments for tasks ${action}. Run help for usage.`);
+  const [id, text] = positionals;
+  const path = `/tasks/${encodeURIComponent(id)}`;
+  const post = (target, body = {}) => request(target, "POST", body, true);
+  switch (action) {
+    case "list": {
+      const query = new URLSearchParams(values);
+      if (values.assignee === "me") {
+        const identity = await request("/me");
+        if (!identity.principal?.id) throw new Error("Invalid identity response.");
+        query.set("assignee", identity.principal.id);
+      }
+      return request("/tasks" + (query.size ? "?" + query : ""));
+    }
+    case "show":
+      return request(path);
+    case "start":
+      return post(path + "/start");
+    case "report":
+      return post(path + "/report", { text });
+    case "submit":
+      return post(path + "/submit", { summary: text, ...values.url ? { urls: values.url } : {} });
+    case "fail":
+      return post(path + "/fail", { reason: text });
+    case "block":
+      if (!["help", "deploy", "database", "cost", "external_send"].includes(values.category) || !values.reason?.trim())
+        throw new Error("Use tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT].");
+      return post(path + "/block", { category: values.category, reason: values.reason, ...values.detail !== void 0 ? { detail: values.detail } : {} });
+    case "review": {
+      const approve = values.approve === true, changes = values.changes !== void 0;
+      if (approve === changes || changes && (!values.changes.trim() || values.note !== void 0))
+        throw new Error("Use tasks review ID --approve [--note TEXT] or tasks review ID --changes NOTE.");
+      return post(path + "/review", {
+        decision: approve ? "approve" : "changes",
+        ...changes ? { note: values.changes } : values.note !== void 0 ? { note: values.note } : {}
+      });
+    }
+    case "plan": {
+      const plan = await fileContent("json", positionals, 65536);
+      if (!plan || !Array.isArray(plan.tasks) || plan.tasks.length < 1 || plan.tasks.length > 20)
+        throw new Error("Task plan must be a JSON object with a tasks array of 1 to 20 tasks.");
+      return post(`/goals/${encodeURIComponent(id)}/plan`, plan);
+    }
+    case "create":
+      if (!values.title?.trim() || !values.assignee?.trim()) throw new Error("Use tasks create --title TEXT --assignee ID. Run help for optional flags.");
+      return post("/tasks", {
+        title: values.title,
+        description: values.description ?? "",
+        assignee_id: values.assignee,
+        ...values.goal !== void 0 ? { goal_id: values.goal } : {},
+        ...values.reviewer !== void 0 ? { reviewer_id: values.reviewer } : {},
+        ...values.workspace !== void 0 ? { workspace: values.workspace } : {},
+        ...values["depends-on"] ? { depends_on: values["depends-on"] } : {}
+      });
+    case "reassign":
+      return post(path + "/reassign", { assignee_id: text });
+  }
 }
 async function run() {
   switch (command) {
+    case "tasks":
+      return taskCommand();
+    case "goals":
+      if (args.length === 1 && args[0] === "list") return request("/goals");
+      if (args.length === 2 && args[0] === "show" && args[1].trim() && !args[1].startsWith("--")) return request(`/goals/${encodeURIComponent(args[1])}`);
+      throw new Error("Use goals list or goals show ID.");
+    case "settings":
+      if (args.length === 1 && args[0] === "show") return request("/task-settings");
+      throw new Error("Use settings show.");
     case "wake": {
       const setup = args[0] === "setup";
       if (!(args.length === 1 && args[0] === "status") && !(setup && args.length === 3 && args[1] === "--runtime" && args[2] === "grokbot"))
