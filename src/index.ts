@@ -539,7 +539,9 @@ export default {
     headers.set('X-Request-Id', requestId);
     headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('Referrer-Policy', 'no-referrer');
-    if(new URL(request.url).pathname==='/sw.js'){headers.set('Cache-Control','no-cache');headers.set('Service-Worker-Allowed','/');}
+    const pathname = new URL(request.url).pathname;
+    if (pathname === '/sw.js') { headers.set('Cache-Control', 'no-cache'); headers.set('Service-Worker-Allowed', '/'); }
+    else if (pathname === '/pwa-assets.js' || pathname === '/' || pathname === '/index.html') { headers.set('Cache-Control', 'no-cache'); }
     headers.set('X-Frame-Options', 'DENY');
     headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });

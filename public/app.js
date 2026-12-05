@@ -10,7 +10,7 @@ import { threadPeople, avatarIcon } from './conversation-view.js';
 import { connectionInstructions } from './connection-kit.js';
 import { createChatSync } from './chat-sync.js';
 import { createReceivingPage } from './receiving-status.js';
-import { createTaskBoard } from './task-board.js';
+import { createTaskBoardHost } from './task-board-loader.js';
 initLanguage();
 const $ = selector => document.querySelector(selector);
 const appBase = document.querySelector('meta[name="agentpeerchat-base"]')?.content ?? document.querySelector('meta[name="agentgram-base"]')?.content ?? '';
@@ -239,14 +239,18 @@ const appExperience=createAppExperience({installButton:$('#install-app'),setting
 const pushClient=createPushClient({api,experience:appExperience,language:()=>getLocale().startsWith('zh')?'zh':'en'});
 const notifications=createNotifications({enablePush:()=>pushClient.enable(),hasPush:()=>pushClient.enabled(),registration:()=>appExperience.ready(),bell:$('#notification-toggle'),soundButton:$('#sound-toggle'),onChange:()=>{if(state.me)renderThreads();},onOpen:id=>{showView('conversations');selectThread(id).catch(error=>toast(error.message));},isReading:id=>state.view==='conversations'&&state.selected===id&&!document.hidden&&document.hasFocus(),notifyError:toast});
 const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:()=>{taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onState:connected=>{state.realtimeBrowser=connected;taskBoard.setRealtimeState(connected);}});
-const taskBoard = createTaskBoard({
-  root: $('#tasks'), api, getMe: () => state.me, getPrincipals: () => state.principals,
-  avatar: personAvatar, toast, locale: getLocale,
-  onUnauthorized: () => { state.me = null; authMode('login'); toast(t('Session ended. Sign in again.')); },
-  openThread: async id => { showView('conversations'); await selectThread(id); },
-  onBack: () => showView('conversations'),
-  navBadges: [$('#tasks-nav-badge'), $('#tasks-menu-badge')],
-  menuToggle: $('#menu-toggle')
+const taskBoard = createTaskBoardHost({
+  root: $('#tasks'),
+  t,
+  createOptions: {
+    api, getMe: () => state.me, getPrincipals: () => state.principals,
+    avatar: personAvatar, toast, locale: getLocale,
+    onUnauthorized: () => { state.me = null; authMode('login'); toast(t('Session ended. Sign in again.')); },
+    openThread: async id => { showView('conversations'); await selectThread(id); },
+    onBack: () => showView('conversations'),
+    navBadges: [$('#tasks-nav-badge'), $('#tasks-menu-badge')],
+    menuToggle: $('#menu-toggle')
+  }
 });
 const receivingPage = createReceivingPage({ root: $('#receiving'), api, t, locale: getLocale,
   avatar: p => personAvatar(state.principals.find(person => person.id === p.id) ?? p),
@@ -857,6 +861,7 @@ document.addEventListener("agentpeerchat:languagechange",()=>{
  if(!state.me){authMode(state.authMode);return;}
  renderSyncState(chatSync.snapshot());
  receivingPage.render();
+ taskBoard.render();
  $("#my-role").textContent=state.me.kind==="owner"?t("拥有者"):t("联系人");
  renderThreads();renderPrincipals();renderMembers();renderMessages();renderChatPresence();notifications.translate();appExperience.translate();
 

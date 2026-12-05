@@ -169,6 +169,7 @@ export function createTaskBoard({
   getPrincipals,
   avatar,
   toast,
+  t = s => s,
   locale = () => 'ko-KR',
   onUnauthorized = () => {},
   openThread = () => {},
@@ -306,17 +307,24 @@ export function createTaskBoard({
   const unsupportedCard = el('section', 'tb-banner tb-banner-warn');
   unsupportedCard.hidden = true;
   unsupportedCard.setAttribute('role', 'status');
-  const unsupportedTitle = el('h2', '', '백엔드 업데이트 필요');
-  const unsupportedDesc = el('p', 'fine', '이 인스턴스 서버에 작업 보드 API(/api/v1/goals)가 아직 배포되지 않았습니다. 백엔드를 업데이트한 뒤 다시 시도해 주세요.');
-  const unsupportedRetry = button('다시 확인', 'secondary', () => {
+  const unsupportedTitle = el('h2', '', t('Backend update required'));
+  const unsupportedDesc = el('p', 'fine', t('This server does not have the Tasks API (/api/v1/goals) deployed yet. Update the backend and try again.'));
+  const unsupportedRetry = button(t('Retry'), 'secondary tb-retry-btn', () => {
     state.backendUnsupported = false;
     void refreshAll({ manual: true });
   });
   unsupportedCard.append(unsupportedTitle, unsupportedDesc, unsupportedRetry);
 
-  const errorBanner = el('div', 'tb-banner tb-banner-error');
+  const errorBanner = el('section', 'tb-banner tb-banner-error');
   errorBanner.hidden = true;
   errorBanner.setAttribute('role', 'alert');
+  const errorTitle = el('h2', '', t('Could not load Tasks.'));
+  const errorDesc = el('p', 'fine', '');
+  const errorRetry = button(t('Retry'), 'secondary tb-retry-btn', () => {
+    state.syncError = '';
+    void refreshAll({ manual: true });
+  });
+  errorBanner.append(errorTitle, errorDesc, errorRetry);
 
   // Persistent Goal Composer (owner-only)
   const composerCard = el('section', 'tb-card tb-composer');
@@ -669,18 +677,24 @@ export function createTaskBoard({
       state.taskDetailLoading = false;
       if (error?.status === 401) { reset(); onUnauthorized(); return; }
       if (error?.status === 404 && state.backendUnsupported) {
-        state.taskDetailError = '백엔드 업데이트 필요';
+        state.taskDetailError = t('Backend update required');
       } else if (error?.status === 404) {
-        state.taskDetailError = '작업을 찾을 수 없습니다.';
+        state.taskDetailError = t('Task not found.');
       } else {
-        state.taskDetailError = error?.message || '작업 상세 정보를 불러오지 못했습니다.';
+        state.taskDetailError = error?.message || t('Could not load task details.');
       }
       renderDetail();
     }
   }
 
   async function refreshAll({ manual = false } = {}) {
-    if (!getMe()) return;
+    if (!getMe()) {
+      if (manual) {
+        state.syncError = t('Sign in to view tasks.');
+        if (state.viewActive) renderAll();
+      }
+      return;
+    }
     if (busyRefresh) return busyRefresh;
     const gen = state.generation;
     state.loading = true;
@@ -721,6 +735,10 @@ export function createTaskBoard({
         }
 
         const [tasksRes, settingsRes, approvalsRes, unreadRes, schedulesRes] = results;
+        const failedSecondary = results.find(item => !item.ok && item.error?.status !== 404);
+        if (failedSecondary) {
+          state.syncError = failedSecondary.error?.message || t('Could not load task board data.');
+        }
         if (tasksRes?.ok) state.tasks = tasksRes.value;
         if (settingsRes?.ok) {
           state.settings = settingsRes.value;
@@ -758,7 +776,7 @@ export function createTaskBoard({
           state.schedules = [];
           updateNavBadges();
         } else {
-          state.syncError = error?.message || '작업 보드 데이터를 불러오지 못했습니다.';
+          state.syncError = error?.message || t('Could not load task board data.');
         }
       } finally {
         if (gen === state.generation) {
@@ -1564,7 +1582,13 @@ export function createTaskBoard({
       return;
     }
     if (state.taskDetailError) {
-      detailOverlay.append(el('p', 'tb-banner tb-banner-error', state.taskDetailError));
+      const errCard = el('section', 'tb-banner tb-banner-error');
+      errCard.setAttribute('role', 'alert');
+      errCard.append(
+        el('p', '', state.taskDetailError),
+        button(t('Retry'), 'secondary tb-retry-btn', () => void loadTaskDetail(state.selectedTaskId))
+      );
+      detailOverlay.append(errCard);
       return;
     }
     if (!cachedTask) return;
@@ -1753,22 +1777,49 @@ export function createTaskBoard({
     detailOverlay.append(body);
   }
 
+  function renderErrorState(message) {
+    if (root.childElementCount === 0) {
+      root.append(backBtn, header, unsupportedCard, errorBanner, composerCard, alertStrip, tabsBar, workspaceBody, detailOverlay);
+    }
+    errorTitle.textContent = t('Could not load Tasks.');
+    errorDesc.textContent = message || t('Could not load task board data.');
+    errorRetry.textContent = t('Retry');
+    errorRetry.disabled = state.loading;
+    errorBanner.hidden = false;
+  }
+
   function renderAll() {
-    unsupportedCard.hidden = !state.backendUnsupported;
-    errorBanner.hidden = state.backendUnsupported || !state.syncError;
-    errorBanner.textContent = state.syncError;
-    renderHeader();
-    renderComposer();
-    renderAlertStrip();
-    renderTabs();
-    renderPanelsVisibility();
-    renderDetail();
-    if (!state.backendUnsupported) {
-      if (state.activeTab === 'board') renderBoard();
-      else if (state.activeTab === 'approvals') renderApprovals();
-      else if (state.activeTab === 'unread') renderUnread();
-      else if (state.activeTab === 'schedules') renderSchedules();
-      else if (state.activeTab === 'settings') renderSettings();
+    try {
+      if (root.childElementCount === 0) {
+        root.append(backBtn, header, unsupportedCard, errorBanner, composerCard, alertStrip, tabsBar, workspaceBody, detailOverlay);
+      }
+      unsupportedTitle.textContent = t('Backend update required');
+      unsupportedDesc.textContent = t('This server does not have the Tasks API (/api/v1/goals) deployed yet. Update the backend and try again.');
+      unsupportedRetry.textContent = t('Retry');
+      unsupportedCard.hidden = !state.backendUnsupported;
+
+      errorTitle.textContent = t('Could not load Tasks.');
+      errorDesc.textContent = state.syncError;
+      errorRetry.textContent = t('Retry');
+      errorRetry.disabled = state.loading;
+      errorBanner.hidden = state.backendUnsupported || !state.syncError;
+
+      renderHeader();
+      renderComposer();
+      renderAlertStrip();
+      renderTabs();
+      renderPanelsVisibility();
+      renderDetail();
+      if (!state.backendUnsupported) {
+        if (state.activeTab === 'board') renderBoard();
+        else if (state.activeTab === 'approvals') renderApprovals();
+        else if (state.activeTab === 'unread') renderUnread();
+        else if (state.activeTab === 'schedules') renderSchedules();
+        else if (state.activeTab === 'settings') renderSettings();
+      }
+    } catch (error) {
+      state.syncError = error?.message || t('Could not render Tasks.');
+      renderErrorState(state.syncError);
     }
   }
 

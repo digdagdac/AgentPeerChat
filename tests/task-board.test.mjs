@@ -13,8 +13,11 @@ import {
   statusMeta,
   goalStatusMeta,
   approvalCategoryMeta,
-  eventKindLabel
+  eventKindLabel,
+  createTaskBoard
 } from '../public/task-board.js';
+import { createTaskBoardHost } from '../public/task-board-loader.js';
+import { setLanguage, t } from '../public/i18n.js';
 
 test('list and settings normalizers handle all contract response shapes safely', () => {
   assert.deepEqual(normalizeList({ items: [{ id: 'g1' }] }, 'goals'), [{ id: 'g1' }]);
@@ -131,4 +134,311 @@ test('index.html, app.js, sw.js, and pwa-assets.js wire Tasks view, deep links, 
 
   assert.match(pwaAssets, /\/task-board\.js/);
   assert.match(pwaAssets, /\/task-board\.css/);
+  assert.match(pwaAssets, /\/task-board-loader\.js/);
+});
+
+function createMockDom() {
+  class MockElement {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.className = '';
+      this.children = [];
+      this.parentNode = null;
+      this.hidden = false;
+      this.disabled = false;
+      this.type = '';
+      this.value = '';
+      this.checked = false;
+      this.dataset = {};
+      this.style = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this._text = '';
+      const self = this;
+      this.classList = {
+        _set() { return new Set(self.className.split(/\s+/).filter(Boolean)); },
+        add(...names) { const s = this._set(); for (const n of names) s.add(n); self.className = [...s].join(' '); },
+        remove(...names) { const s = this._set(); for (const n of names) s.delete(n); self.className = [...s].join(' '); },
+        toggle(name, force) {
+          const s = this._set();
+          const on = force === undefined ? !s.has(name) : Boolean(force);
+          if (on) s.add(name); else s.delete(name);
+          self.className = [...s].join(' ');
+        },
+        contains(name) { return this._set().has(name); }
+      };
+    }
+    get childNodes() { return this.children; }
+    get childElementCount() { return this.children.length; }
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this.children.map(c => c.textContent).join('');
+    }
+    set textContent(value) {
+      this.children = [];
+      this._text = value === null || value === undefined ? '' : String(value);
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n === null || n === undefined) continue;
+        const child = typeof n === 'string' ? Object.assign(new MockElement('#text'), { _text: n }) : n;
+        child.parentNode = this;
+        this.children.push(child);
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.children) c.parentNode = null;
+      this.children = [];
+      this._text = '';
+      this.append(...nodes);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatchEvent(event) {
+      for (const fn of this.listeners.get(event.type) ?? []) fn(event);
+    }
+    click() { this.dispatchEvent({ type: 'click', preventDefault() {} }); }
+    focus() {}
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some(c => c.contains?.(node));
+    }
+    find(predicate) {
+      if (predicate(this)) return this;
+      for (const c of this.children) {
+        const hit = c.find?.(predicate);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    findAll(predicate, out = []) {
+      if (predicate(this)) out.push(this);
+      for (const c of this.children) c.findAll?.(predicate, out);
+      return out;
+    }
+  }
+
+  class MockOption extends MockElement {
+    constructor(text, value = text) {
+      super('option');
+      this._text = String(text ?? '');
+      this.value = String(value ?? '');
+    }
+  }
+
+  const docListeners = new Map();
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    documentElement: { lang: 'en-US' },
+    createElement: tag => new MockElement(tag),
+    createTreeWalker: () => ({ nextNode: () => null }),
+    querySelectorAll: () => [],
+    dispatchEvent() {},
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    }
+  };
+  return { MockElement, MockOption, doc };
+}
+
+async function withMockBrowser(run) {
+  const prev = {
+    document: globalThis.document,
+    Option: globalThis.Option,
+    NodeFilter: globalThis.NodeFilter,
+    CustomEvent: globalThis.CustomEvent,
+    location: globalThis.location,
+    history: globalThis.history
+  };
+  const { MockElement, MockOption, doc } = createMockDom();
+  globalThis.document = doc;
+  globalThis.Option = MockOption;
+  globalThis.NodeFilter = { SHOW_TEXT: 4 };
+  globalThis.CustomEvent = class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+  globalThis.location = { pathname: '/', search: '', hash: '', reload() {} };
+  globalThis.history = { replaceState() {} };
+  try {
+    return await run({ MockElement, doc });
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.Option = prev.Option;
+    globalThis.NodeFilter = prev.NodeFilter;
+    globalThis.CustomEvent = prev.CustomEvent;
+    globalThis.location = prev.location;
+    globalThis.history = prev.history;
+    setLanguage('en');
+  }
+}
+
+test('task board host never renders blank on load failure, translates via t(), and recovers on retry', async () => {
+  await withMockBrowser(async ({ MockElement }) => {
+    setLanguage('en');
+    const root = new MockElement('main');
+    const specifiers = [];
+    let shouldFail = true;
+    let startedCount = 0;
+
+    const host = createTaskBoardHost({
+      root,
+      t,
+      loadModule: async specifier => {
+        specifiers.push(specifier);
+        if (shouldFail) throw new Error('Failed to fetch module');
+        return {
+          createTaskBoard: ({ root: mount }) => ({
+            start() { startedCount++; mount.replaceChildren(Object.assign(new MockElement('div'), { textContent: 'Board ready' })); },
+            stop() {},
+            reset() {},
+            refreshBadge() {},
+            onRealtimeEvent() {},
+            setRealtimeState() {},
+            availabilityChanged() {},
+            openTask() {},
+            openGoal() {},
+            render() {}
+          })
+        };
+      }
+    });
+
+    host.start();
+    // Immediately shows loading feedback before dynamic import settles (never blank).
+    assert.ok(root.childElementCount > 0);
+    assert.match(root.textContent, /Loading tasks/);
+
+    await new Promise(r => setTimeout(r, 0));
+    const alertBox = root.find(n => n.getAttribute?.('role') === 'alert');
+    assert.ok(alertBox, 'error alert must be visible when task-board.js fails to load');
+    assert.match(alertBox.textContent, /Could not load Tasks\./);
+    const retryBtn = alertBox.find(n => n.classList?.contains('tb-retry-btn'));
+    assert.ok(retryBtn, 'retry button must be rendered in load error state');
+    assert.equal(retryBtn.textContent, 'Retry');
+
+    // Verify zh localization via t()
+    setLanguage('zh');
+    host.render();
+    const zhAlert = root.find(n => n.getAttribute?.('role') === 'alert');
+    assert.match(zhAlert.textContent, /无法加载任务。/);
+    const zhRetry = zhAlert.find(n => n.classList?.contains('tb-retry-btn'));
+    assert.equal(zhRetry.textContent, '重试');
+
+    // Clicking retry uses a cache-busting query specifier and recovers cleanly.
+    shouldFail = false;
+    zhRetry.click();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(specifiers.length, 2);
+    assert.equal(specifiers[0], './task-board.js');
+    assert.match(specifiers[1], /^\.\/task-board\.js\?retry=1-/);
+    assert.equal(startedCount, 1);
+    assert.match(root.textContent, /Board ready/);
+
+    // If instance.start() throws later, the view still falls back to a visible error + Retry.
+    const throwingHost = createTaskBoardHost({
+      root,
+      t,
+      loadModule: async () => ({
+        createTaskBoard: () => ({
+          start() { throw new Error('Render crash'); },
+          stop() {},
+          reset() {},
+          setRealtimeState() {}
+        })
+      })
+    });
+    setLanguage('en');
+    throwingHost.start();
+    await new Promise(r => setTimeout(r, 0));
+    const crashAlert = root.find(n => n.getAttribute?.('role') === 'alert');
+    assert.ok(crashAlert);
+    assert.match(crashAlert.textContent, /Render crash/);
+    assert.ok(crashAlert.find(n => n.classList?.contains('tb-retry-btn')));
+  });
+});
+
+test('createTaskBoard shows visible translated error banner with retry on API errors and 404s', async () => {
+  await withMockBrowser(async ({ MockElement }) => {
+    setLanguage('en');
+    const root = new MockElement('main');
+    let mode = 'fail-goals';
+    let calls = 0;
+
+    const api = async path => {
+      calls++;
+      if (mode === 'fail-goals') {
+        const err = new Error('Gateway timeout');
+        err.status = 502;
+        throw err;
+      }
+      if (mode === 'fail-tasks') {
+        if (path === '/goals') return { items: [] };
+        if (path.startsWith('/tasks')) {
+          const err = new Error('Database busy');
+          err.status = 503;
+          throw err;
+        }
+        return { items: [], pm_id: null, paused: false, daily_task_cap: 20 };
+      }
+      if (mode === 'unsupported') {
+        const err = new Error('Not found');
+        err.status = 404;
+        throw err;
+      }
+      return { items: [], pm_id: null, paused: false, daily_task_cap: 20 };
+    };
+
+    const board = createTaskBoard({
+      root,
+      api,
+      t,
+      getMe: () => ({ id: 'hum_owner', kind: 'owner', name: 'Owner' }),
+      getPrincipals: () => [],
+      toast: () => {}
+    });
+
+    board.start();
+    await new Promise(r => setTimeout(r, 0));
+
+    // 1. Primary /goals failure shows visible alert + Retry button
+    const errBanner = root.find(n => n.classList?.contains('tb-banner-error'));
+    assert.ok(errBanner);
+    assert.equal(errBanner.hidden, false);
+    assert.match(errBanner.textContent, /Could not load Tasks\./);
+    assert.match(errBanner.textContent, /Gateway timeout/);
+    const retryBtn = errBanner.find(n => n.classList?.contains('tb-retry-btn'));
+    assert.ok(retryBtn);
+    assert.equal(retryBtn.textContent, 'Retry');
+
+    // 2. Clicking Retry when /tasks fails surfaces secondary failure instead of swallowing it
+    mode = 'fail-tasks';
+    const prevCalls = calls;
+    retryBtn.click();
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(calls > prevCalls);
+    assert.equal(errBanner.hidden, false);
+    assert.match(errBanner.textContent, /Database busy/);
+
+    // 3. Clicking Retry when API recovers hides the error banner
+    mode = 'ok';
+    retryBtn.click();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(errBanner.hidden, true);
+
+    // 4. 404 shows backend-update notice translated in EN and ZH with Retry
+    mode = 'unsupported';
+    await board.refresh({ manual: true });
+    const warnBanner = root.find(n => n.classList?.contains('tb-banner-warn'));
+    assert.ok(warnBanner);
+    assert.equal(warnBanner.hidden, false);
+    assert.match(warnBanner.textContent, /Backend update required/);
+    setLanguage('zh');
+    board.render();
+    assert.match(warnBanner.textContent, /需要更新后端/);
+    assert.equal(warnBanner.find(n => n.classList?.contains('tb-retry-btn')).textContent, '重试');
+  });
 });

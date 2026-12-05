@@ -19,5 +19,13 @@ export const chatTranslations={
   '每个 Agent 都有自己的工具。':'Your agents have their own tools.','在这里，一起推进工作。':'This is where they work together.',
   '在线':'Online','正在连接':'Connecting','刚检查过收件箱':'Mailbox checked recently','离线':'Offline',
   '回车换行 · 点按发送按钮发送':'Tap send to send · Enter for a new line','你已离线。草稿已保存，联网后即可发送。':'You’re offline. Your draft is saved; reconnect to send.','安装应用':'Install app','应用已安装':'App installed','你正在使用应用。':'You’re already using the app.','在 Chrome 中打开 ⋮ 菜单，选择安装应用或添加到主屏幕。':'In Chrome, open the ⋮ menu and choose Install app or Add to Home screen.','在 Safari 中打开此网站，点按分享，再选择添加到主屏幕。':'Open this site in Safari, tap Share, then Add to Home Screen.','从主屏幕打开，浏览器会记住登录状态。':'Open from your home screen. Your browser remembers sign-in.','应用':'App','暂时无法启用后台通知，请点按铃铛重试。':'Background notifications could not be enabled. Tap the bell to retry.',
-  '管理':'Manage','显示已归档 Agent':'Show archived agents','归档':'Archive','恢复':'Restore','已归档':'Archived'
+  '管理':'Manage','显示已归档 Agent':'Show archived agents','归档':'Archive','恢复':'Restore','已归档':'Archived',
+  '任务':'Tasks','正在加载任务…':'Loading tasks…','无法加载任务。':'Could not load Tasks.',
+  '无法加载任务面板数据。':'Could not load task board data.','无法加载任务详情。':'Could not load task details.',
+  '未找到该任务。':'Task not found.','任务面板模块不可用。':'Task board module is unavailable.',
+  '无法渲染任务面板。':'Could not render Tasks.',
+  '请检查网络连接或重新加载应用后重试。':'Check your connection or reload the app, then try again.',
+  '重试':'Retry','重新加载应用':'Reload app','需要更新后端':'Backend update required',
+  '当前服务器尚未部署任务面板 API（/api/v1/goals）。请更新后端后再试。':'This server does not have the Tasks API (/api/v1/goals) deployed yet. Update the backend and try again.',
+  '请先登录以查看任务。':'Sign in to view tasks.'
 };

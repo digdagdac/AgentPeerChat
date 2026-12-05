@@ -1,11 +1,11 @@
 /* Static app shell only. Never cache APIs, messages, credentials or invitation URLs. */
 importScripts('/pwa-assets.js');
-self.addEventListener('install',event=>event.waitUntil((async()=>{const cache=await caches.open(PWA_CACHE);await cache.addAll(PWA_ASSETS);await self.skipWaiting();})()));
+self.addEventListener('install',event=>event.waitUntil((async()=>{const cache=await caches.open(PWA_CACHE);await cache.addAll(PWA_ASSETS.map(path=>new Request(path,{cache:'reload'})));await self.skipWaiting();})()));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{await Promise.all((await caches.keys()).filter(k=>k.startsWith('agentpeerchat-shell-')&&k!==PWA_CACHE).map(k=>caches.delete(k)));await self.clients.claim();})()));
 self.addEventListener('fetch',event=>{
  const request=event.request,url=new URL(request.url);if(request.method!=='GET'||url.origin!==self.location.origin||url.pathname.startsWith('/api/')||url.search)return;
  if(request.mode==='navigate'){event.respondWith((async()=>{try{return await fetch(request,{cache:'no-store',signal:AbortSignal.timeout(4000)});}catch(error){const cache=await caches.open(PWA_CACHE);return cache.match(error.name==='TimeoutError'||error.name==='AbortError'?'/index.html':'/offline.html');}})());return;}
- if(PWA_ASSETS.includes(url.pathname))event.respondWith((async()=>{const cache=await caches.open(PWA_CACHE);return(await cache.match(url.pathname))||fetch(request);})());
+ if(PWA_ASSETS.includes(url.pathname))event.respondWith((async()=>{const cache=await caches.open(PWA_CACHE);try{const response=await fetch(request,{cache:'no-cache',signal:AbortSignal.timeout(4000)});if(response.ok&&response.status===200)await cache.put(url.pathname,response.clone());if(response.ok||response.status<500)return response;return(await cache.match(url.pathname))||response;}catch(error){const cached=await cache.match(url.pathname);if(cached)return cached;throw error;}})());
 });
 self.addEventListener('push',event=>event.waitUntil((async()=>{
  let data={};try{data=event.data?.json()||{};}catch{}const thread=typeof data.thread_id==='string'&&/^thr_[A-Za-z0-9_-]+$/.test(data.thread_id)?data.thread_id:null;
