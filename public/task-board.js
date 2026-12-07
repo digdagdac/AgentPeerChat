@@ -1,4 +1,4 @@
-// Task board v1 UI module. All paths and JSON shapes follow contract-v1.md.
+// Task board v2 UI module. All paths and JSON shapes follow contract-v1.md and contract-v2.md.
 
 export const TASK_STATUSES = [
   { key: 'awaiting_approval', label: '승인 대기', tone: 'amber', core: true },
@@ -45,15 +45,170 @@ export const EVENT_KINDS = {
   paused: '일시정지',
   resumed: '재개됨',
   reassigned: '담당자 변경',
+  reviewer_changed: '검토자 변경',
+  stalled: '멈춤',
+  availability_changed: '가용성 변경',
   goal_created: '목표 생성',
   goal_planned: '계획 완료',
   goal_done: '목표 완료',
   goal_cancelled: '목표 취소'
 };
 
+export const AVAILABILITY_STATES = {
+  available: { key: 'available', label: '사용 가능', tone: 'green' },
+  limited: { key: 'limited', label: '한도', tone: 'amber' },
+  offline: { key: 'offline', label: '오프라인', tone: 'red' }
+};
+
 const TERMINAL_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
-const REASSIGNABLE_STATUSES = new Set(['waiting', 'assigned', 'failed']);
+const V1_REASSIGNABLE_STATUSES = new Set(['waiting', 'assigned', 'failed']);
+const REASSIGNABLE_STATUSES = new Set(['waiting', 'assigned', 'in_progress', 'failed', 'in_review']);
+const STALL_RESOLVING_EVENTS = new Set([
+  'reassigned', 'started', 'progress', 'submitted', 'review_approved',
+  'done', 'cancelled', 'resumed', 'reviewer_changed', 'approved'
+]);
 const STATUS_MAP = new Map(TASK_STATUSES.map(item => [item.key, item]));
+
+export function normalizeFallbacks(value) {
+  let raw = value;
+  if (typeof raw === 'string' && raw.trim()) {
+    try { raw = JSON.parse(raw); } catch { raw = {}; }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [agentId, list] of Object.entries(raw)) {
+    if (typeof agentId !== 'string' || !agentId) continue;
+    const arr = Array.isArray(list) ? list : [];
+    const seen = new Set([agentId]);
+    const clean = [];
+    for (const id of arr) {
+      if (typeof id === 'string' && id && !seen.has(id)) {
+        seen.add(id);
+        clean.push(id);
+        if (clean.length >= 6) break;
+      }
+    }
+    if (clean.length > 0) out[agentId] = clean;
+  }
+  return out;
+}
+
+export function normalizeAvailabilityItem(item, nowMs = Date.now()) {
+  if (!item || typeof item !== 'object') return null;
+  const principal_id = typeof item.principal_id === 'string' && item.principal_id
+    ? item.principal_id
+    : (typeof item.id === 'string' && item.id ? item.id : '');
+  if (!principal_id) return null;
+  const state = ['available', 'limited', 'offline'].includes(item.state) ? item.state : 'available';
+  const until = typeof item.until === 'string' && item.until.trim() ? item.until.trim() : null;
+  const expired = state === 'limited' && until && Number.isFinite(Date.parse(until)) && Date.parse(until) <= nowMs;
+  const effective_state = ['available', 'limited', 'offline'].includes(item.effective_state)
+    ? item.effective_state
+    : (expired ? 'available' : state);
+  return {
+    principal_id,
+    name: typeof item.name === 'string' && item.name ? item.name : principal_id,
+    state,
+    effective_state,
+    until,
+    reason: typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim() : null,
+    set_by: typeof item.set_by === 'string' && item.set_by ? item.set_by : null,
+    updated_at: item.updated_at ?? null
+  };
+}
+
+function parseEventData(data) {
+  if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  if (typeof data === 'string' && data.trim()) {
+    try {
+      const parsed = JSON.parse(data);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+export function deriveTaskBadges(task, events = [], resolveName = id => id) {
+  const ordered = (Array.isArray(events) ? events : [])
+    .filter(ev => ev && typeof ev === 'object' && ev.kind)
+    .map((ev, index) => ({ ev, index }))
+    .sort((a, b) => {
+      const aSeq = Number(a.ev.seq), bSeq = Number(b.ev.seq);
+      if (Number.isFinite(aSeq) && Number.isFinite(bSeq) && aSeq !== bSeq) return aSeq - bSeq;
+      const aTime = Date.parse(a.ev.created_at ?? ''), bTime = Date.parse(b.ev.created_at ?? '');
+      if (Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime) return aTime - bTime;
+      return a.index - b.index;
+    })
+    .map(entry => entry.ev);
+
+  const badges = [];
+
+  let lastReassigned = null;
+  let lastSubmitted = null;
+  let lastStalledIndex = -1;
+  let lastStalledData = null;
+
+  for (let i = 0; i < ordered.length; i++) {
+    const ev = ordered[i];
+    if (ev.kind === 'reassigned') lastReassigned = ev;
+    if (ev.kind === 'submitted') lastSubmitted = ev;
+    if (ev.kind === 'stalled') {
+      lastStalledIndex = i;
+      lastStalledData = parseEventData(ev.data);
+    }
+  }
+
+  if (lastReassigned) {
+    const data = parseEventData(lastReassigned.data);
+    if (data.auto === true) {
+      badges.push({
+        kind: 'handoff',
+        tone: 'indigo',
+        labelKey: '인계됨',
+        from: typeof data.from === 'string' ? data.from : null
+      });
+    }
+  }
+
+  if (lastSubmitted) {
+    const data = parseEventData(lastSubmitted.data);
+    if (typeof data.proxy_by === 'string' && data.proxy_by.trim()) {
+      badges.push({
+        kind: 'proxy',
+        tone: 'purple',
+        labelKey: '대리 제출 (by {0})',
+        proxyBy: data.proxy_by,
+        proxyName: resolveName(data.proxy_by)
+      });
+    }
+  }
+
+  const terminal = TERMINAL_TASK_STATUSES.has(task?.status);
+  if (!terminal) {
+    let resolvedAfterStall = false;
+    if (lastStalledIndex >= 0) {
+      for (let i = lastStalledIndex + 1; i < ordered.length; i++) {
+        if (STALL_RESOLVING_EVENTS.has(ordered[i].kind)) {
+          resolvedAfterStall = true;
+          break;
+        }
+      }
+    }
+    if ((lastStalledIndex >= 0 && !resolvedAfterStall) || task?.stalled === true) {
+      badges.push({
+        kind: 'stalled',
+        tone: 'red',
+        labelKey: '멈춤',
+        reason: lastStalledData?.reason ?? null,
+        waitUntil: lastStalledData?.wait_until ?? null
+      });
+    }
+  }
+
+  return badges;
+}
 
 export function normalizeList(payload, ...keys) {
   if (Array.isArray(payload)) return payload;
@@ -69,10 +224,15 @@ export function normalizeSettings(payload) {
     ? (payload.settings && typeof payload.settings === 'object' ? payload.settings : payload)
     : {};
   const cap = Number(raw.daily_task_cap);
+  const handoff = Number(raw.handoff_minutes);
+  const proxyAgents = [...new Set(parseJsonArray(raw.proxy_agents).filter(v => typeof v === 'string' && v.trim()))];
   return {
     pm_id: typeof raw.pm_id === 'string' && raw.pm_id ? raw.pm_id : null,
     paused: Boolean(raw.paused),
     daily_task_cap: Number.isSafeInteger(cap) && cap >= 0 ? cap : 20,
+    fallbacks: normalizeFallbacks(raw.fallbacks),
+    handoff_minutes: Number.isSafeInteger(handoff) && handoff >= 0 ? handoff : 60,
+    proxy_agents: proxyAgents,
     updated_at: raw.updated_at ?? null
   };
 }
@@ -133,17 +293,23 @@ export function groupTasksByStatus(tasks = []) {
   return columns;
 }
 
-export function taskActionsFor(task, me, goal = null) {
-  if (!task || !me) return { canPause: false, canResume: false, canCancel: false, canReassign: false };
+export function taskActionsFor(task, me, goal = null, { v2 = true, pmId = null } = {}) {
+  if (!task || !me) return { canPause: false, canResume: false, canCancel: false, canReassign: false, canChangeReviewer: false };
   const isOwner = me.kind === 'owner';
-  const isGoalPm = Boolean(goal?.pm_id && goal.pm_id === me.id);
+  const isGoalPm = Boolean(goal ? goal.pm_id && goal.pm_id === me.id : (pmId && pmId === me.id));
   const terminal = TERMINAL_TASK_STATUSES.has(task.status);
+  const reassignable = v2 ? REASSIGNABLE_STATUSES : V1_REASSIGNABLE_STATUSES;
   return {
     canPause: isOwner && !terminal && task.status !== 'paused',
     canResume: isOwner && task.status === 'paused',
     canCancel: isOwner && !terminal,
-    canReassign: (isOwner || isGoalPm) && REASSIGNABLE_STATUSES.has(task.status)
+    canReassign: (isOwner || isGoalPm) && reassignable.has(task.status),
+    canChangeReviewer: v2 && (isOwner || isGoalPm) && !terminal
   };
+}
+
+export function availabilityStateMeta(state) {
+  return AVAILABILITY_STATES[state] ?? { key: state ?? 'available', label: state ?? '사용 가능', tone: 'muted' };
 }
 
 export function statusMeta(status) {
@@ -169,7 +335,7 @@ export function createTaskBoard({
   getPrincipals,
   avatar,
   toast,
-  t = s => s,
+  t = (s, ...v) => String(s).replace(/\{(\d+)\}/g, (_, i) => String(v[i] ?? `{${i}}`)),
   locale = () => 'ko-KR',
   onUnauthorized = () => {},
   openThread = () => {},
@@ -196,6 +362,7 @@ export function createTaskBoard({
     realtimeConnected: false,
     generation: 0,
     backendUnsupported: false,
+    v2Supported: false,
     loading: false,
     syncError: '',
     lastSyncedAt: 0,
@@ -213,7 +380,10 @@ export function createTaskBoard({
     approvals: [],
     unreadEvents: [],
     schedules: [],
+    availability: [],
     settings: normalizeSettings(null),
+    draftFallbacks: {},
+    draftProxyAgents: [],
     settingsDirty: false,
     settingsLoaded: false,
     editingScheduleId: null,
@@ -222,6 +392,7 @@ export function createTaskBoard({
   };
 
   const approvalNotes = new Map();
+  const taskEventsByTaskId = new Map();
   let pollTimer = null;
   let realtimeDebounce = null;
   let detailLoadToken = 0;
@@ -229,10 +400,67 @@ export function createTaskBoard({
   let busyRefresh = null;
 
   const isOwner = () => getMe()?.kind === 'owner';
+  const isCurrentPm = () => Boolean(getMe()?.id && state.settings.pm_id && getMe().id === state.settings.pm_id);
+  const canEditAvailability = item => Boolean(item) && (isOwner() || isCurrentPm() || (Boolean(getMe()?.id) && item.principal_id === getMe().id));
   const principalById = id => getPrincipals().find(p => p.id === id) ?? null;
+  const availabilityById = id => state.availability.find(a => a.principal_id === id) ?? null;
   const principalName = id => {
     if (!id) return '-';
-    return principalById(id)?.name ?? id;
+    return principalById(id)?.name ?? availabilityById(id)?.name ?? id;
+  };
+  const knownAgents = () => {
+    const out = [];
+    const seen = new Set();
+    for (const p of getPrincipals()) {
+      if (p && p.kind === 'agent' && p.active !== false && !seen.has(p.id)) {
+        seen.add(p.id);
+        out.push({ id: p.id, name: p.name || p.id });
+      }
+    }
+    for (const a of state.availability) {
+      if (a && a.principal_id && !seen.has(a.principal_id)) {
+        seen.add(a.principal_id);
+        out.push({ id: a.principal_id, name: a.name || a.principal_id });
+      }
+    }
+    return out;
+  };
+  const cloneFallbacks = map => {
+    const out = {};
+    for (const [k, v] of Object.entries(map || {})) {
+      if (Array.isArray(v) && v.length > 0) out[k] = [...v];
+    }
+    return out;
+  };
+  const toDateTimeLocalValue = iso => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const eventsForTask = task => {
+    if (!task) return [];
+    const merged = [];
+    const seen = new Set();
+    const pushEvent = ev => {
+      if (!ev || typeof ev !== 'object' || !ev.kind) return;
+      const key = ev.seq !== undefined && ev.seq !== null
+        ? `seq:${ev.seq}`
+        : `${ev.kind}:${ev.created_at ?? ''}:${ev.actor_id ?? ''}:${JSON.stringify(ev.data ?? {})}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push(ev);
+    };
+    if (Array.isArray(task.events)) task.events.forEach(pushEvent);
+    if (Array.isArray(task.recent_events)) task.recent_events.forEach(pushEvent);
+    if (task.last_event && typeof task.last_event === 'object') pushEvent(task.last_event);
+    const cached = taskEventsByTaskId.get(task.id);
+    if (Array.isArray(cached)) cached.forEach(pushEvent);
+    for (const ev of state.unreadEvents) {
+      if (ev && ev.task_id === task.id) pushEvent(ev);
+    }
+    return merged;
   };
   const formatTime = value => {
     if (!value) return '-';
@@ -416,6 +644,15 @@ export function createTaskBoard({
   detailOverlay.hidden = true;
   detailOverlay.setAttribute('aria-label', '작업 상세');
 
+  // Persistent Agent Availability card (v2 only; hidden if GET /agent-availability returns 404)
+  const availabilityCard = el('section', 'tb-card tb-availability-card');
+  availabilityCard.dataset.v2Section = 'availability';
+  availabilityCard.hidden = true;
+  const availabilityHeading = el('h2', '', t('에이전트 상태'));
+  const availabilityDesc = el('p', 'fine', t('에이전트의 작업 가능 상태를 관리합니다. 한도 또는 오프라인으로 변경하면 대체 담당자에게 자동 인계됩니다.'));
+  const availabilityListEl = el('div', 'tb-stack tb-availability-list');
+  availabilityCard.append(availabilityHeading, availabilityDesc, availabilityListEl);
+
   // Persistent Settings form
   const settingsCard = el('div', 'tb-card tb-settings-card');
   const settingsForm = el('form', 'tb-settings-form');
@@ -448,6 +685,40 @@ export function createTaskBoard({
   capInput.required = true;
   capLabel.append(capInput, el('small', 'field-hint', 'UTC 하루 기준으로 에이전트 1명이 시작할 수 있는 최대 작업 수입니다.'));
 
+  // v2 Settings fields (hidden if GET /agent-availability returns 404)
+  const v2SettingsWrap = el('div', 'tb-v2-settings');
+  v2SettingsWrap.dataset.v2Section = 'task-settings-v2';
+  v2SettingsWrap.hidden = true;
+
+  const handoffLabel = el('label', 'tb-field');
+  const handoffLabelText = el('span', 'tb-field-heading', t('진행 중 작업 인계 기준 (분)'));
+  const handoffInput = el('input');
+  handoffInput.type = 'number';
+  handoffInput.id = 'tb-setting-handoff';
+  handoffInput.name = 'handoff_minutes';
+  handoffInput.min = '0';
+  handoffInput.max = '10080';
+  handoffInput.step = '1';
+  handoffInput.value = '60';
+  const handoffHint = el('small', 'field-hint', t('에이전트 복귀 예정 시각이 이 시간보다 많이 남았거나 미정이면 진행 중인 작업을 대체 담당자에게 자동 인계합니다.'));
+  handoffLabel.append(handoffLabelText, handoffInput, handoffHint);
+
+  const fallbacksField = el('div', 'tb-field tb-fallbacks-field');
+  fallbacksField.dataset.v2Section = 'fallbacks';
+  const fallbacksHeading = el('span', 'tb-field-heading', t('대체 담당'));
+  const fallbacksHint = el('small', 'field-hint', t('에이전트가 한도/오프라인 상태일 때 순서대로 대체 투입할 에이전트를 지정합니다 (최대 6명, 미지정 에이전트는 자동 선택되지 않음).'));
+  const fallbackListEl = el('div', 'tb-fallback-list');
+  fallbacksField.append(fallbacksHeading, fallbacksHint, fallbackListEl);
+
+  const proxyField = el('div', 'tb-field tb-proxy-field');
+  proxyField.dataset.v2Section = 'proxy-agents';
+  const proxyHeading = el('span', 'tb-field-heading', t('대리 제출 에이전트'));
+  const proxyHint = el('small', 'field-hint', t('CLI가 없는 호스팅 봇(Muse, Grok, Dots 등)을 선택하면 배정 메시지에 PM 대리 제출 안내가 추가됩니다.'));
+  const proxyListEl = el('div', 'tb-proxy-list');
+  proxyField.append(proxyHeading, proxyHint, proxyListEl);
+
+  v2SettingsWrap.append(handoffLabel, fallbacksField, proxyField);
+
   const settingsActions = el('div', 'tb-form-actions');
   const settingsSaveBtn = el('button', 'primary', '설정 저장');
   settingsSaveBtn.type = 'submit';
@@ -458,12 +729,12 @@ export function createTaskBoard({
   const settingsReadOnlyNotice = el('p', 'fine tb-readonly-note', '소유자만 작업 설정을 변경할 수 있습니다.');
   settingsReadOnlyNotice.hidden = true;
 
-  for (const input of [pmSelect, pauseCheckbox, capInput]) {
+  for (const input of [pmSelect, pauseCheckbox, capInput, handoffInput]) {
     input.addEventListener('change', () => { state.settingsDirty = true; settingsStatus.textContent = ''; });
   }
-  settingsForm.append(pmLabel, pauseWrap, capLabel, settingsReadOnlyNotice, settingsActions);
+  settingsForm.append(pmLabel, pauseWrap, capLabel, v2SettingsWrap, settingsReadOnlyNotice, settingsActions);
   settingsCard.append(el('h2', '', '작업 보드 설정'), settingsForm);
-  settingsPanel.append(settingsCard);
+  settingsPanel.append(availabilityCard, settingsCard);
 
   settingsForm.addEventListener('submit', async event => {
     event.preventDefault();
@@ -474,11 +745,23 @@ export function createTaskBoard({
       paused: Boolean(pauseCheckbox.checked),
       daily_task_cap: dailyCap
     };
+    if (state.v2Supported) {
+      const handoffMinutes = Number(handoffInput.value);
+      if (!Number.isSafeInteger(handoffMinutes) || handoffMinutes < 0) {
+        settingsStatus.textContent = t('인계 기준 시간은 0 이상의 정수여야 합니다.');
+        return;
+      }
+      payload.fallbacks = normalizeFallbacks(state.draftFallbacks);
+      payload.handoff_minutes = handoffMinutes;
+      payload.proxy_agents = [...new Set(state.draftProxyAgents.filter(v => typeof v === 'string' && v.trim()))];
+    }
     settingsSaveBtn.disabled = true;
     settingsStatus.textContent = '저장 중…';
     try {
       const res = await api('/task-settings', { method: 'PUT', data: payload, key: nextKey() });
-      state.settings = normalizeSettings(res?.pm_id !== undefined || res?.settings ? res : payload);
+      state.settings = normalizeSettings(res?.pm_id !== undefined || res?.settings ? res : { ...state.settings, ...payload });
+      state.draftFallbacks = cloneFallbacks(state.settings.fallbacks);
+      state.draftProxyAgents = [...state.settings.proxy_agents];
       state.settingsDirty = false;
       state.settingsLoaded = true;
       settingsStatus.textContent = '저장되었습니다.';
@@ -664,14 +947,17 @@ export function createTaskBoard({
     try {
       const res = await api(`/tasks/${encodeURIComponent(taskId)}`);
       if (token !== detailLoadToken || gen !== state.generation) return;
+      const loadedEvents = normalizeList(res?.events ?? [], 'events', 'task_events');
+      taskEventsByTaskId.set(taskId, loadedEvents);
       state.taskDetail = {
         task: res?.task ?? res,
-        events: normalizeList(res?.events ?? [], 'events', 'task_events'),
+        events: loadedEvents,
         approvals: normalizeList(res?.approvals ?? [], 'approvals')
       };
       state.taskDetailLoading = false;
       state.taskDetailError = '';
       renderDetail();
+      if (state.viewActive && state.activeTab === 'board') renderBoard();
     } catch (error) {
       if (token !== detailLoadToken || gen !== state.generation) return;
       state.taskDetailLoading = false;
@@ -713,7 +999,11 @@ export function createTaskBoard({
 
         const requests = [
           api('/tasks?limit=200').then(r => ({ ok: true, value: normalizeList(r, 'tasks') })).catch(e => ({ ok: false, error: e })),
-          api('/task-settings').then(r => ({ ok: true, value: normalizeSettings(r) })).catch(e => ({ ok: false, error: e }))
+          api('/task-settings').then(r => ({ ok: true, value: normalizeSettings(r) })).catch(e => ({ ok: false, error: e })),
+          api('/agent-availability').then(r => ({
+            ok: true,
+            value: normalizeList(r, 'availability').map(item => normalizeAvailabilityItem(item)).filter(Boolean)
+          })).catch(e => ({ ok: false, error: e }))
         ];
         if (isOwner()) {
           requests.push(
@@ -734,7 +1024,7 @@ export function createTaskBoard({
           }
         }
 
-        const [tasksRes, settingsRes, approvalsRes, unreadRes, schedulesRes] = results;
+        const [tasksRes, settingsRes, availabilityRes, approvalsRes, unreadRes, schedulesRes] = results;
         const failedSecondary = results.find(item => !item.ok && item.error?.status !== 404);
         if (failedSecondary) {
           state.syncError = failedSecondary.error?.message || t('Could not load task board data.');
@@ -743,6 +1033,17 @@ export function createTaskBoard({
         if (settingsRes?.ok) {
           state.settings = settingsRes.value;
           state.settingsLoaded = true;
+          if (!state.settingsDirty) {
+            state.draftFallbacks = cloneFallbacks(state.settings.fallbacks);
+            state.draftProxyAgents = [...state.settings.proxy_agents];
+          }
+        }
+        if (availabilityRes?.ok) {
+          state.v2Supported = true;
+          state.availability = availabilityRes.value;
+        } else if (availabilityRes?.error?.status === 404) {
+          state.v2Supported = false;
+          state.availability = [];
         }
         if (approvalsRes?.ok) state.approvals = approvalsRes.value;
         else if (!isOwner()) state.approvals = [];
@@ -906,7 +1207,8 @@ export function createTaskBoard({
         cancel: '작업을 취소했습니다.',
         pause: '작업을 일시정지했습니다.',
         resume: '작업을 재개했습니다.',
-        reassign: '담당자를 변경했습니다.'
+        reassign: '담당자를 변경했습니다.',
+        reviewer: t('검토자를 변경했습니다.')
       };
       toast(labels[action] ?? '작업을 업데이트했습니다.');
       await Promise.all([refreshAll(), loadTaskDetail(task.id, { silent: true })]);
@@ -914,6 +1216,10 @@ export function createTaskBoard({
       if (error?.status === 409 && (error.code === 'version_conflict' || /version/i.test(error.message || ''))) {
         toast('다른 변경 사항이 먼저 적용되었습니다. 최신 상태로 새로고침했습니다.');
         await Promise.all([refreshAll(), loadTaskDetail(task.id, { silent: true })]);
+        return;
+      }
+      if (error?.status === 400 && error.code === 'reviewer_conflict') {
+        toast(t('검토자는 담당자와 달라야 합니다.'));
         return;
       }
       handleError(error);
@@ -1077,6 +1383,18 @@ export function createTaskBoard({
     }
     card.append(top);
 
+    const badges = deriveTaskBadges(task, eventsForTask(task), principalName);
+    if (badges.length > 0) {
+      const badgeRow = el('div', 'tb-task-badges');
+      for (const badge of badges) {
+        const label = badge.kind === 'proxy' ? t(badge.labelKey, badge.proxyName) : t(badge.labelKey);
+        const pill = el('span', `tb-pill tb-tone-${badge.tone}`, label);
+        pill.dataset.badge = badge.kind;
+        badgeRow.append(pill);
+      }
+      card.append(badgeRow);
+    }
+
     const snippetText = task.last_report || task.result_summary || task.description || '';
     if (snippetText) {
       const snippet = el('p', 'tb-task-snippet', snippetText);
@@ -1113,6 +1431,40 @@ export function createTaskBoard({
 
   function renderBoard() {
     boardPanel.replaceChildren();
+
+    // 0. Unavailable agents banner (v2 only)
+    if (state.v2Supported) {
+      const unavailable = state.availability.filter(item => item.effective_state !== 'available');
+      if (unavailable.length > 0) {
+        const banner = el('section', 'tb-banner tb-banner-warn tb-unavail-banner');
+        banner.dataset.v2Section = 'unavailable-banner';
+        banner.setAttribute('role', 'status');
+        const head = el('div', 'tb-unavail-head');
+        head.append(el('strong', '', t('사용 불가 에이전트 ({0})', unavailable.length)));
+        if (isOwner()) {
+          head.append(button(t('상태 관리 →'), 'text-button tb-inline-link', () => switchTab('settings')));
+        }
+        banner.append(head);
+
+        const list = el('ul', 'tb-unavail-list');
+        for (const item of unavailable) {
+          const li = el('li', 'tb-unavail-row');
+          const meta = availabilityStateMeta(item.effective_state);
+          const nameEl = el('strong', '', item.name || principalName(item.principal_id));
+          nameEl.dataset.userContent = '';
+          li.append(nameEl, el('span', `tb-pill tb-tone-${meta.tone}`, t(meta.label)));
+          if (item.until) li.append(el('span', 'fine', t('복귀 예정 {0}', formatTime(item.until))));
+          if (item.reason) {
+            const reasonEl = el('span', 'fine tb-unavail-reason', item.reason);
+            reasonEl.dataset.userContent = '';
+            li.append(reasonEl);
+          }
+          list.append(li);
+        }
+        banner.append(list);
+        boardPanel.append(banner);
+      }
+    }
 
     // 1. Goals section
     const goalsSection = el('section', 'tb-section');
@@ -1518,9 +1870,248 @@ export function createTaskBoard({
     }
   }
 
+  function renderAvailabilityList() {
+    availabilityHeading.textContent = t('에이전트 상태');
+    availabilityDesc.textContent = t('에이전트의 작업 가능 상태를 관리합니다. 한도 또는 오프라인으로 변경하면 대체 담당자에게 자동 인계됩니다.');
+    availabilityCard.hidden = !state.v2Supported;
+    if (!state.v2Supported) return;
+    if (availabilityCard.contains(document.activeElement)) return;
+
+    availabilityListEl.replaceChildren();
+    if (state.availability.length === 0) {
+      availabilityListEl.append(el('p', 'tb-empty', t('등록된 에이전트가 없습니다.')));
+      return;
+    }
+
+    for (const item of state.availability) {
+      const card = el('article', 'tb-avail-item');
+      card.dataset.principalId = item.principal_id;
+
+      const top = el('div', 'tb-avail-top');
+      const nameEl = el('strong', 'tb-avail-name', item.name || principalName(item.principal_id));
+      nameEl.dataset.userContent = '';
+      const meta = availabilityStateMeta(item.effective_state);
+      const chip = el('span', `tb-pill tb-tone-${meta.tone}`, t(meta.label));
+      chip.dataset.state = item.effective_state;
+      top.append(nameEl, chip);
+      if (item.until) {
+        top.append(el('span', 'fine tb-avail-until', t('해제 예정: {0}', formatTime(item.until))));
+      }
+      card.append(top);
+
+      if (item.reason) {
+        const reasonEl = el('p', 'fine tb-avail-reason', item.reason);
+        reasonEl.dataset.userContent = '';
+        card.append(reasonEl);
+      }
+
+      if (canEditAvailability(item)) {
+        const form = el('form', 'tb-avail-controls');
+        form.dataset.principalId = item.principal_id;
+
+        const stateSelect = el('select', 'tb-select-compact');
+        stateSelect.name = 'state';
+        stateSelect.dataset.control = 'avail-state';
+        stateSelect.setAttribute('aria-label', t('{0} 상태', item.name || item.principal_id));
+        for (const st of ['available', 'limited', 'offline']) {
+          stateSelect.append(new Option(t(availabilityStateMeta(st).label), st));
+        }
+        stateSelect.value = item.effective_state;
+
+        const untilInput = el('input');
+        untilInput.type = 'datetime-local';
+        untilInput.name = 'until';
+        untilInput.dataset.control = 'avail-until';
+        untilInput.setAttribute('aria-label', t('복귀 예정 시각 (선택)'));
+        untilInput.value = item.until ? toDateTimeLocalValue(item.until) : '';
+
+        const reasonInput = el('input');
+        reasonInput.type = 'text';
+        reasonInput.name = 'reason';
+        reasonInput.maxLength = 400;
+        reasonInput.dataset.control = 'avail-reason';
+        reasonInput.placeholder = t('사유 (예: 5시간 한도 초과)');
+        reasonInput.setAttribute('aria-label', t('상태 변경 사유'));
+        reasonInput.value = item.reason ?? '';
+
+        const syncDisabled = () => {
+          const isAvail = stateSelect.value === 'available';
+          untilInput.disabled = isAvail;
+          reasonInput.disabled = isAvail;
+        };
+        syncDisabled();
+        stateSelect.addEventListener('change', syncDisabled);
+
+        const applyBtn = el('button', 'secondary tb-btn-compact', t('상태 적용'));
+        applyBtn.type = 'submit';
+        applyBtn.dataset.action = 'save-availability';
+
+        form.addEventListener('submit', async event => {
+          event.preventDefault();
+          const nextState = stateSelect.value;
+          let nextUntil = null;
+          if (nextState !== 'available' && untilInput.value && untilInput.value.trim()) {
+            const parsed = new Date(untilInput.value.trim());
+            if (!Number.isNaN(parsed.getTime())) nextUntil = parsed.toISOString();
+          }
+          const nextReason = nextState !== 'available' && reasonInput.value.trim() ? reasonInput.value.trim() : null;
+          applyBtn.disabled = true;
+          try {
+            await api(`/agent-availability/${encodeURIComponent(item.principal_id)}`, {
+              method: 'PUT',
+              data: { state: nextState, until: nextUntil, reason: nextReason },
+              key: nextKey()
+            });
+            toast(t('{0} 상태를 업데이트했습니다.', item.name || item.principal_id));
+            await refreshAll();
+          } catch (error) {
+            handleError(error);
+          } finally {
+            applyBtn.disabled = false;
+          }
+        });
+
+        form.append(stateSelect, untilInput, reasonInput, applyBtn);
+        card.append(form);
+      }
+
+      availabilityListEl.append(card);
+    }
+  }
+
+  function renderFallbackEditor(agents, owner) {
+    fallbackListEl.replaceChildren();
+    if (agents.length === 0) {
+      fallbackListEl.append(el('p', 'fine', t('등록된 에이전트가 없습니다.')));
+      return;
+    }
+
+    for (const agent of agents) {
+      const row = el('div', 'tb-fallback-row');
+      row.dataset.agentId = agent.id;
+
+      const nameEl = el('span', 'tb-fallback-agent', agent.name);
+      nameEl.dataset.userContent = '';
+      row.append(nameEl);
+
+      const current = Array.isArray(state.draftFallbacks[agent.id]) ? state.draftFallbacks[agent.id] : [];
+      const chipsWrap = el('div', 'tb-fallback-chips');
+      if (current.length === 0) {
+        chipsWrap.append(el('span', 'fine', t('대체 담당 없음')));
+      } else {
+        current.forEach((targetId, idx) => {
+          const chip = el('span', 'tb-fallback-chip');
+          chip.dataset.fallbackId = targetId;
+          const label = el('span', 'tb-fallback-chip-name', `${idx + 1}. ${principalName(targetId)}`);
+          label.dataset.userContent = '';
+          chip.append(label);
+
+          if (owner) {
+            const upBtn = button('↑', 'tb-chip-btn', () => {
+              if (idx <= 0) return;
+              const next = [...current];
+              [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+              state.draftFallbacks[agent.id] = next;
+              state.settingsDirty = true;
+              settingsStatus.textContent = '';
+              renderFallbackEditor(agents, owner);
+            });
+            upBtn.dataset.action = 'fallback-up';
+            upBtn.setAttribute('aria-label', t('위로 이동'));
+            upBtn.disabled = idx === 0;
+
+            const downBtn = button('↓', 'tb-chip-btn', () => {
+              if (idx >= current.length - 1) return;
+              const next = [...current];
+              [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+              state.draftFallbacks[agent.id] = next;
+              state.settingsDirty = true;
+              settingsStatus.textContent = '';
+              renderFallbackEditor(agents, owner);
+            });
+            downBtn.dataset.action = 'fallback-down';
+            downBtn.setAttribute('aria-label', t('아래로 이동'));
+            downBtn.disabled = idx === current.length - 1;
+
+            const rmBtn = button('×', 'tb-chip-btn', () => {
+              const next = current.filter(id => id !== targetId);
+              if (next.length > 0) state.draftFallbacks[agent.id] = next;
+              else delete state.draftFallbacks[agent.id];
+              state.settingsDirty = true;
+              settingsStatus.textContent = '';
+              renderFallbackEditor(agents, owner);
+            });
+            rmBtn.dataset.action = 'fallback-remove';
+            rmBtn.setAttribute('aria-label', t('제거'));
+
+            chip.append(upBtn, downBtn, rmBtn);
+          }
+          chipsWrap.append(chip);
+        });
+      }
+      row.append(chipsWrap);
+
+      if (owner && current.length < 6) {
+        const candidates = agents.filter(other => other.id !== agent.id && !current.includes(other.id));
+        if (candidates.length > 0) {
+          const addRow = el('div', 'tb-fallback-add');
+          const select = el('select', 'tb-select-compact');
+          select.dataset.control = 'fallback-add-select';
+          select.setAttribute('aria-label', t('{0} 대체 담당 추가', agent.name));
+          select.append(new Option(t('대체 에이전트 선택…'), ''));
+          for (const candidate of candidates) {
+            select.append(new Option(candidate.name, candidate.id));
+          }
+          const addBtn = button(t('추가'), 'secondary tb-btn-compact', () => {
+            const chosen = select.value;
+            if (!chosen || chosen === agent.id || current.includes(chosen) || current.length >= 6) return;
+            state.draftFallbacks[agent.id] = [...current, chosen];
+            state.settingsDirty = true;
+            settingsStatus.textContent = '';
+            renderFallbackEditor(agents, owner);
+          });
+          addBtn.dataset.action = 'fallback-add';
+          addRow.append(select, addBtn);
+          row.append(addRow);
+        }
+      }
+
+      fallbackListEl.append(row);
+    }
+  }
+
+  function renderProxyAgentsEditor(agents, owner) {
+    proxyListEl.replaceChildren();
+    if (agents.length === 0) {
+      proxyListEl.append(el('p', 'fine', t('등록된 에이전트가 없습니다.')));
+      return;
+    }
+    const selected = new Set(state.draftProxyAgents);
+    for (const agent of agents) {
+      const opt = el('label', 'tb-proxy-option');
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.value = agent.id;
+      cb.dataset.control = 'proxy-agent';
+      cb.checked = selected.has(agent.id);
+      cb.disabled = !owner;
+      cb.addEventListener('change', () => {
+        if (cb.checked) selected.add(agent.id);
+        else selected.delete(agent.id);
+        state.draftProxyAgents = [...selected];
+        state.settingsDirty = true;
+        settingsStatus.textContent = '';
+      });
+      const labelSpan = el('span', '', agent.name);
+      labelSpan.dataset.userContent = '';
+      opt.append(cb, labelSpan);
+      proxyListEl.append(opt);
+    }
+  }
+
   function renderSettings() {
     const owner = isOwner();
-    const agents = getPrincipals().filter(p => p.kind === 'agent' && p.active);
+    const agents = knownAgents();
     const currentValue = state.settingsDirty ? pmSelect.value : (state.settings.pm_id ?? '');
 
     pmSelect.replaceChildren(new Option('(미지정)', ''));
@@ -1537,13 +2128,31 @@ export function createTaskBoard({
     if (!state.settingsDirty) {
       pauseCheckbox.checked = Boolean(state.settings.paused);
       capInput.value = String(state.settings.daily_task_cap ?? 20);
+      handoffInput.value = String(state.settings.handoff_minutes ?? 60);
+      state.draftFallbacks = cloneFallbacks(state.settings.fallbacks);
+      state.draftProxyAgents = [...state.settings.proxy_agents];
     }
 
     pmSelect.disabled = !owner;
     pauseCheckbox.disabled = !owner;
     capInput.disabled = !owner;
+    handoffInput.disabled = !owner;
     settingsSaveBtn.hidden = !owner;
     settingsReadOnlyNotice.hidden = owner;
+
+    renderAvailabilityList();
+
+    v2SettingsWrap.hidden = !state.v2Supported;
+    if (state.v2Supported) {
+      handoffLabelText.textContent = t('진행 중 작업 인계 기준 (분)');
+      handoffHint.textContent = t('에이전트 복귀 예정 시각이 이 시간보다 많이 남았거나 미정이면 진행 중인 작업을 대체 담당자에게 자동 인계합니다.');
+      fallbacksHeading.textContent = t('대체 담당');
+      fallbacksHint.textContent = t('에이전트가 한도/오프라인 상태일 때 순서대로 대체 투입할 에이전트를 지정합니다 (최대 6명, 미지정 에이전트는 자동 선택되지 않음).');
+      proxyHeading.textContent = t('대리 제출 에이전트');
+      proxyHint.textContent = t('CLI가 없는 호스팅 봇(Muse, Grok, Dots 등)을 선택하면 배정 메시지에 PM 대리 제출 안내가 추가됩니다.');
+      renderFallbackEditor(agents, owner);
+      renderProxyAgentsEditor(agents, owner);
+    }
   }
 
   function renderDetail() {
@@ -1552,8 +2161,11 @@ export function createTaskBoard({
       root.classList.remove('has-task-detail');
       return;
     }
-    // Preserve focus if typing an approval note inside the detail drawer
-    if (detailOverlay.contains(document.activeElement) && document.activeElement?.classList?.contains('tb-approval-note')) {
+    // Preserve focus if typing an approval note or control note inside the detail drawer
+    if (
+      detailOverlay.contains(document.activeElement)
+      && (document.activeElement?.classList?.contains('tb-approval-note') || document.activeElement?.classList?.contains('tb-detail-note'))
+    ) {
       return;
     }
     detailOverlay.hidden = false;
@@ -1572,6 +2184,13 @@ export function createTaskBoard({
       const sub = el('div', 'tb-detail-badges');
       sub.append(el('span', `tb-pill tb-tone-${st.tone}`, st.label), el('code', 'tb-id', cachedTask.id));
       if (cachedTask.version !== undefined) sub.append(el('span', 'tb-chip', `v${cachedTask.version}`));
+      const detailBadges = deriveTaskBadges(cachedTask, eventsForTask(cachedTask), principalName);
+      for (const badge of detailBadges) {
+        const label = badge.kind === 'proxy' ? t(badge.labelKey, badge.proxyName) : t(badge.labelKey);
+        const pill = el('span', `tb-pill tb-tone-${badge.tone}`, label);
+        pill.dataset.badge = badge.kind;
+        sub.append(pill);
+      }
       titleWrap.append(sub);
     }
     topBar.append(back, titleWrap);
@@ -1597,9 +2216,9 @@ export function createTaskBoard({
     const task = cachedTask;
     const goal = task.goal_id ? state.goals.find(g => g.id === task.goal_id) : null;
 
-    // Action buttons (owner / PM reassign)
-    const perms = taskActionsFor(task, getMe(), goal);
-    if (perms.canPause || perms.canResume || perms.canCancel || perms.canReassign) {
+    // Action buttons (owner / PM reassign & reviewer change)
+    const perms = taskActionsFor(task, getMe(), goal, { v2: state.v2Supported, pmId: state.settings.pm_id });
+    if (perms.canPause || perms.canResume || perms.canCancel || perms.canReassign || perms.canChangeReviewer) {
       const actionCard = el('section', 'tb-detail-section tb-detail-actions');
       const row = el('div', 'tb-btn-row');
       if (perms.canPause) {
@@ -1618,27 +2237,147 @@ export function createTaskBoard({
       }
       if (row.childNodes.length) actionCard.append(row);
 
+      const agents = knownAgents();
+      const formatAgentOption = agent => {
+        if (!state.v2Supported) return agent.name;
+        const avail = availabilityById(agent.id);
+        if (avail && avail.effective_state !== 'available') {
+          return `${agent.name} (${t(availabilityStateMeta(avail.effective_state).label)})`;
+        }
+        return agent.name;
+      };
+
       if (perms.canReassign) {
+        const group = el('div', 'tb-control-group');
+        group.dataset.section = 'reassign-control';
+        group.append(el('span', 'tb-control-label', t('담당자 변경')));
+
         const reassignRow = el('div', 'tb-reassign-row');
         const select = el('select', 'tb-select-compact');
-        select.setAttribute('aria-label', '새 담당자 선택');
-        const agents = getPrincipals().filter(p => p.kind === 'agent' && p.active);
+        select.dataset.control = 'reassign-assignee';
+        select.setAttribute('aria-label', t('새 담당자 선택'));
         for (const agent of agents) {
-          select.append(new Option(agent.name, agent.id));
+          select.append(new Option(formatAgentOption(agent), agent.id));
         }
         if (task.assignee_id && agents.some(a => a.id === task.assignee_id)) {
           select.value = task.assignee_id;
         }
-        const reassignBtn = button('담당자 변경', 'secondary tb-btn-compact', async () => {
+        reassignRow.append(select);
+
+        let reviewerSelect = null;
+        let noteInput = null;
+        const errLine = el('p', 'error');
+        errLine.setAttribute('role', 'alert');
+
+        if (state.v2Supported) {
+          reviewerSelect = el('select', 'tb-select-compact');
+          reviewerSelect.dataset.control = 'reassign-reviewer';
+          reviewerSelect.setAttribute('aria-label', t('검토자 함께 변경 (선택)'));
+          reviewerSelect.append(new Option(t('검토자 유지'), '__keep__'));
+          reviewerSelect.append(new Option(t('검토자 없음'), ''));
+          for (const agent of agents) {
+            reviewerSelect.append(new Option(formatAgentOption(agent), agent.id));
+          }
+          reviewerSelect.value = '__keep__';
+          reassignRow.append(reviewerSelect);
+
+          noteInput = el('input', 'tb-detail-note');
+          noteInput.type = 'text';
+          noteInput.maxLength = 4000;
+          noteInput.dataset.control = 'reassign-note';
+          noteInput.placeholder = t('인계 메모 (선택)');
+          noteInput.setAttribute('aria-label', t('인계 메모 (선택)'));
+        }
+
+        const reassignBtn = button(t('담당자 변경'), 'secondary tb-btn-compact', async () => {
           if (!select.value) return;
+          errLine.textContent = '';
+          const payload = { assignee_id: select.value };
+          if (state.v2Supported) {
+            let effectiveReviewer = task.reviewer_id ?? null;
+            if (reviewerSelect && reviewerSelect.value !== '__keep__') {
+              payload.reviewer_id = reviewerSelect.value || null;
+              effectiveReviewer = payload.reviewer_id;
+            }
+            if (effectiveReviewer && effectiveReviewer === payload.assignee_id) {
+              errLine.textContent = t('검토자는 담당자와 달라야 합니다.');
+              return;
+            }
+            const noteText = noteInput?.value?.trim() ?? '';
+            if (noteText) payload.note = noteText;
+          }
           reassignBtn.disabled = true;
-          try { await mutateTask(task, 'reassign', { assignee_id: select.value }); }
+          try { await mutateTask(task, 'reassign', payload); }
           finally { reassignBtn.disabled = false; }
         });
+        reassignBtn.dataset.action = 'reassign';
         reassignBtn.disabled = agents.length === 0;
-        reassignRow.append(select, reassignBtn);
-        actionCard.append(reassignRow);
+        reassignRow.append(reassignBtn);
+        group.append(reassignRow);
+        if (noteInput) group.append(noteInput);
+        group.append(errLine);
+        actionCard.append(group);
       }
+
+      if (perms.canChangeReviewer) {
+        const group = el('div', 'tb-control-group');
+        group.dataset.section = 'reviewer-control';
+        group.dataset.v2Section = 'reviewer-control';
+        group.append(el('span', 'tb-control-label', t('검토자 변경')));
+
+        const reviewerRow = el('div', 'tb-reassign-row');
+        const reviewerSelect = el('select', 'tb-select-compact');
+        reviewerSelect.dataset.control = 'reviewer-select';
+        reviewerSelect.setAttribute('aria-label', t('새 검토자 선택'));
+        reviewerSelect.append(new Option(t('검토자 없음'), ''));
+        const seenReviewers = new Set();
+        for (const agent of agents) {
+          if (agent.id === task.assignee_id) continue;
+          seenReviewers.add(agent.id);
+          reviewerSelect.append(new Option(formatAgentOption(agent), agent.id));
+        }
+        for (const p of getPrincipals()) {
+          if (p && p.kind === 'owner' && p.active !== false && p.id !== task.assignee_id && !seenReviewers.has(p.id)) {
+            seenReviewers.add(p.id);
+            reviewerSelect.append(new Option(p.name || p.id, p.id));
+          }
+        }
+        if (task.reviewer_id && !seenReviewers.has(task.reviewer_id) && task.reviewer_id !== task.assignee_id) {
+          reviewerSelect.append(new Option(principalName(task.reviewer_id), task.reviewer_id));
+        }
+        reviewerSelect.value = task.reviewer_id && task.reviewer_id !== task.assignee_id ? task.reviewer_id : '';
+
+        const noteInput = el('input', 'tb-detail-note');
+        noteInput.type = 'text';
+        noteInput.maxLength = 4000;
+        noteInput.dataset.control = 'reviewer-note';
+        noteInput.placeholder = t('검토자 변경 메모 (선택)');
+        noteInput.setAttribute('aria-label', t('검토자 변경 메모 (선택)'));
+
+        const errLine = el('p', 'error');
+        errLine.setAttribute('role', 'alert');
+
+        const reviewerBtn = button(t('검토자 변경'), 'secondary tb-btn-compact', async () => {
+          errLine.textContent = '';
+          const nextReviewerId = reviewerSelect.value || null;
+          if (nextReviewerId && nextReviewerId === task.assignee_id) {
+            errLine.textContent = t('검토자는 담당자와 달라야 합니다.');
+            return;
+          }
+          const payload = { reviewer_id: nextReviewerId };
+          const noteText = noteInput.value.trim();
+          if (noteText) payload.note = noteText;
+          reviewerBtn.disabled = true;
+          try { await mutateTask(task, 'reviewer', payload); }
+          finally { reviewerBtn.disabled = false; }
+        });
+        reviewerBtn.dataset.action = 'change-reviewer';
+
+        reviewerRow.append(reviewerSelect, reviewerBtn);
+        group.append(reviewerRow, noteInput, errLine);
+        actionCard.append(group);
+      }
+
       body.append(actionCard);
     }
 
@@ -1756,12 +2495,26 @@ export function createTaskBoard({
       const timeline = el('ol', 'tb-timeline');
       for (const ev of events) {
         const li = el('li', 'tb-timeline-item');
+        const evData = parseEventData(ev.data);
         const top = el('div', 'tb-timeline-top');
         top.append(
-          el('span', 'tb-chip', eventKindLabel(ev.kind)),
+          el('span', 'tb-chip', t(eventKindLabel(ev.kind))),
           el('strong', '', principalName(ev.actor_id)),
           el('time', 'fine', formatTime(ev.created_at))
         );
+        if (ev.kind === 'reassigned' && evData.auto === true) {
+          top.append(el('span', 'tb-pill tb-tone-indigo', t('자동 인계')));
+        }
+        if (ev.kind === 'submitted' && typeof evData.proxy_by === 'string' && evData.proxy_by.trim()) {
+          top.append(el('span', 'tb-pill tb-tone-purple', t('대리 제출 (by {0})', principalName(evData.proxy_by))));
+        }
+        if (ev.kind === 'stalled') {
+          if (evData.reason === 'no_fallback') {
+            top.append(el('span', 'tb-pill tb-tone-red', t('대체 담당 없음')));
+          } else if (evData.wait_until) {
+            top.append(el('span', 'tb-pill tb-tone-amber', t('복귀 대기: {0}', formatTime(evData.wait_until))));
+          }
+        }
         li.append(top);
         if (ev.body) {
           const b = el('p', 'tb-prewrap', ev.body);
@@ -1842,6 +2595,7 @@ export function createTaskBoard({
     state.generation++;
     state.viewActive = false;
     state.backendUnsupported = false;
+    state.v2Supported = false;
     state.loading = false;
     state.syncError = '';
     state.lastSyncedAt = 0;
@@ -1858,13 +2612,17 @@ export function createTaskBoard({
     state.approvals = [];
     state.unreadEvents = [];
     state.schedules = [];
+    state.availability = [];
     state.settings = normalizeSettings(null);
+    state.draftFallbacks = {};
+    state.draftProxyAgents = [];
     state.settingsDirty = false;
     state.settingsLoaded = false;
     state.editingScheduleId = null;
     state.goalComposeSignature = '';
     state.goalComposeKey = '';
     approvalNotes.clear();
+    taskEventsByTaskId.clear();
     clearPoll();
     clearTimeout(realtimeDebounce);
     updateNavBadges();

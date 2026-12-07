@@ -129,8 +129,19 @@
 .tb-mini-avatar{width:20px!important;height:20px!important;font-size:10px!important;border-radius:6px!important}
 .tb-mini-avatar .avatar-presence{display:none!important}
 .tb-task-tags{display:flex;gap:4px;flex-wrap:wrap}
+.tb-task-badges{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.tb-task-badges .tb-pill{max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .tb-task-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}
 .tb-id{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+
+/* Unavailable agents banner */
+.tb-unavail-banner{display:flex;flex-direction:column;gap:8px}
+.tb-unavail-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.tb-unavail-head strong{font-size:13px}
+.tb-unavail-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.tb-unavail-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}
+.tb-unavail-row strong{overflow-wrap:anywhere}
+.tb-unavail-reason{overflow-wrap:anywhere}
 
 /* Approvals & Unread Events */
 .tb-approval-top,.tb-event-top,.tb-schedule-item-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
@@ -144,9 +155,32 @@
 .tb-event-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 
 /* Settings & Schedules */
-.tb-settings-card{max-width:680px}
+.tb-settings-card,.tb-availability-card{max-width:680px}
 .tb-field{margin:14px 0}
 .tb-field select,.tb-field input,.tb-field textarea{min-height:42px;background:var(--base)}
+.tb-field-heading{display:block;font-size:13px;font-weight:600;margin-bottom:4px}
+.tb-v2-settings{margin-top:16px;padding-top:6px;border-top:1px solid var(--line)}
+.tb-avail-item{padding:12px;border-radius:8px;background:var(--base);border:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.tb-avail-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tb-avail-name{font-size:13px;font-weight:650;overflow-wrap:anywhere}
+.tb-avail-reason{font-size:12px;overflow-wrap:anywhere;margin:0}
+.tb-avail-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:center}
+.tb-avail-controls input,.tb-avail-controls select{width:100%;min-height:40px;margin:0;background:var(--sidebar)}
+.tb-avail-controls button{justify-self:start}
+.tb-fallback-list{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.tb-fallback-row{padding:10px 12px;border-radius:8px;background:var(--base);border:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.tb-fallback-agent{font-size:13px;font-weight:650;overflow-wrap:anywhere}
+.tb-fallback-chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.tb-fallback-chip{display:inline-flex;align-items:center;gap:4px;padding:3px 6px 3px 8px;border-radius:6px;background:var(--raised);border:1px solid var(--line);font-size:12px;max-width:100%}
+.tb-fallback-chip-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tb-chip-btn{min-width:26px;min-height:26px;padding:0 4px;font-size:11px;border-radius:4px;background:transparent;border:1px solid transparent;color:var(--muted)}
+.tb-chip-btn:hover:not(:disabled){background:var(--hover);color:var(--ink);border-color:var(--line)}
+.tb-fallback-add{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.tb-fallback-add select{flex:1;min-width:140px}
+.tb-proxy-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.tb-proxy-option{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:6px 12px;border-radius:8px;background:var(--base);border:1px solid var(--line);font-size:13px;cursor:pointer;max-width:100%}
+.tb-proxy-option input{width:18px;height:18px;margin:0;flex-shrink:0}
+.tb-proxy-option span{overflow-wrap:anywhere}
 .tb-toggle-row{display:flex;align-items:flex-start;gap:12px;padding:14px;border-radius:8px;border:1px solid var(--line);background:var(--base);margin:14px 0;cursor:pointer}
 .tb-toggle-row input{width:20px;height:20px;margin-top:2px;flex-shrink:0}
 .tb-toggle-row strong{display:block;font-size:13px;margin-bottom:4px}
@@ -167,6 +201,10 @@
 .tb-detail-body{flex:1;overflow-y:auto;padding:18px;display:flex;flex-direction:column;gap:18px;overscroll-behavior:contain}
 .tb-detail-section h3{font-size:13px;color:var(--muted);margin-bottom:8px;font-weight:650}
 .tb-detail-actions{display:flex;flex-direction:column;gap:10px;padding:12px;border-radius:8px;background:var(--base);border:1px solid var(--line)}
+.tb-control-group{display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+.tb-control-group:first-child{padding-top:0;border-top:0}
+.tb-control-label{font-size:12px;font-weight:600;color:var(--muted)}
+.tb-detail-note{margin:0;width:100%;min-height:40px;background:var(--sidebar);border:1px solid var(--line);border-radius:7px;padding:8px 10px;font-size:13px}
 .tb-reassign-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .tb-reassign-row select{flex:1;min-width:140px}
 .tb-meta-grid{margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;padding:12px;border-radius:8px;background:var(--base);border:1px solid var(--line);font-size:12px}
@@ -189,13 +227,16 @@
   .tb-header{gap:10px;margin-bottom:14px}
   .tb-header h1{font-size:22px}
   .tb-card{padding:14px}
-  .tb-goal-input,.tb-approval-note,.tb-field input,.tb-field select,.tb-field textarea,.tb-select-compact{font-size:16px}
+  .tb-goal-input,.tb-approval-note,.tb-field input,.tb-field select,.tb-field textarea,.tb-select-compact,.tb-avail-controls input,.tb-avail-controls select,.tb-detail-note{font-size:16px}
   .tb-tabs{gap:4px;padding:4px}
   .tb-tab{flex:1 1 auto;padding:8px 10px;font-size:12px}
   .tb-goal-list{grid-template-columns:minmax(0,1fr)}
   .tb-board-columns{grid-template-columns:minmax(0,1fr)}
   .tb-schedule-grid{grid-template-columns:minmax(0,1fr)}
   .tb-meta-grid{grid-template-columns:minmax(0,1fr)}
+  .tb-avail-controls{grid-template-columns:minmax(0,1fr)}
+  .tb-avail-controls button,.tb-fallback-add select,.tb-fallback-add button,.tb-reassign-row select,.tb-reassign-row button{width:100%;min-width:0}
+  .tb-proxy-option{flex:1 1 140px}
   .tb-select-compact{width:100%}
   .tb-board-filters{width:100%}
   .tb-composer-hint{min-width:0}
