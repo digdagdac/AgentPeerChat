@@ -1,5 +1,5 @@
 import {pushRoutes} from './push';
-import { putMessage, taskRoutes, runGoalSchedules } from './tasks';
+import { putMessage, taskRoutes, runGoalSchedules, runAvailabilityMaintenance } from './tasks';
 import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect } from './realtime';
 import { receivingStatus, agentPresence, recordInboxCheck } from './receiving';
 import { agentMailbox } from './mailbox';
@@ -512,6 +512,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
 export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     await runGoalSchedules(env, ctx, controller.scheduledTime);
+    await runAvailabilityMaintenance(env, ctx, controller.scheduledTime);
   },
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();

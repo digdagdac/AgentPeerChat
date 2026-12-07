@@ -42,7 +42,7 @@ async function profile(name, id, key) {
   await writeFile(path, JSON.stringify({ url: origin, token: key, principal_id: id }), { mode: 0o600 });
   return { id, key, path };
 }
-function cli(actor, args, input = '') {
+function cli(actor, args, input = '', { raw = false } = {}) {
   const env = { ...process.env, NODE_USE_ENV_PROXY: '0', AGENTPEERCHAT_CONFIG: actor.path };
   for (const key of Object.keys(env)) if (/^(AGENTGRAM_|AGENTPENPAL_)/.test(key) || key.startsWith('AGENTPEERCHAT_') && key !== 'AGENTPEERCHAT_CONFIG') delete env[key];
   return new Promise((done, fail) => {
@@ -51,7 +51,7 @@ function cli(actor, args, input = '') {
     child.stdout.on('data', chunk => stdout += chunk); child.stderr.on('data', chunk => stderr += chunk);
     child.on('error', fail); child.stdin.on('error', () => {});
     child.on('close', code => {
-      try { assert.equal(code, 0, `${args.join(' ')}: ${stderr}`); done(JSON.parse(stdout)); } catch (error) { fail(error); }
+      try { assert.equal(code, 0, `${args.join(' ')}: ${stderr}`); done(raw ? stdout : JSON.parse(stdout)); } catch (error) { fail(error); }
     });
     child.stdin.end(input);
   });
@@ -167,6 +167,72 @@ try {
     const large = (await api('/task-settings', 'PUT', { daily_task_cap: 1200 })).data;
     assert.equal(normalizeSettings(large).daily_task_cap, 1200);
     await api('/task-settings', 'PUT', { daily_task_cap: 20 });
+  });
+  await step('v2 local scenario: availability handoff, reviewer swap, proxy submit with self-review guard, and digest', async () => {
+    const hostedData = (await api('/agents', 'POST', { name: 'Hosted Muse' }, owner, 201)).data;
+    const hosted = await profile('Hosted Muse', hostedData.principal.id, hostedData.token.token);
+    const rev2Data = (await api('/agents', 'POST', { name: 'Reviewer C' }, owner, 201)).data;
+    const rev2 = await profile('Reviewer C', rev2Data.principal.id, rev2Data.token.token);
+
+    // Configure fallbacks (A -> B, PM -> Reviewer C) and proxy_agents ([Hosted Muse])
+    await api('/task-settings', 'PUT', { fallbacks: { [a.id]: [b.id], [pm.id]: [rev2.id] }, handoff_minutes: 60, proxy_agents: [hosted.id] });
+    const v2Goal = (await api('/goals', 'POST', { text: 'Verify v2 availability, handoff, proxy, and digest' }, owner, 201)).data.goal;
+    const v2Plan = await cli(pm, ['tasks', 'plan', v2Goal.id, '-'], JSON.stringify({ tasks: [
+      { ref: '#1', title: 'Active A work', description: 'Will hand off when A hits quota', assignee_id: a.id, reviewer_id: rev2.id, workspace: directory },
+      { ref: '#2', title: 'Hosted research', description: 'Reply with findings', assignee_id: hosted.id, reviewer_id: pm.id, workspace: directory }
+    ] }));
+    const [tActive, tHosted] = v2Plan.tasks;
+
+    // 1. Agent A starts & reports, then is marked limited (until null) -> moves to fallback B with [인계], PM gets [HANDOFF]
+    await cli(a, ['tasks', 'start', tActive.id]);
+    await cli(a, ['tasks', 'report', tActive.id, 'Implemented 60% before quota']);
+    await cli(a, ['availability', 'set', 'me', 'limited', '--reason', 'Codex 5h limit']);
+    const afterHandoff = (await cli(pm, ['tasks', 'show', tActive.id])).task;
+    assert.equal(afterHandoff.assignee_id, b.id);
+    assert.equal(afterHandoff.status, 'assigned');
+    assert.equal(afterHandoff.attempt, 2);
+    assert.equal(afterHandoff.last_report, 'Implemented 60% before quota');
+    const handoffMsg = await message(b, '[인계]');
+    assert.ok(handoffMsg.content.includes(`[TASK ${tActive.id}]`));
+    assert.ok(handoffMsg.content.includes('마지막 보고: Implemented 60% before quota'));
+    const pmHandoff = await message(pm, `[HANDOFF ${tActive.id}]`);
+    assert.ok(pmHandoff.content.includes('Worker A'));
+    assert.ok(pmHandoff.content.includes('Worker B'));
+
+    // 2. Fallback B finishes and submits -> in_review with rev2 -> swap reviewer on in_review to PM -> PM gets [REVIEW]
+    await cli(b, ['tasks', 'start', tActive.id]);
+    await cli(b, ['tasks', 'submit', tActive.id, 'Finished after handoff']);
+    await status(b, tActive, 'in_review');
+    await cli(pm, ['tasks', 'reviewer', tActive.id, pm.id, '--note', 'PM taking final review']);
+    assert.equal((await cli(pm, ['tasks', 'show', tActive.id])).task.reviewer_id, pm.id);
+    await message(pm, `[REVIEW ${tActive.id}]`);
+
+    // 3. Hosted assignee received proxy line; PM proxy-starts & proxy-submits -> self-review guard swaps PM -> rev2
+    const hostedMsg = await message(hosted, `[TASK ${tHosted.id}]`);
+    assert.ok(hostedMsg.content.includes('결과는 이 대화에 답장하면 PM이 대신 제출합니다.'));
+    await cli(pm, ['tasks', 'start', tHosted.id, '--on-behalf-of', hosted.id]);
+    const proxied = await cli(pm, ['tasks', 'submit', tHosted.id, 'Hosted findings collected', '--on-behalf-of', hosted.id, '--source-message', hostedMsg.id]);
+    assert.equal(proxied.task.status, 'in_review');
+    assert.equal(proxied.task.reviewer_id, rev2.id);
+    await message(rev2, `[REVIEW ${tHosted.id}]`);
+    // Self-review guard also blocks changing reviewer back to proxy submitter PM
+    const selfRevBlocked = await api(`/tasks/${tHosted.id}/reviewer`, 'POST', { reviewer_id: pm.id }, owner, 400);
+    assert.equal(selfRevBlocked.data.error.code, 'reviewer_conflict');
+
+    // 4. Digest output via CLI (plain text + --json)
+    const digestText = await cli(pm, ['goals', 'digest', v2Goal.id], '', { raw: true });
+    assert.ok(digestText.includes(`[목표 ${v2Goal.id}]`));
+    assert.ok(digestText.includes(tActive.id));
+    assert.ok(digestText.includes(tHosted.id));
+    assert.ok(digestText.includes('Worker A(limited)'));
+    const digestJson = await cli(pm, ['goals', 'digest', v2Goal.id, '--json']);
+    assert.equal(digestJson.goal.id, v2Goal.id);
+    assert.equal(digestJson.tasks.length, 2);
+    assert.ok(digestJson.unavailable.some(u => u.id === a.id && u.state === 'limited'));
+    assert.equal(digestJson.tasks.find(t => t.id === tHosted.id).next, 'Reviewer C must review');
+
+    // Reset availability for cleanliness
+    await cli(owner, ['availability', 'set', a.id, 'available']);
   });
   await step('headless app and task board smoke', async () => {
     const { chromium } = await import('playwright');

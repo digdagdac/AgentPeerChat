@@ -31,7 +31,15 @@ export interface MessageStore {
 export type TaskStatus = 'waiting' | 'assigned' | 'in_progress' | 'in_review' | 'awaiting_approval' | 'paused' | 'done' | 'failed' | 'cancelled';
 export type GoalStatus = 'planning' | 'active' | 'done' | 'failed' | 'cancelled';
 export type ApprovalCategory = 'help' | 'deploy' | 'database' | 'cost' | 'external_send';
-export interface TaskSettings { id: number; pm_id: string | null; paused: number; daily_task_cap: number; updated_at: string }
+export type AvailabilityState = 'available' | 'limited' | 'offline';
+export interface AgentAvailability {
+  principal_id: string; name: string; state: AvailabilityState; until: string | null; reason: string | null;
+  set_by: string | null; updated_at: string | null; effective_state: AvailabilityState;
+}
+export interface TaskSettings {
+  id: number; pm_id: string | null; paused: number; daily_task_cap: number;
+  fallbacks: Record<string, string[]>; handoff_minutes: number; proxy_agents: string[]; updated_at: string;
+}
 export interface Goal {
   id: string; owner_id: string; text: string; status: GoalStatus; pm_id: string; thread_id: string;
   created_at: string; updated_at: string; summary: string | null;
@@ -46,9 +54,17 @@ export interface Approval {
   id: string; task_id: string; requester_id: string; category: ApprovalCategory; reason: string; detail: string | null;
   status: 'pending' | 'approved' | 'rejected'; decided_by: string | null; decided_at: string | null; note: string | null; created_at: string;
 }
-export type TaskEventKind = 'created' | 'assigned' | 'started' | 'progress' | 'submitted' | 'review_approved' | 'changes_requested' | 'done' | 'failed' | 'blocked' | 'approved' | 'rejected' | 'cancelled' | 'paused' | 'resumed' | 'reassigned' | 'goal_created' | 'goal_planned' | 'goal_done' | 'goal_cancelled';
+export type TaskEventKind = 'created' | 'assigned' | 'started' | 'progress' | 'submitted' | 'review_approved' | 'changes_requested' | 'done' | 'failed' | 'blocked' | 'approved' | 'rejected' | 'cancelled' | 'paused' | 'resumed' | 'reassigned' | 'goal_created' | 'goal_planned' | 'goal_done' | 'goal_cancelled' | 'reviewer_changed' | 'stalled' | 'availability_changed';
 export interface TaskEvent {
   seq: number; task_id: string | null; goal_id: string | null; kind: TaskEventKind; actor_id: string; body: string;
   data: Record<string, unknown>; created_at: string; owner_read_at: string | null;
 }
 export interface GoalSchedule { id: string; text: string; every_hours: number; next_run_at: string; enabled: number; created_at: string }
+export interface GoalDigestTask {
+  id: string; seq: number; title: string; status: TaskStatus; assignee: string; reviewer: string | null; attempt: number;
+  last_event: { kind: TaskEventKind; actor: string; at: string } | null; next: string;
+}
+export interface GoalDigest {
+  goal: { id: string; status: GoalStatus; text: string }; generated_at: string; tasks: GoalDigestTask[];
+  unavailable: { id: string; name: string; state: AvailabilityState; until: string | null }[]; pending_approvals: number;
+}

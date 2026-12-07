@@ -1,18 +1,22 @@
-import type { Approval, ApprovalCategory, Env, Goal, GoalSchedule, NewMessage, Principal, Task, TaskEvent, TaskEventKind, TaskSettings, TaskStatus } from './types';
+import type { AgentAvailability, Approval, ApprovalCategory, AvailabilityState, Env, Goal, GoalSchedule, NewMessage, Principal, Task, TaskEvent, TaskEventKind, TaskSettings, TaskStatus } from './types';
 import { ApiError, body, fail, hash, id, str } from './security';
 import { D1MessageStore } from './store';
 import { notifyAgents, notifyBrowsers } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
+import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 const now = () => new Date().toISOString();
 const terminal = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
 const categories = new Set<ApprovalCategory>(['help', 'deploy', 'database', 'cost', 'external_send']);
+const availabilityStates = new Set<AvailabilityState>(['available', 'limited', 'offline']);
 type TaskRow = Omit<Task, 'depends_on' | 'result_urls'> & { depends_on: string; result_urls: string };
 type EventRow = Omit<TaskEvent, 'data'> & { data: string };
+type SettingsRow = Omit<TaskSettings, 'fallbacks' | 'proxy_agents'> & { fallbacks: string; proxy_agents: string };
 const decodeTask = (t: TaskRow): Task => ({ ...t, depends_on: JSON.parse(t.depends_on), result_urls: JSON.parse(t.result_urls) });
 const decodeEvent = (e: EventRow): TaskEvent => ({ ...e, data: JSON.parse(e.data) });
+const decodeSettings = (s: SettingsRow): TaskSettings => ({ ...s, fallbacks: JSON.parse(s.fallbacks || '{}'), proxy_agents: JSON.parse(s.proxy_agents || '[]') });
 const taskColumns = ['id', 'seq', 'goal_id', 'creator_id', 'assignee_id', 'reviewer_id', 'role', 'title', 'description', 'workspace', 'status', 'prev_status', 'depends_on', 'attempt', 'version', 'result_summary', 'result_urls', 'last_report', 'created_at', 'updated_at', 'started_at', 'finished_at'];
 const goalColumns = ['id', 'owner_id', 'text', 'status', 'pm_id', 'thread_id', 'created_at', 'updated_at', 'summary'];
 const approvalColumns = ['id', 'task_id', 'requester_id', 'category', 'reason', 'detail', 'status', 'decided_by', 'decided_at', 'note', 'created_at'];
@@ -74,7 +78,9 @@ export async function taskMessage(env: Env, ctx: ExecutionContext | undefined, o
   });
 }
 
-async function settings(env: Env) { return (await env.DB.prepare('SELECT * FROM task_settings WHERE id=1').first<TaskSettings>())!; }
+async function settings(env: Env): Promise<TaskSettings> {
+  return decodeSettings((await env.DB.prepare('SELECT * FROM task_settings WHERE id=1').first<SettingsRow>())!);
+}
 async function getTask(env: Env, taskId: string) {
   const row = await env.DB.prepare('SELECT * FROM tasks WHERE id=?').bind(taskId).first<TaskRow>();
   if (!row) fail(404, 'not_found', 'Task not found.');
@@ -113,11 +119,27 @@ async function participant(env: Env, value: unknown, field: string) {
   if (!await env.DB.prepare('SELECT 1 FROM principals WHERE id=? AND active=1').bind(principalId).first()) fail(400, 'invalid_assignee', `${field} must identify an active principal.`);
   return principalId;
 }
+async function activeAgentSet(env: Env) {
+  return new Set((await env.DB.prepare("SELECT id FROM principals WHERE kind='agent' AND active=1").all<{ id: string }>()).results.map(r => r.id));
+}
+async function availabilityMap(env: Env): Promise<Map<string, AvailabilityEntry>> {
+  const rows = (await env.DB.prepare('SELECT principal_id,state,until,reason,set_by,updated_at FROM agent_availability').all<AvailabilityEntry>()).results;
+  return new Map(rows.map(r => [r.principal_id, r]));
+}
+async function lastTaskSubmitters(env: Env, taskId: string): Promise<string[]> {
+  const row = await env.DB.prepare("SELECT actor_id,data FROM task_events WHERE task_id=? AND kind='submitted' ORDER BY seq DESC LIMIT 1").bind(taskId).first<{ actor_id: string; data: string }>();
+  if (!row) return [];
+  const data = JSON.parse(row.data || '{}') as Record<string, unknown>;
+  const list = [row.actor_id];
+  if (typeof data.proxy_by === 'string' && !list.includes(data.proxy_by)) list.push(data.proxy_by);
+  return list;
+}
 
 class Mutation {
   statements: D1PreparedStatement[] = [];
   readonly marker = id('mut');
   readonly timestamp = now();
+  replayed = false;
   private constructor(readonly env: Env, readonly p: Principal, readonly key: string, readonly requestHash: string) {}
   static async begin(request: Request, env: Env, p: Principal, b: Record<string, unknown>) {
     const rawKey = request.headers.get('Idempotency-Key');
@@ -129,6 +151,7 @@ class Mutation {
     const row = await this.env.DB.prepare('SELECT request_hash,response FROM task_mutations WHERE actor_id=? AND idempotency_key=?').bind(this.p.id, this.key).first<{ request_hash: string; response: string }>();
     if (!row) return null;
     if (row.request_hash !== this.requestHash) fail(409, 'idempotency_conflict', 'This key was used for a different request.');
+    this.replayed = true;
     return json(JSON.parse(row.response).payload);
   }
   add(sql: string, ...values: (string | number | null)[]) { this.statements.push(this.env.DB.prepare(sql).bind(...values)); }
@@ -213,6 +236,7 @@ async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | null, pl
   const tasks = raw.map(({ b, taskId }): Task => {
     const assigneeId = str(b.assignee_id, 'assignee_id', 80), reviewerId = b.reviewer_id == null ? null : str(b.reviewer_id, 'reviewer_id', 80);
     if (!principals.has(assigneeId) || reviewerId && !principals.has(reviewerId)) fail(400, 'invalid_assignee', 'Assignees and reviewers must be active principals.');
+    if (reviewerId && reviewerId === assigneeId) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
     const dependencies = b.depends_on ?? [];
     if (!Array.isArray(dependencies) || dependencies.length > 200) fail(400, 'invalid_dependencies', 'depends_on must be an array of at most 200 task IDs or refs.');
     const dependsOn = [...new Set(dependencies.map(v => {
@@ -268,29 +292,65 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   let text = '';
   let data: Record<string, unknown> = {};
   let recheckDependencies = false;
-  if (['start', 'report', 'submit', 'fail', 'block'].includes(action)) assignee(task, m.p);
+  let assignedData: Record<string, unknown> = {};
+  let extraEvents: { kind: TaskEventKind; text: string; data: Record<string, unknown> }[] = [];
+  let proxyBy: string | null = null;
+  let effectiveActorId = m.p.id;
+  const proxyable = ['start', 'report', 'submit', 'fail'].includes(action);
+  if (proxyable && b.on_behalf_of !== undefined && b.on_behalf_of !== null) {
+    const onBehalf = str(b.on_behalf_of, 'on_behalf_of', 80);
+    if (onBehalf !== task.assignee_id) fail(400, 'invalid_field', 'on_behalf_of must match the task assignee.');
+    await pmAccess(m.env, m.p, task.goal_id);
+    proxyBy = m.p.id;
+    effectiveActorId = onBehalf;
+  } else if (['start', 'report', 'submit', 'fail', 'block'].includes(action)) {
+    assignee(task, m.p);
+  }
+  const sourceMessageId = proxyable ? optionalText(b.source_message_id, 'source_message_id', 80) : null;
+  const proxyData: Record<string, unknown> = proxyBy
+    ? { proxy_by: proxyBy, author: task.assignee_id, ...(sourceMessageId ? { source_message_id: sourceMessageId } : {}) }
+    : (sourceMessageId ? { source_message_id: sourceMessageId } : {});
   switch (action) {
     case 'start': {
       if (task.status === 'paused' || (await settings(m.env)).paused) fail(409, 'paused', 'Tasks are paused.');
       requireState(task, 'assigned');
       task.status = 'in_progress'; task.started_at = m.timestamp;
-      m.add(`INSERT INTO task_daily_usage(utc_date,principal_id,started_count) VALUES(?,?,1) ON CONFLICT(utc_date,principal_id) DO UPDATE SET started_count=started_count+1`, m.timestamp.slice(0, 10), m.p.id);
+      m.add(`INSERT INTO task_daily_usage(utc_date,principal_id,started_count) VALUES(?,?,1) ON CONFLICT(utc_date,principal_id) DO UPDATE SET started_count=started_count+1`, m.timestamp.slice(0, 10), effectiveActorId);
+      data = { ...proxyData };
       event = 'started'; break;
     }
     case 'report': {
       requireState(task, 'in_progress'); text = str(b.text, 'text', 4000); task.last_report = text;
       const recent = await m.env.DB.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='progress' AND json_extract(data,'$.push')=1 AND created_at>? LIMIT 1").bind(task.id, new Date(Date.parse(m.timestamp) - 600_000).toISOString()).first();
-      data = { push: !recent }; event = 'progress'; break;
+      data = { push: !recent, ...proxyData }; event = 'progress'; break;
     }
     case 'submit': {
       requireState(task, 'in_progress'); text = str(b.summary, 'summary', 4000);
       if (b.urls !== undefined && (!Array.isArray(b.urls) || b.urls.length > 20 || b.urls.some(u => typeof u !== 'string' || !u.trim() || u.length > 2048))) fail(400, 'invalid_field', 'urls must contain at most 20 strings of at most 2048 characters.');
+      const submitterId = proxyBy ?? m.p.id;
+      if (task.reviewer_id && (task.reviewer_id === submitterId || task.reviewer_id === task.assignee_id)) {
+        const config = await settings(m.env);
+        const [activeAgents, avail] = await Promise.all([activeAgentSet(m.env), availabilityMap(m.env)]);
+        const replacement = pickFallbackCandidate(task.reviewer_id, {
+          fallbacks: config.fallbacks,
+          availability: avail,
+          activeAgentIds: activeAgents,
+          nowMs: Date.parse(m.timestamp),
+          exclude: [task.assignee_id, submitterId]
+        });
+        if (!replacement) fail(409, 'reviewer_conflict', 'Reviewer cannot review their own or proxied submission and no fallback reviewer is available.');
+        const previousReviewer = task.reviewer_id;
+        task.reviewer_id = replacement;
+        extraEvents.push({ kind: 'reviewer_changed', text: '', data: { from: previousReviewer, to: replacement, auto: true, reason: 'self_review' } });
+      }
       task.result_summary = text; task.result_urls = (b.urls ?? []) as string[];
       task.status = task.reviewer_id ? 'in_review' : 'done';
+      data = { ...proxyData };
       event = 'submitted'; break;
     }
     case 'fail':
-      requireState(task, 'in_progress'); text = str(b.reason, 'reason', 4000); task.result_summary = text; task.status = 'failed'; event = 'failed'; break;
+      requireState(task, 'in_progress'); text = str(b.reason, 'reason', 4000); task.result_summary = text; task.status = 'failed';
+      data = { ...proxyData }; event = 'failed'; break;
     case 'block': {
       requireState(task, 'assigned', 'in_progress');
       const category = str(b.category, 'category', 30) as ApprovalCategory;
@@ -300,13 +360,17 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       m.add("INSERT INTO approvals(id,task_id,requester_id,category,reason,detail,status,created_at) VALUES(?,?,?,?,?,?,'pending',?)", approvalId, task.id, m.p.id, category, text, optionalText(b.detail, 'detail', 4000), m.timestamp);
       task.status = 'awaiting_approval'; data = { approval_id: approvalId, category }; event = 'blocked'; break;
     }
-    case 'review':
+    case 'review': {
       if (task.reviewer_id !== m.p.id) fail(403, 'reviewer_only', 'Only the reviewer can do this.');
-      requireState(task, 'in_review'); text = optionalText(b.note, 'note', 4000) ?? '';
+      requireState(task, 'in_review');
+      const submitters = await lastTaskSubmitters(m.env, task.id);
+      if (submitters.includes(m.p.id)) fail(409, 'reviewer_conflict', 'Reviewer cannot review a submission they submitted or proxied.');
+      text = optionalText(b.note, 'note', 4000) ?? '';
       if (b.decision === 'approve') { task.status = 'done'; event = 'review_approved'; }
       else if (b.decision === 'changes') { task.status = 'in_progress'; task.attempt++; event = 'changes_requested'; }
       else fail(400, 'invalid_decision', 'decision must be approve or changes.');
       break;
+    }
     case 'cancel':
       ownerOnly(m.p); if (terminal.has(task.status)) fail(409, 'invalid_state', 'Task is already terminal.');
       task.status = 'cancelled'; task.prev_status = null; event = 'cancelled';
@@ -320,32 +384,123 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       task.status = task.prev_status!; task.prev_status = null;
       if (['waiting', 'assigned'].includes(task.status)) { task.status = 'waiting'; recheckDependencies = true; }
       event = 'resumed'; break;
-    case 'reassign':
-      await pmAccess(m.env, m.p, task.goal_id); requireState(task, 'waiting', 'assigned', 'failed');
-      task.assignee_id = await participant(m.env, b.assignee_id, 'assignee_id');
-      task.status = 'waiting'; task.attempt = 1; task.started_at = null; task.finished_at = null; task.result_summary = null; task.result_urls = [];
+    case 'reassign': {
+      await pmAccess(m.env, m.p, task.goal_id);
+      requireState(task, 'waiting', 'assigned', 'in_progress', 'failed', 'in_review');
+      const prevAssignee = task.assignee_id, prevReviewer = task.reviewer_id;
+      const newAssignee = await participant(m.env, b.assignee_id, 'assignee_id');
+      const newReviewer = b.reviewer_id === undefined ? task.reviewer_id : b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
+      if (newReviewer && newReviewer === newAssignee) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
+      const note = optionalText(b.note, 'note', 4000) ?? '';
+      const wasActive = before === 'in_progress' || before === 'in_review';
+      task.assignee_id = newAssignee;
+      task.reviewer_id = newReviewer;
+      task.status = 'waiting';
+      task.started_at = null;
+      task.finished_at = null;
+      if (wasActive) {
+        task.attempt = task.attempt + 1;
+      } else {
+        task.attempt = 1;
+        task.result_summary = null;
+        task.result_urls = [];
+      }
       recheckDependencies = true;
+      text = note;
+      data = { from: prevAssignee, to: newAssignee, ...(wasActive ? { handoff: true } : {}), ...(note ? { note } : {}) };
+      if (wasActive || note) {
+        assignedData = { handoff: true, auto: false, from: prevAssignee, ...(note ? { note } : {}), ...(wasActive ? { include_last_report: true } : {}) };
+      }
+      if (b.reviewer_id !== undefined && newReviewer !== prevReviewer) {
+        extraEvents.push({ kind: 'reviewer_changed', text: note, data: { from: prevReviewer, to: newReviewer, ...(note ? { note } : {}) } });
+      }
       event = 'reassigned'; break;
+    }
+    case 'reviewer': {
+      await pmAccess(m.env, m.p, task.goal_id);
+      if (terminal.has(task.status)) fail(409, 'invalid_state', 'Task is already terminal.');
+      if (b.reviewer_id === undefined) fail(400, 'invalid_field', 'reviewer_id must be a principal ID or null.');
+      const newReviewer = b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
+      if (newReviewer && newReviewer === task.assignee_id) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
+      if (newReviewer && task.status === 'in_review') {
+        const submitters = await lastTaskSubmitters(m.env, task.id);
+        if (submitters.includes(newReviewer)) fail(400, 'reviewer_conflict', 'Reviewer cannot be the submitter of the current submission.');
+      }
+      const prevReviewer = task.reviewer_id;
+      const note = optionalText(b.note, 'note', 4000) ?? '';
+      task.reviewer_id = newReviewer;
+      text = note;
+      data = { from: prevReviewer, to: newReviewer, ...(note ? { note } : {}), ...(task.status === 'in_review' && newReviewer ? { notify_review: true } : {}) };
+      event = 'reviewer_changed'; break;
+    }
     default: fail(404, 'not_found', 'Task action not found.');
   }
   task.updated_at = m.timestamp;
   if (terminal.has(task.status)) task.finished_at = m.timestamp;
   m.updateTask(task, oldVersion);
+  for (const extra of extraEvents) m.event(extra.kind, task, task.goal_id, extra.text, extra.data);
   m.event(event, task, task.goal_id, text, data);
   if (recheckDependencies) {
     m.add("UPDATE tasks AS t SET status=CASE WHEN EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done') THEN 'waiting' ELSE 'assigned' END WHERE t.id=?", task.id);
-    m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'assigned',?,?,? FROM tasks WHERE id=? AND status='assigned'", m.p.id, JSON.stringify({ mutation: m.marker }), m.timestamp, task.id);
+    m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'assigned',?,?,? FROM tasks WHERE id=? AND status='assigned'", m.p.id, JSON.stringify({ ...assignedData, mutation: m.marker }), m.timestamp, task.id);
   }
   if (task.status === 'done' && before !== 'done') m.event('done', task, task.goal_id, task.result_summary ?? '');
   m.settle();
 }
 
+function validateFallbacks(value: unknown, activeAgents: Set<string>): Record<string, string[]> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(400, 'invalid_field', 'fallbacks must be an object mapping agent IDs to ordered candidate arrays.');
+  const normalized: Record<string, string[]> = {};
+  for (const [agentId, list] of Object.entries(value as Record<string, unknown>)) {
+    if (!activeAgents.has(agentId)) fail(400, 'invalid_field', 'fallbacks keys must be active agent principals.');
+    if (!Array.isArray(list) || list.length > 6) fail(400, 'invalid_field', 'Each fallback list must contain at most 6 agent IDs.');
+    const deduped: string[] = [];
+    for (const candidate of list) {
+      if (typeof candidate !== 'string' || !activeAgents.has(candidate)) fail(400, 'invalid_field', 'Fallback candidates must be active agent principals.');
+      if (candidate === agentId) fail(400, 'invalid_field', 'An agent cannot list itself as a fallback.');
+      if (!deduped.includes(candidate)) deduped.push(candidate);
+    }
+    normalized[agentId] = deduped;
+  }
+  return normalized;
+}
+
+function validateProxyAgents(value: unknown, activeAgents: Set<string>): string[] {
+  if (!Array.isArray(value) || value.length > 200) fail(400, 'invalid_field', 'proxy_agents must be an array of active agent IDs.');
+  const deduped: string[] = [];
+  for (const agentId of value) {
+    if (typeof agentId !== 'string' || !activeAgents.has(agentId)) fail(400, 'invalid_field', 'proxy_agents must contain only active agent principals.');
+    if (!deduped.includes(agentId)) deduped.push(agentId);
+  }
+  return deduped;
+}
+
 export async function taskRoutes(request: Request, env: Env, path: string, p: Principal, ctx?: ExecutionContext): Promise<Response | null> {
-  if (!/^\/(?:goals|tasks|approvals|task-events|task-settings|goal-schedules)(?:\/|$)/.test(path)) return null;
+  if (!/^\/(?:goals|tasks|approvals|task-events|task-settings|goal-schedules|agent-availability)(?:\/|$)/.test(path)) return null;
   const url = new URL(request.url), method = request.method;
   if (path.startsWith('/approvals') || path.startsWith('/task-events') || path.startsWith('/goal-schedules') || path === '/task-settings' && method !== 'GET') ownerOnly(p);
   if (method === 'GET') {
     if (path === '/task-settings') return json(await settings(env));
+    if (path === '/agent-availability') {
+      const nowMs = Date.now();
+      const rows = (await env.DB.prepare(`SELECT p.id AS principal_id,p.name,a.state,a.until,a.reason,a.set_by,a.updated_at FROM principals p LEFT JOIN agent_availability a ON a.principal_id=p.id WHERE p.kind='agent' AND p.active=1 ORDER BY p.created_at,p.id`).all<{
+        principal_id: string; name: string; state: AvailabilityState | null; until: string | null; reason: string | null; set_by: string | null; updated_at: string | null;
+      }>()).results;
+      const items: AgentAvailability[] = rows.map(r => {
+        const state: AvailabilityState = r.state ?? 'available';
+        return {
+          principal_id: r.principal_id,
+          name: r.name,
+          state,
+          until: r.until ?? null,
+          reason: r.reason ?? null,
+          set_by: r.set_by ?? null,
+          updated_at: r.updated_at ?? null,
+          effective_state: effectiveAvailabilityState(r.state ? { state: r.state, until: r.until } : null, nowMs)
+        };
+      });
+      return json({ items });
+    }
     if (path === '/tasks') {
       const s = scope(p), conditions = [s.sql], values: (string | number)[] = [...s.values];
       for (const [param, column] of [['status', 'status'], ['assignee', 'assignee_id'], ['goal', 'goal_id']]) {
@@ -370,6 +525,40 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       const items = (await env.DB.prepare(`SELECT g.* FROM goals g ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''} ORDER BY g.created_at DESC,g.id DESC LIMIT 200`).bind(...values).all<Goal>()).results;
       return json({ items });
     }
+    match = /^\/goals\/([^/]+)\/digest$/.exec(path);
+    if (match) {
+      const goal = await getGoal(env, identifier(match[1], 'goal'));
+      if (p.kind !== 'owner' && goal.pm_id !== p.id) fail(403, 'forbidden', 'Only the owner or goal PM can read the goal digest.');
+      const generatedAt = now();
+      const nowMs = Date.parse(generatedAt);
+      const [tasksRes, eventsRes, principalsRes, availRes, pendingRow] = await Promise.all([
+        env.DB.prepare('SELECT * FROM tasks WHERE goal_id=? ORDER BY seq').bind(goal.id).all<TaskRow>(),
+        env.DB.prepare('SELECT e.* FROM task_events e INNER JOIN (SELECT task_id, MAX(seq) AS max_seq FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=?) GROUP BY task_id) latest ON e.seq=latest.max_seq').bind(goal.id).all<EventRow>(),
+        env.DB.prepare('SELECT id,name,kind,active FROM principals').all<{ id: string; name: string; kind: string; active: number }>(),
+        env.DB.prepare('SELECT principal_id,state,until,reason,set_by,updated_at FROM agent_availability').all<AvailabilityEntry>(),
+        env.DB.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status='pending' AND task_id IN (SELECT id FROM tasks WHERE goal_id=?)").bind(goal.id).first<{ n: number }>()
+      ]);
+      const tasks = tasksRes.results.map(decodeTask);
+      const lastEventsByTask = new Map(eventsRes.results.map(r => { const e = decodeEvent(r); return [e.task_id!, e] as const; }));
+      const principalNames = new Map(principalsRes.results.map(pr => [pr.id, pr.name]));
+      const availByAgent = new Map(availRes.results.map(a => [a.principal_id, a]));
+      const unavailable: { id: string; name: string; state: AvailabilityState; until: string | null }[] = [];
+      for (const pr of principalsRes.results) {
+        if (pr.kind !== 'agent' || pr.active !== 1) continue;
+        const entry = availByAgent.get(pr.id);
+        const eff = effectiveAvailabilityState(entry, nowMs);
+        if (eff !== 'available') unavailable.push({ id: pr.id, name: pr.name, state: eff, until: entry?.until ?? null });
+      }
+      return json(buildGoalDigest({
+        goal,
+        generatedAt,
+        tasks,
+        lastEventsByTask,
+        principalNames,
+        unavailable,
+        pendingApprovals: Number(pendingRow?.n ?? 0)
+      }));
+    }
     match = /^\/goals\/([^/]+)$/.exec(path);
     if (match) {
       const goal = await goalAccess(env, p, identifier(match[1], 'goal')), s = scope(p);
@@ -390,22 +579,71 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   const { mutation: m, replay } = await Mutation.begin(request, env, p, b);
   if (replay) return replay;
   if (path === '/task-settings' && method === 'PUT') {
-    const current = await settings(env);
+    const currentRow = (await env.DB.prepare('SELECT * FROM task_settings WHERE id=1').first<SettingsRow>())!;
+    const current = decodeSettings(currentRow);
     const pm = b.pm_id === undefined ? current.pm_id : b.pm_id === null ? null : await participant(env, b.pm_id, 'pm_id');
     const paused = b.paused === undefined ? current.paused : boolean(b.paused, 'paused');
     const cap = b.daily_task_cap === undefined ? current.daily_task_cap : integer(b.daily_task_cap, 'daily_task_cap');
-    m.guard('EXISTS(SELECT 1 FROM task_settings WHERE id=1 AND pm_id IS ? AND paused=? AND daily_task_cap=?)', current.pm_id, current.paused, current.daily_task_cap);
-    m.add('UPDATE task_settings SET pm_id=?,paused=?,daily_task_cap=?,updated_at=? WHERE id=1', pm, paused, cap, m.timestamp);
+    const handoffMinutes = b.handoff_minutes === undefined ? current.handoff_minutes : integer(b.handoff_minutes, 'handoff_minutes', 0);
+    let fallbacksJSON = currentRow.fallbacks;
+    let proxyAgentsJSON = currentRow.proxy_agents;
+    if (b.fallbacks !== undefined || b.proxy_agents !== undefined) {
+      const activeAgents = await activeAgentSet(env);
+      if (b.fallbacks !== undefined) fallbacksJSON = JSON.stringify(validateFallbacks(b.fallbacks, activeAgents));
+      if (b.proxy_agents !== undefined) proxyAgentsJSON = JSON.stringify(validateProxyAgents(b.proxy_agents, activeAgents));
+    }
+    m.guard('EXISTS(SELECT 1 FROM task_settings WHERE id=1 AND pm_id IS ? AND paused=? AND daily_task_cap=? AND fallbacks=? AND handoff_minutes=? AND proxy_agents=?)',
+      currentRow.pm_id, currentRow.paused, currentRow.daily_task_cap, currentRow.fallbacks, currentRow.handoff_minutes, currentRow.proxy_agents);
+    m.add('UPDATE task_settings SET pm_id=?,paused=?,daily_task_cap=?,fallbacks=?,handoff_minutes=?,proxy_agents=?,updated_at=? WHERE id=1',
+      pm, paused, cap, fallbacksJSON, handoffMinutes, proxyAgentsJSON, m.timestamp);
     if (current.paused && !paused) {
       m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'assigned',?,?,? FROM tasks WHERE status='assigned' AND started_at IS NULL", p.id, JSON.stringify({ mutation: m.marker }), m.timestamp);
     }
-    return m.commit("(SELECT json_object('id',id,'pm_id',pm_id,'paused',paused,'daily_task_cap',daily_task_cap,'updated_at',updated_at) FROM task_settings WHERE id=1)", 200, url.origin, ctx);
+    return m.commit("(SELECT json_object('id',id,'pm_id',pm_id,'paused',paused,'daily_task_cap',daily_task_cap,'fallbacks',json(fallbacks),'handoff_minutes',handoff_minutes,'proxy_agents',json(proxy_agents),'updated_at',updated_at) FROM task_settings WHERE id=1)", 200, url.origin, ctx);
+  }
+  let match = /^\/agent-availability\/([^/]+)$/.exec(path);
+  if (match && method === 'PUT') {
+    const targetId = str(match[1], 'principal_id', 80);
+    const target = await env.DB.prepare('SELECT id,name,kind,active FROM principals WHERE id=?').bind(targetId).first<{ id: string; name: string; kind: string; active: number }>();
+    if (!target) fail(404, 'not_found', 'Agent not found.');
+    if (target.kind !== 'agent' || !target.active) fail(400, 'invalid_field', 'Availability applies only to active agent principals.');
+    const config = await settings(env);
+    if (p.kind !== 'owner' && p.id !== config.pm_id && p.id !== target.id) fail(403, 'forbidden', 'Only the owner, current PM, or the agent itself can update availability.');
+    const state = str(b.state, 'state', 20) as AvailabilityState;
+    if (!availabilityStates.has(state)) fail(400, 'invalid_field', 'state must be available, limited, or offline.');
+    const until = b.until == null ? null : dateTime(b.until, 'until');
+    const reason = optionalText(b.reason, 'reason', 500);
+    const nowMs = Date.parse(m.timestamp);
+    const prevRow = await env.DB.prepare('SELECT state,until FROM agent_availability WHERE principal_id=?').bind(target.id).first<{ state: AvailabilityState; until: string | null }>();
+    const prevEffective = effectiveAvailabilityState(prevRow, nowMs);
+    const nextEffective = effectiveAvailabilityState({ state, until }, nowMs);
+    m.add(
+      'INSERT INTO agent_availability(principal_id,state,until,reason,set_by,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(principal_id) DO UPDATE SET state=excluded.state,until=excluded.until,reason=excluded.reason,set_by=excluded.set_by,updated_at=excluded.updated_at',
+      target.id, state, until, reason, p.id, m.timestamp
+    );
+    if (nextEffective !== 'available' && prevEffective !== nextEffective) {
+      const recent = await env.DB.prepare("SELECT 1 FROM task_events WHERE kind='availability_changed' AND json_extract(data,'$.principal_id')=? AND json_extract(data,'$.push')=1 AND created_at>? LIMIT 1")
+        .bind(target.id, new Date(nowMs - 1_800_000).toISOString()).first();
+      const summary = `${target.name}: ${state}${reason ? ` (${reason})` : ''}`;
+      m.event('availability_changed', null, null, summary, {
+        principal_id: target.id, name: target.name, state, until, reason, previous_state: prevEffective, push: !recent
+      });
+    }
+    const safeId = identifier(target.id, 'agt');
+    const response = await m.commit(
+      `(SELECT json_object('principal_id',p.id,'name',p.name,'state',a.state,'until',a.until,'reason',a.reason,'set_by',a.set_by,'updated_at',a.updated_at,'effective_state','${nextEffective}') FROM agent_availability a JOIN principals p ON p.id=a.principal_id WHERE a.principal_id='${safeId}')`,
+      200, url.origin, ctx
+    );
+    if (!m.replayed && nextEffective !== 'available') {
+      await runFallbackPass(env, ctx, url.origin, { targetAgentIds: [target.id], nowMs });
+    }
+    return response;
   }
   if (path === '/goals' && method === 'POST') {
     ownerOnly(p); const goal = await createGoal(m, b.text);
     return m.commit(goalResult(goal.id), 201, url.origin, ctx);
   }
-  let match = /^\/goals\/([^/]+)\/(plan|cancel)$/.exec(path);
+  match = /^\/goals\/([^/]+)\/(plan|cancel)$/.exec(path);
   if (match && method === 'POST') {
     const goalId = identifier(match[1], 'goal');
     if (match[2] === 'plan') {
@@ -478,11 +716,11 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   fail(404, 'not_found', 'Task endpoint not found.');
 }
 
-function dateTime(value: unknown) {
-  const text = str(value, 'first_run_at', 40), parsed = Date.parse(text);
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(text) || !Number.isFinite(parsed)) fail(400, 'invalid_field', 'first_run_at must be an ISO date-time.');
+function dateTime(value: unknown, field = 'first_run_at') {
+  const text = str(value, field, 40), parsed = Date.parse(text);
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(text) || !Number.isFinite(parsed)) fail(400, 'invalid_field', `${field} must be an ISO date-time.`);
   const calendarDay = new Date(`${text.slice(0, 10)}T00:00:00.000Z`);
-  if (!Number.isFinite(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== text.slice(0, 10)) fail(400, 'invalid_field', 'first_run_at must have a valid calendar date.');
+  if (!Number.isFinite(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== text.slice(0, 10)) fail(400, 'invalid_field', `${field} must have a valid calendar date.`);
   return new Date(parsed).toISOString();
 }
 
@@ -490,6 +728,187 @@ function scheduleHours(value: unknown, timestamp: number) {
   const hours = integer(value, 'every_hours', 1);
   if (timestamp + hours * 3600_000 > Date.parse('9999-12-31T23:59:59.999Z')) fail(400, 'invalid_field', 'every_hours exceeds the supported date range.');
   return hours;
+}
+
+export async function runFallbackPass(
+  env: Env,
+  ctx: ExecutionContext | undefined,
+  origin: string,
+  opts: { targetAgentIds?: string[]; nowMs?: number } = {}
+) {
+  const nowMs = opts.nowMs ?? Date.now();
+  const timestamp = new Date(nowMs).toISOString();
+  const owner = await env.DB.prepare("SELECT id,name FROM principals WHERE kind='owner' AND active=1").first<{ id: string; name: string }>();
+  if (!owner) return { moved: 0, stalled: 0 };
+
+  const [config, principalsRes, avail, activeTasksRes, allStatusesRes, goalsRes] = await Promise.all([
+    settings(env),
+    env.DB.prepare('SELECT id,name,kind,active FROM principals').all<{ id: string; name: string; kind: string; active: number }>(),
+    availabilityMap(env),
+    env.DB.prepare("SELECT * FROM tasks WHERE status NOT IN ('done','failed','cancelled','paused','awaiting_approval') ORDER BY seq").all<TaskRow>(),
+    env.DB.prepare('SELECT id,status FROM tasks').all<{ id: string; status: TaskStatus }>(),
+    env.DB.prepare('SELECT id,pm_id FROM goals').all<{ id: string; pm_id: string }>()
+  ]);
+
+  const activeTasks = activeTasksRes.results.map(decodeTask);
+  if (!activeTasks.length) return { moved: 0, stalled: 0 };
+
+  const activeAgentIds = new Set(principalsRes.results.filter(p => p.kind === 'agent' && p.active === 1).map(p => p.id));
+  const principalNames = new Map(principalsRes.results.map(p => [p.id, p.name]));
+  const nameOf = (principalId: string) => principalNames.get(principalId) ?? principalId;
+  const allTaskStatuses = new Map(allStatusesRes.results.map(r => [r.id, r.status]));
+  const goalPm = new Map(goalsRes.results.map(g => [g.id, g.pm_id]));
+
+  const [submittedRes, stalledRes] = await Promise.all([
+    env.DB.prepare("SELECT task_id,actor_id,data FROM task_events WHERE kind='submitted' AND task_id IN (SELECT id FROM tasks WHERE status NOT IN ('done','failed','cancelled','paused','awaiting_approval')) ORDER BY seq DESC").all<{ task_id: string; actor_id: string; data: string }>(),
+    env.DB.prepare("SELECT task_id,data FROM task_events WHERE kind='stalled' AND task_id IN (SELECT id FROM tasks WHERE status NOT IN ('done','failed','cancelled','paused','awaiting_approval'))").all<{ task_id: string; data: string }>()
+  ]);
+
+  const lastSubmitters = new Map<string, string[]>();
+  for (const row of submittedRes.results) {
+    if (lastSubmitters.has(row.task_id)) continue;
+    const d = JSON.parse(row.data || '{}') as Record<string, unknown>;
+    const list = [row.actor_id];
+    if (typeof d.proxy_by === 'string' && !list.includes(d.proxy_by)) list.push(d.proxy_by);
+    lastSubmitters.set(row.task_id, list);
+  }
+
+  const existingStalledKeys = new Set<string>();
+  for (const row of stalledRes.results) {
+    const d = JSON.parse(row.data || '{}') as Record<string, unknown>;
+    if (typeof d.principal_id === 'string' && typeof d.period === 'string' && (d.stall_type === 'wait_until' || d.stall_type === 'no_fallback') && (d.role === 'assignee' || d.role === 'reviewer')) {
+      existingStalledKeys.add(stallKey(row.task_id, d.principal_id, d.period, d.stall_type, d.role));
+    }
+  }
+
+  const plan = planFallbackPass({
+    nowMs,
+    handoffMinutes: config.handoff_minutes,
+    fallbacks: config.fallbacks,
+    availability: avail,
+    activeAgentIds,
+    tasks: activeTasks,
+    allTaskStatuses,
+    lastSubmitters,
+    existingStalledKeys,
+    targetAgentIds: opts.targetAgentIds ? new Set(opts.targetAgentIds) : undefined
+  });
+
+  if (!plan.assigneeMoves.length && !plan.reviewerMoves.length && !plan.stalls.length) return { moved: 0, stalled: 0 };
+
+  const marker = id('fb');
+  const assigneeMoveByTask = new Map(plan.assigneeMoves.map(mv => [mv.task.id, mv]));
+  const reviewerMoveByTask = new Map(plan.reviewerMoves.map(mv => [mv.task.id, mv]));
+  const affectedTaskIds = [...new Set([...assigneeMoveByTask.keys(), ...reviewerMoveByTask.keys()])];
+  const taskById = new Map(activeTasks.map(t => [t.id, t]));
+  const handoffsByPm = new Map<string, string[]>();
+  let moved = 0;
+  let stalled = 0;
+
+  const updateColumns = taskColumns.filter(c => !['id', 'seq', 'version'].includes(c));
+
+  for (const taskId of affectedTaskIds) {
+    const original = taskById.get(taskId)!;
+    const task: Task = { ...original, depends_on: [...original.depends_on], result_urls: [...original.result_urls] };
+    const oldVersion = task.version;
+    const aMove = assigneeMoveByTask.get(taskId);
+    const rMove = reviewerMoveByTask.get(taskId);
+    const stmts: D1PreparedStatement[] = [];
+
+    if (aMove) {
+      task.assignee_id = aMove.to;
+      task.status = aMove.nextStatus;
+      task.attempt = aMove.nextAttempt;
+      if (aMove.handoff) task.started_at = null;
+    }
+    if (rMove) {
+      task.reviewer_id = rMove.to;
+    }
+    task.updated_at = timestamp;
+
+    const values = updateColumns.map(c => {
+      const v = task[c as keyof Task];
+      return Array.isArray(v) ? JSON.stringify(v) : v;
+    });
+    stmts.push(env.DB.prepare(`UPDATE tasks SET ${updateColumns.map(c => `${c}=?`).join(',')},version=CASE WHEN version=? THEN version+1 ELSE NULL END WHERE id=?`).bind(...values, oldVersion, task.id));
+
+    if (aMove) {
+      stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
+        task.id, task.goal_id, 'reassigned', owner.id, aMove.reason.slice(0, 4000),
+        JSON.stringify({ reason: 'unavailable', from: aMove.from, to: aMove.to, auto: true, ...(aMove.handoff ? { handoff: true } : {}), mutation: marker }),
+        timestamp
+      ));
+      if (aMove.nextStatus === 'assigned') {
+        stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
+          task.id, task.goal_id, 'assigned', owner.id, '',
+          JSON.stringify({ handoff: true, auto: true, from: aMove.from, reason: aMove.reason, include_last_report: aMove.handoff, mutation: marker }),
+          timestamp
+        ));
+      }
+    }
+    if (rMove) {
+      stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
+        task.id, task.goal_id, 'reviewer_changed', owner.id, rMove.reason.slice(0, 4000),
+        JSON.stringify({ from: rMove.from, to: rMove.to, auto: true, notify_review: rMove.notifyReview, mutation: marker }),
+        timestamp
+      ));
+    }
+
+    try {
+      await env.DB.batch(stmts);
+      moved++;
+      const pmId = (task.goal_id ? goalPm.get(task.goal_id) : null) ?? config.pm_id;
+      if (pmId) {
+        const list = handoffsByPm.get(pmId) ?? [];
+        if (aMove) list.push(`[HANDOFF ${task.id}] ${task.title}: ${nameOf(aMove.from)} → ${nameOf(aMove.to)} (${aMove.reason})`);
+        if (rMove) list.push(`[HANDOFF ${task.id}] ${task.title}: ${nameOf(rMove.from)} → ${nameOf(rMove.to)} (${rMove.reason})`);
+        handoffsByPm.set(pmId, list);
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      if (msg.includes('tasks.version') || msg.includes('malformed JSON')) continue;
+      throw error;
+    }
+  }
+
+  for (const s of plan.stalls) {
+    const eventData = s.stallType === 'wait_until'
+      ? { wait_until: s.waitUntil, principal_id: s.principalId, period: s.period, stall_type: s.stallType, role: s.role, mutation: marker }
+      : { reason: 'no_fallback', principal_id: s.principalId, period: s.period, stall_type: s.stallType, role: s.role, mutation: marker };
+    const stmts = [
+      env.DB.prepare("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=? AND kind='stalled' AND json_extract(data,'$.principal_id')=? AND json_extract(data,'$.period')=? AND json_extract(data,'$.stall_type')=? AND json_extract(data,'$.role')=?) THEN 1 ELSE json_extract('stall_exists','$') END")
+        .bind(s.task.id, s.principalId, s.period, s.stallType, s.role),
+      env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)')
+        .bind(s.task.id, s.task.goal_id, 'stalled', owner.id, s.reason.slice(0, 4000), JSON.stringify(eventData), timestamp)
+    ];
+    try {
+      await env.DB.batch(stmts);
+      stalled++;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      if (msg.includes('malformed JSON')) continue;
+      throw error;
+    }
+  }
+
+  try {
+    await notifyMutation(env, ctx, origin, marker);
+    for (const [pmId, lines] of handoffsByPm.entries()) {
+      await taskMessage(env, ctx, origin, owner.id, pmId, lines.join('\n'), `handoff-${marker}-${pmId}`);
+    }
+  } catch {
+    console.warn(JSON.stringify({ code: 'task_notification_deferred' }));
+  }
+
+  return { moved, stalled };
+}
+
+export async function runAvailabilityMaintenance(env: Env, ctx?: ExecutionContext, timestamp = Date.now()) {
+  const nowIso = new Date(timestamp).toISOString();
+  await env.DB.prepare("UPDATE agent_availability SET state='available',until=NULL,reason=NULL,updated_at=? WHERE state='limited' AND until IS NOT NULL AND until<=?").bind(nowIso, nowIso).run();
+  const source = await env.DB.prepare("SELECT json_extract(response,'$.origin') AS origin FROM task_mutations ORDER BY created_at DESC LIMIT 1").first<{ origin: string | null }>();
+  const origin = source?.origin || 'https://agentpeerchat.local';
+  await runFallbackPass(env, ctx, origin, { nowMs: timestamp });
 }
 
 export async function runGoalSchedules(env: Env, ctx?: ExecutionContext, timestamp = Date.now()) {
@@ -518,6 +937,7 @@ export async function runGoalSchedules(env: Env, ctx?: ExecutionContext, timesta
 
 async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origin: string, marker: string) {
   const events = (await env.DB.prepare("SELECT * FROM task_events WHERE json_extract(data,'$.mutation')=? ORDER BY seq").bind(marker).all<EventRow>()).results.map(decodeEvent);
+  if (!events.length) return;
   const taskRows = (await env.DB.prepare("SELECT DISTINCT t.* FROM tasks t JOIN task_events e ON e.task_id=t.id WHERE json_extract(e.data,'$.mutation')=?").bind(marker).all<TaskRow>()).results;
   const tasks = new Map(taskRows.map(t => [t.id, decodeTask(t)]));
   const goalRows = (await env.DB.prepare("SELECT DISTINCT g.* FROM goals g JOIN task_events e ON e.goal_id=g.id WHERE json_extract(e.data,'$.mutation')=?").bind(marker).all<Goal>()).results;
@@ -525,6 +945,8 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
   const config = await settings(env);
   const owner = await env.DB.prepare("SELECT id FROM principals WHERE kind='owner'").first<{ id: string }>();
   if (!owner) return;
+  const principals = new Map((await env.DB.prepare('SELECT id,name FROM principals').all<{ id: string; name: string }>()).results.map(pr => [pr.id, pr.name]));
+  const nameOf = (principalId: string) => principals.get(principalId) ?? principalId;
   for (const event of events) {
     const task = event.task_id ? tasks.get(event.task_id) : null;
     const goal = event.goal_id ? goals.get(event.goal_id) : null;
@@ -532,12 +954,50 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
     let title = '';
     if (event.kind === 'goal_created' && goal) await send(goal.owner_id, goal.pm_id, `[GOAL ${goal.id}]\n${goal.text}\n\n(PM: plan this with \`agentpeerchat tasks plan ${goal.id}\` — see skill section "Task mode".)`);
     if (event.kind === 'assigned' && task && task.status === 'assigned' && !config.paused) {
-      const reviewer = task.reviewer_id ? await env.DB.prepare('SELECT name FROM principals WHERE id=?').bind(task.reviewer_id).first<{ name: string }>() : null;
-      await send(task.creator_id, task.assignee_id, `[TASK ${task.id}] ${task.title}\n${task.description}\nworkspace: ${task.workspace || '-'}\nreviewer: ${reviewer?.name || '-'}\nRun: agentpeerchat tasks start ${task.id}`);
+      const reviewerName = task.reviewer_id ? nameOf(task.reviewer_id) : '-';
+      const lines: string[] = [];
+      if (event.data.handoff) {
+        const fromName = typeof event.data.from === 'string' ? nameOf(event.data.from) : '-';
+        if (event.data.auto) {
+          lines.push(`[인계] ${fromName} 사용 불가(${event.data.reason || 'unavailable'}) → 자동 재배정`);
+        } else {
+          const noteText = typeof event.data.note === 'string' && event.data.note ? ` (${event.data.note})` : '';
+          lines.push(`[인계] ${fromName} → 재배정${noteText}`);
+        }
+      }
+      lines.push(`[TASK ${task.id}] ${task.title}`);
+      lines.push(task.description);
+      lines.push(`workspace: ${task.workspace || '-'}`);
+      lines.push(`reviewer: ${reviewerName}`);
+      if (event.data.include_last_report) {
+        lines.push(`마지막 보고: ${task.last_report || '-'}`);
+        lines.push('작업공간을 확인하고 이어서 진행하세요.');
+      }
+      if (config.proxy_agents.includes(task.assignee_id)) {
+        lines.push('결과는 이 대화에 답장하면 PM이 대신 제출합니다.');
+      }
+      lines.push(`Run: agentpeerchat tasks start ${task.id}`);
+      const senderId = task.creator_id === task.assignee_id ? owner.id : task.creator_id;
+      await send(senderId, task.assignee_id, lines.join('\n'));
     }
     if (event.kind === 'submitted' && task?.status === 'in_review') {
-      await send(task.assignee_id, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
+      const submitSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;
+      await send(submitSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
       if (task.reviewer_id === owner.id) title = '검토 요청';
+    }
+    if (event.kind === 'reviewer_changed' && task?.status === 'in_review' && event.data.notify_review && task.reviewer_id) {
+      const reviewSender = event.actor_id === task.reviewer_id ? owner.id : event.actor_id;
+      await send(reviewSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
+      if (task.reviewer_id === owner.id) title = '검토 요청';
+    }
+    if (event.kind === 'stalled' && task && event.data.reason === 'no_fallback') {
+      const unavailableName = typeof event.data.principal_id === 'string' ? nameOf(event.data.principal_id) : '-';
+      await send(owner.id, goal?.pm_id ?? config.pm_id, `[STALLED ${task.id}] ${task.title} — ${unavailableName} 사용 불가, 대체 담당 없음`);
+      title = '대체 담당 없음';
+    }
+    if (event.kind === 'availability_changed') {
+      if (!event.data.push) continue;
+      title = '가용성';
     }
     if (event.kind === 'changes_requested' && task) await send(event.actor_id, task.assignee_id, `[CHANGES ${task.id}] ${event.body}`);
     if ((event.kind === 'approved' || event.kind === 'rejected') && task) await send(owner.id, task.assignee_id, `[${event.kind === 'approved' ? 'APPROVED' : 'REJECTED'} ${event.data.approval_id} ${task.id}] ${event.body}`);
@@ -552,9 +1012,10 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
       title = '진행';
     }
     if (title) {
-      const job = notifyPush(env, [owner.id], goal?.thread_id || '', origin, fetch, { title: `${title} ${task?.title || goal?.text.slice(0, 100) || ''}`, body: event.body.slice(0, 400), url: `${origin}/#${task ? `task=${task.id}` : `goal=${event.goal_id}`}` }).catch(() => console.warn(JSON.stringify({ code: 'browser_push_deferred' })));
+      const label = task?.title || goal?.text.slice(0, 100) || (event.kind === 'availability_changed' ? String(event.data.name || '') : '');
+      const targetUrl = `${origin}/#${task ? `task=${task.id}` : event.goal_id ? `goal=${event.goal_id}` : 'tasks'}`;
+      const job = notifyPush(env, [owner.id], goal?.thread_id || '', origin, fetch, { title: `${title}${label ? ' ' + label : ''}`, body: event.body.slice(0, 400), url: targetUrl }).catch(() => console.warn(JSON.stringify({ code: 'browser_push_deferred' })));
       if (ctx) ctx.waitUntil(job); else await job;
     }
   }
-  if (env.NOTIFICATIONS) await notifyBrowsers(env, [owner.id]);
 }
