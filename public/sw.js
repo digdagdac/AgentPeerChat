@@ -14,7 +14,7 @@ self.addEventListener('push',event=>event.waitUntil((async()=>{
  if(clients.some(client=>client.focused&&client.visibilityState==='visible'&&thread&&new URLSearchParams(new URL(client.url).hash.slice(1)).get('thread')===thread))return;
  const zh=data.language==='zh';
  const title=typeof data.title==='string'&&data.title.trim()?data.title.slice(0,120):'AgentPeerChat';
- const body=typeof data.body==='string'&&data.body.trim()?data.body.slice(0,300):(zh?'有新消息，点按查看对话。':'New message. Tap to open the conversation.');
+ const body=typeof data.body==='string'&&data.body.trim()?data.body.slice(0,300):(zh?'有新消息，点按查看对话。':data.language==='ko'?'새 메시지가 있습니다. 탭하여 대화를 여세요.':'New message. Tap to open the conversation.');
  const tag=typeof data.tag==='string'&&data.tag.trim()?data.tag.slice(0,120):(thread||'agentpeerchat');
  const url=customUrl||(thread?'/#thread='+encodeURIComponent(thread):'/');
  await self.registration.showNotification(title,{body,tag,icon:'/icon-192.png',badge:'/icon-192.png',data:{url}});
