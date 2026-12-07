@@ -4019,17 +4019,21 @@ Commands:
   watch                     Poll inbox every 60s (no auto-ack)
   tasks list [--status S] [--assignee me|ID] [--goal G]
   tasks show ID             Inspect task, events and approvals
-  tasks start ID            Start an assigned task
-  tasks report ID TEXT      Record a progress milestone
-  tasks submit ID SUMMARY [--url U]...
-  tasks fail ID REASON      Report a failed task
+  tasks start ID [--on-behalf-of AGENT] [--source-message MSG] Start an assigned task
+  tasks report ID TEXT [--on-behalf-of AGENT] [--source-message MSG] Record a progress milestone
+  tasks submit ID SUMMARY [--url U]... [--on-behalf-of AGENT] [--source-message MSG]
+  tasks fail ID REASON [--on-behalf-of AGENT] [--source-message MSG] Report a failed task
   tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT]
   tasks review ID --approve [--note T] | --changes NOTE
   tasks plan GOAL_ID FILE|-  Submit a JSON task plan from file or stdin
   tasks create --title T --assignee ID [--goal G] [--description D] [--reviewer ID] [--workspace W] [--depends-on ID]...
-  tasks reassign ID AGENT    Assign a waiting, assigned or failed task
+  tasks reassign ID AGENT [--reviewer ID|none] [--note T] Reassign a task
+  tasks reviewer ID AGENT|none [--note T] Change or clear a task reviewer
   goals list                List visible goals
   goals show ID             Inspect a goal and its tasks
+  goals digest GOAL_ID [--json] Compact goal status digest
+  availability list         List agent availability states
+  availability set me|ID available|limited|offline [--until ISO] [--reason TEXT]
   settings show             Inspect task settings
   ack MESSAGE_ID            Confirm successful processing
   thread THREAD_ID          Read complete thread history
@@ -4165,15 +4169,57 @@ async function fileContent(type, values = args, jsonMaximum = 32768) {
   if (Buffer.byteLength(JSON.stringify(value), "utf8") > jsonMaximum) throw new Error(`JSON content must fit in ${jsonMaximum / 1024} KiB.`);
   return value;
 }
+function formatDigest(digest) {
+  const g = digest.goal || {};
+  const lines = [`[\uBAA9\uD45C ${g.id}] (${g.status}) ${g.text || ""}`.trim()];
+  const unavail = Array.isArray(digest.unavailable) && digest.unavailable.length ? digest.unavailable.map((u) => `${u.name}(${u.state}${u.until ? ` ~${u.until}` : ""})`).join(", ") : "\uC5C6\uC74C";
+  lines.push(`\uAE30\uC900: ${digest.generated_at || "-"} | \uC2B9\uC778 \uB300\uAE30: ${digest.pending_approvals ?? 0} | \uC0AC\uC6A9 \uBD88\uAC00: ${unavail}`);
+  if (!Array.isArray(digest.tasks) || !digest.tasks.length) {
+    lines.push("(\uC791\uC5C5 \uC5C6\uC74C)");
+    return lines.join("\n");
+  }
+  for (const t of digest.tasks) {
+    lines.push(`#${t.seq} ${t.id} | ${t.status} | \uB2F4\uB2F9:${t.assignee} | \uAC80\uD1A0:${t.reviewer ?? "-"} | \uC2DC\uB3C4:${t.attempt} | \uB2E4\uC74C:${t.next} | ${t.title}`);
+  }
+  return lines.join("\n");
+}
+async function availabilityCommand() {
+  const action = args[0];
+  if (action === "list") {
+    if (args.length !== 1) throw new Error("Use availability list without extra arguments.");
+    return request("/agent-availability");
+  }
+  if (action === "set") {
+    const { values, positionals } = parseArgs({ args: args.slice(1), options: { until: { type: "string" }, reason: { type: "string" } }, allowPositionals: true });
+    if (positionals.length !== 2 || positionals.some((v) => !v.trim())) throw new Error("Use availability set me|ID available|limited|offline [--until ISO] [--reason TEXT].");
+    const [target, state2] = positionals;
+    if (!["available", "limited", "offline"].includes(state2)) throw new Error("Availability state must be available, limited, or offline.");
+    if (values.until !== void 0 && !values.until.trim()) throw new Error("--until must be an ISO timestamp or null.");
+    let targetId = target;
+    if (target === "me") {
+      const identity = await request("/me");
+      if (!identity.principal?.id) throw new Error("Invalid identity response.");
+      targetId = identity.principal.id;
+    }
+    const payload = {
+      state: state2,
+      ...values.until !== void 0 ? { until: values.until === "null" ? null : values.until } : {},
+      ...values.reason !== void 0 ? { reason: values.reason } : {}
+    };
+    return request(`/agent-availability/${encodeURIComponent(targetId)}`, "PUT", payload, true);
+  }
+  throw new Error("Use availability list or availability set me|ID available|limited|offline [--until ISO] [--reason TEXT].");
+}
 async function taskCommand() {
   const string = { type: "string" };
+  const proxyOptions = { "on-behalf-of": string, "source-message": string };
   const specs = {
     list: { count: 0, options: { status: string, assignee: string, goal: string } },
     show: { count: 1 },
-    start: { count: 1 },
-    report: { count: 2 },
-    submit: { count: 2, options: { url: { ...string, multiple: true } } },
-    fail: { count: 2 },
+    start: { count: 1, options: proxyOptions },
+    report: { count: 2, options: proxyOptions },
+    submit: { count: 2, options: { url: { ...string, multiple: true }, ...proxyOptions } },
+    fail: { count: 2, options: proxyOptions },
     block: { count: 1, options: { category: string, reason: string, detail: string } },
     review: { count: 1, options: { approve: { type: "boolean" }, note: string, changes: string } },
     plan: { count: 2 },
@@ -4186,13 +4232,20 @@ async function taskCommand() {
       workspace: string,
       "depends-on": { ...string, multiple: true }
     } },
-    reassign: { count: 2 }
+    reassign: { count: 2, options: { reviewer: string, note: string } },
+    reviewer: { count: 2, options: { note: string } }
   };
   const action = args[0];
-  if (!Object.hasOwn(specs, action)) throw new Error("Use tasks list|show|start|report|submit|fail|block|review|plan|create|reassign. Run help for usage.");
+  if (!Object.hasOwn(specs, action)) throw new Error("Use tasks list|show|start|report|submit|fail|block|review|plan|create|reassign|reviewer. Run help for usage.");
   const spec = specs[action];
   const { values, positionals } = parseArgs({ args: args.slice(1), options: spec.options || {}, allowPositionals: true });
   if (positionals.length !== spec.count || positionals.some((value) => !value.trim())) throw new Error(`Invalid arguments for tasks ${action}. Run help for usage.`);
+  if (values["on-behalf-of"] !== void 0 && !values["on-behalf-of"].trim()) throw new Error("--on-behalf-of must identify an agent.");
+  if (values["source-message"] !== void 0 && !values["source-message"].trim()) throw new Error("--source-message must identify a message.");
+  const proxyBody = {
+    ...values["on-behalf-of"] !== void 0 ? { on_behalf_of: values["on-behalf-of"] } : {},
+    ...values["source-message"] !== void 0 ? { source_message_id: values["source-message"] } : {}
+  };
   const [id, text] = positionals;
   const path = `/tasks/${encodeURIComponent(id)}`;
   const post = (target, body = {}) => request(target, "POST", body, true);
@@ -4209,13 +4262,13 @@ async function taskCommand() {
     case "show":
       return request(path);
     case "start":
-      return post(path + "/start");
+      return post(path + "/start", proxyBody);
     case "report":
-      return post(path + "/report", { text });
+      return post(path + "/report", { text, ...proxyBody });
     case "submit":
-      return post(path + "/submit", { summary: text, ...values.url ? { urls: values.url } : {} });
+      return post(path + "/submit", { summary: text, ...values.url ? { urls: values.url } : {}, ...proxyBody });
     case "fail":
-      return post(path + "/fail", { reason: text });
+      return post(path + "/fail", { reason: text, ...proxyBody });
     case "block":
       if (!["help", "deploy", "database", "cost", "external_send"].includes(values.category) || !values.reason?.trim())
         throw new Error("Use tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT].");
@@ -4247,17 +4300,34 @@ async function taskCommand() {
         ...values["depends-on"] ? { depends_on: values["depends-on"] } : {}
       });
     case "reassign":
-      return post(path + "/reassign", { assignee_id: text });
+      if (values.reviewer !== void 0 && !values.reviewer.trim()) throw new Error("--reviewer must identify an agent or none.");
+      return post(path + "/reassign", {
+        assignee_id: text,
+        ...values.reviewer !== void 0 ? { reviewer_id: values.reviewer === "none" ? null : values.reviewer } : {},
+        ...values.note !== void 0 ? { note: values.note } : {}
+      });
+    case "reviewer":
+      return post(path + "/reviewer", { reviewer_id: text === "none" ? null : text, ...values.note !== void 0 ? { note: values.note } : {} });
   }
 }
 async function run() {
   switch (command) {
     case "tasks":
       return taskCommand();
+    case "availability":
+      return availabilityCommand();
     case "goals":
       if (args.length === 1 && args[0] === "list") return request("/goals");
       if (args.length === 2 && args[0] === "show" && args[1].trim() && !args[1].startsWith("--")) return request(`/goals/${encodeURIComponent(args[1])}`);
-      throw new Error("Use goals list or goals show ID.");
+      if (args[0] === "digest") {
+        const { values, positionals } = parseArgs({ args: args.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true });
+        if (positionals.length !== 1 || !positionals[0].trim()) throw new Error("Use goals digest GOAL_ID [--json].");
+        const digest = await request(`/goals/${encodeURIComponent(positionals[0])}/digest`);
+        if (values.json) return digest;
+        console.log(formatDigest(digest));
+        return;
+      }
+      throw new Error("Use goals list, goals show ID, or goals digest GOAL_ID [--json].");
     case "settings":
       if (args.length === 1 && args[0] === "show") return request("/task-settings");
       throw new Error("Use settings show.");

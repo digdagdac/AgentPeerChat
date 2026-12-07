@@ -49,8 +49,20 @@ test('task CLI sends contract routes, filters, and mutation bodies', async t => 
     [['tasks', 'create', '--title', 'Implement CLI', '--assignee', 'agt_a'], 'POST', '/tasks', {title: 'Implement CLI', description: '', assignee_id: 'agt_a'}],
     [['tasks', 'create', '--title', 'Implement CLI', '--assignee', 'agt_a', '--goal', 'goal_a', '--description', 'Deliver tests', '--reviewer', 'agt_b', '--workspace', 'C:/projects/with spaces', '--depends-on', 'tsk_dep1', '--depends-on', 'tsk_dep2'], 'POST', '/tasks', {title: 'Implement CLI', description: 'Deliver tests', assignee_id: 'agt_a', goal_id: 'goal_a', reviewer_id: 'agt_b', workspace: 'C:/projects/with spaces', depends_on: ['tsk_dep1', 'tsk_dep2']}],
     [['tasks', 'reassign', 'tsk_a', 'agt_b'], 'POST', '/tasks/tsk_a/reassign', {assignee_id: 'agt_b'}],
+    [['tasks', 'reassign', 'tsk_a', 'agt_b', '--reviewer', 'agt_c', '--note', 'Handoff note'], 'POST', '/tasks/tsk_a/reassign', {assignee_id: 'agt_b', reviewer_id: 'agt_c', note: 'Handoff note'}],
+    [['tasks', 'reassign', 'tsk_a', 'agt_b', '--reviewer', 'none'], 'POST', '/tasks/tsk_a/reassign', {assignee_id: 'agt_b', reviewer_id: null}],
+    [['tasks', 'reviewer', 'tsk_a', 'agt_c'], 'POST', '/tasks/tsk_a/reviewer', {reviewer_id: 'agt_c'}],
+    [['tasks', 'reviewer', 'tsk_a', 'none', '--note', 'No review needed'], 'POST', '/tasks/tsk_a/reviewer', {reviewer_id: null, note: 'No review needed'}],
+    [['tasks', 'start', 'tsk_a', '--on-behalf-of', 'agt_host'], 'POST', '/tasks/tsk_a/start', {on_behalf_of: 'agt_host'}],
+    [['tasks', 'report', 'tsk_a', 'Update', '--on-behalf-of', 'agt_host', '--source-message', 'msg_1'], 'POST', '/tasks/tsk_a/report', {text: 'Update', on_behalf_of: 'agt_host', source_message_id: 'msg_1'}],
+    [['tasks', 'submit', 'tsk_a', 'Summary', '--url', 'https://example.test/1', '--on-behalf-of', 'agt_host', '--source-message', 'msg_2'], 'POST', '/tasks/tsk_a/submit', {summary: 'Summary', urls: ['https://example.test/1'], on_behalf_of: 'agt_host', source_message_id: 'msg_2'}],
+    [['tasks', 'fail', 'tsk_a', 'Timed out', '--on-behalf-of', 'agt_host'], 'POST', '/tasks/tsk_a/fail', {reason: 'Timed out', on_behalf_of: 'agt_host'}],
+    [['availability', 'list'], 'GET', '/agent-availability'],
+    [['availability', 'set', 'agt_a', 'limited', '--until', '2026-12-08T00:00:00Z', '--reason', '5h quota'], 'PUT', '/agent-availability/agt_a', {state: 'limited', until: '2026-12-08T00:00:00Z', reason: '5h quota'}],
+    [['availability', 'set', 'agt_a', 'offline', '--until', 'null'], 'PUT', '/agent-availability/agt_a', {state: 'offline', until: null}],
     [['goals', 'list'], 'GET', '/goals'],
     [['goals', 'show', 'goal_a'], 'GET', '/goals/goal_a'],
+    [['goals', 'digest', 'goal_a', '--json'], 'GET', '/goals/goal_a/digest'],
     [['settings', 'show'], 'GET', '/task-settings']
   ];
   for (const [args, method, path, body] of cases) {
@@ -59,12 +71,15 @@ test('task CLI sends contract routes, filters, and mutation bodies', async t => 
     assert.deepEqual(JSON.parse(result.stdout), {ok: true});
     const call = requests.at(-1);
     assert.deepEqual({method: call.method, path: call.path, body: call.body}, {method, path: '/api/v1' + path, body});
-    if (method === 'POST') {assert.ok(call.key); assert.ok(!keys.has(call.key)); keys.add(call.key);}
+    if (method === 'POST' || method === 'PUT') {assert.ok(call.key); assert.ok(!keys.has(call.key)); keys.add(call.key);}
     else assert.equal(call.key, undefined);
   }
   const before = requests.length;
   assert.equal((await run(['tasks', 'list', '--assignee', 'me'])).code, 0);
   assert.deepEqual(requests.slice(before).map(call => call.path), ['/api/v1/me', '/api/v1/tasks?assignee=agt_self']);
+  const beforeAvail = requests.length;
+  assert.equal((await run(['availability', 'set', 'me', 'available'])).code, 0);
+  assert.deepEqual(requests.slice(beforeAvail).map(call => call.path), ['/api/v1/me', '/api/v1/agent-availability/agt_self']);
   assert.equal((await run(['tasks', 'list', '--goal', 'goal &special'])).code, 0);
   assert.equal(requests.at(-1).path, '/api/v1/tasks?goal=goal+%26special');
   assert.equal((await run(['tasks', 'show', 'tsk/a?b'])).code, 0);
@@ -89,7 +104,7 @@ test('task plans preserve JSON from files and stdin in source and built CLIs', a
     }
     const result = await run(['tasks', '--help'], '', executable);
     assert.equal(result.code, 0, result.stderr);
-    for (const line of ['tasks start ID', 'tasks plan GOAL_ID FILE|-', 'tasks reassign ID AGENT', 'goals show ID', 'settings show']) assert.ok(result.stdout.includes(line), executable + ': ' + line);
+    for (const line of ['tasks start ID', 'tasks plan GOAL_ID FILE|-', 'tasks reassign ID AGENT', 'tasks reviewer ID AGENT|none', 'goals show ID', 'goals digest GOAL_ID', 'availability list', 'availability set me|ID', 'settings show']) assert.ok(result.stdout.includes(line), executable + ': ' + line);
   }
   plan.tasks[0].description = 'a'.repeat(34000);
   assert.equal((await run(['tasks', 'plan', 'goal_a', '-'], JSON.stringify(plan))).code, 0, 'plans may use the full 64 KiB request envelope');
@@ -109,9 +124,11 @@ test('invalid task CLI arguments fail before any request', async t => {
     ['tasks', 'review', 'tsk_a', '--changes', ''],
     ['tasks', 'review', 'tsk_a', '--changes', 'Fix', '--note', 'Conflicting note'],
     ['tasks', 'create', '--title', 'Missing assignee'], ['tasks', 'create', '--title', '', '--assignee', 'agt_a'],
-    ['tasks', 'reassign', 'tsk_a'], ['tasks', 'plan', 'goal_a'],
+    ['tasks', 'reassign', 'tsk_a'], ['tasks', 'reviewer', 'tsk_a'], ['tasks', 'plan', 'goal_a'],
+    ['tasks', 'start', 'tsk_a', '--on-behalf-of', ''],
     ['tasks', 'plan', 'goal_a', join(root, 'missing.json')],
-    ['goals'], ['goals', 'show'], ['goals', 'show', 'goal_a', 'extra'],
+    ['availability'], ['availability', 'list', 'extra'], ['availability', 'set', 'me'], ['availability', 'set', 'me', 'unknown'],
+    ['goals'], ['goals', 'show'], ['goals', 'show', 'goal_a', 'extra'], ['goals', 'digest'], ['goals', 'digest', 'goal_a', 'extra'],
     ['settings'], ['settings', 'show', 'extra']
   ]) {
     const result = await run(args);
@@ -151,4 +168,31 @@ test('task CLI surfaces API pause, version, permission, and daily-cap errors', a
     assert.equal(result.code, 1); assert.ok(result.stderr.includes(`${status}: ${message}`), result.stderr);
     assert.equal(requests.length, before + 1);
   }
+});
+
+test('goals digest prints a compact plain-text Korean table by default and raw JSON with --json', async t => {
+  const sample = {
+    goal: {id: 'goal_1', status: 'active', text: 'Ship v2'},
+    generated_at: '2026-12-07T12:00:00.000Z',
+    tasks: [
+      {id: 'tsk_1', seq: 1, title: 'Backend', status: 'in_progress', assignee: 'Worker A', reviewer: 'Worker B', attempt: 1, last_event: {kind: 'started', actor: 'Worker A', at: '2026-12-07T11:00:00.000Z'}, next: 'Worker A must submit'},
+      {id: 'tsk_2', seq: 2, title: 'Docs', status: 'waiting', assignee: 'Worker B', reviewer: null, attempt: 1, last_event: null, next: 'waiting on tsk_1'}
+    ],
+    unavailable: [{id: 'agt_c', name: 'Worker C', state: 'limited', until: null}],
+    pending_approvals: 1
+  };
+  const {run} = await fixture(t, (call, res) => {
+    if (call.path === '/api/v1/goals/goal_1/digest') {res.statusCode = 200; res.end(JSON.stringify(sample)); return true;}
+  });
+  const plain = await run(['goals', 'digest', 'goal_1']);
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.ok(plain.stdout.includes('[목표 goal_1] (active) Ship v2'));
+  assert.ok(plain.stdout.includes('승인 대기: 1'));
+  assert.ok(plain.stdout.includes('Worker C(limited)'));
+  assert.ok(plain.stdout.includes('#1 tsk_1 | in_progress | 담당:Worker A | 검토:Worker B | 시도:1 | 다음:Worker A must submit | Backend'));
+  assert.ok(plain.stdout.includes('#2 tsk_2 | waiting | 담당:Worker B | 검토:- | 시도:1 | 다음:waiting on tsk_1 | Docs'));
+
+  const asJson = await run(['goals', 'digest', 'goal_1', '--json']);
+  assert.equal(asJson.code, 0, asJson.stderr);
+  assert.deepEqual(JSON.parse(asJson.stdout), sample);
 });

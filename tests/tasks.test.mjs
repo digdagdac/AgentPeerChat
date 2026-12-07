@@ -22,7 +22,15 @@ async function createTask(patch = {}, key = ownerKey) {
   assert.equal(result.status, 201, JSON.stringify(result.data)); return result.data.task;
 }
 async function createGoal() { const result = await post('/goals', { text: 'Ship the board' }); assert.equal(result.status, 201, JSON.stringify(result.data)); return result.data.goal; }
-const inbox = async agent => (await call('/inbox?limit=100', { key: agent.key })).data.items;
+const inbox = async agent => {
+  let after = '0'; const items = [];
+  while (true) {
+    const page = (await call(`/inbox?after=${after}&limit=100`, { key: agent.key })).data;
+    items.push(...page.items);
+    if (!page.has_more) return items;
+    after = page.next_cursor;
+  }
+};
 const messagesFor = async (agent, prefix) => (await inbox(agent)).filter(m => typeof m.content === 'string' && m.content.startsWith(prefix));
 const show = async (task, key = ownerKey) => (await call(`/tasks/${task.id}`, { key })).data;
 const act = (task, action, b = {}, key = builder.key, idem) => post(`/tasks/${task.id}/${action}`, b, key, idem);
@@ -314,5 +322,291 @@ test('owner push carries task and goal links, progress is throttled, and review 
   } finally {
     globalThis.fetch = originalFetch;
     await call('/push/subscriptions', { method: 'DELETE', key: null, cookie: browserSession.headers.get('set-cookie'), body: { endpoint: 'https://fcm.googleapis.com/fcm/send/task-owner' } });
+  }
+});
+
+test('v2 availability permissions, effective_state, push throttling, and settings validation', async () => {
+  // Default availability for all active agents is available
+  const list = await call('/agent-availability', { key: unrelated.key });
+  assert.equal(list.status, 200);
+  assert.ok(list.data.items.length >= 4);
+  assert.ok(list.data.items.every(item => item.state === 'available' && item.effective_state === 'available'));
+
+  // Agent can set only itself; unrelated agent cannot set builder (403); PM and owner can set anyone
+  assert.equal((await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: unrelated.key, body: { state: 'limited' } })).status, 403);
+  assert.equal((await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: builder.key, body: { state: 'limited', reason: '5h quota' } })).status, 200);
+  assert.equal((await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: pm.key, body: { state: 'offline', reason: 'host down' } })).status, 200);
+  assert.equal((await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: ownerKey, body: { state: 'available' } })).status, 200);
+
+  // Non-agent principal and invalid fields rejected
+  assert.equal((await call(`/agent-availability/${ownerId}`, { method: 'PUT', key: ownerKey, body: { state: 'limited' } })).status, 400);
+  assert.equal((await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: ownerKey, body: { state: 'bogus' } })).status, 400);
+  assert.equal((await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: ownerKey, body: { state: 'limited', until: 'not-a-date' } })).status, 400);
+
+  // Past until on limited reports effective_state=available
+  const past = new Date(Date.now() - 60_000).toISOString();
+  const expired = await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: builder.key, body: { state: 'limited', until: past } });
+  assert.equal(expired.status, 200); assert.equal(expired.data.effective_state, 'available');
+  const fetched = (await call('/agent-availability')).data.items.find(i => i.principal_id === builder.id);
+  assert.equal(fetched.state, 'limited'); assert.equal(fetched.effective_state, 'available');
+  await call(`/agent-availability/${builder.id}`, { method: 'PUT', key: ownerKey, body: { state: 'available' } });
+
+  // Availability push throttle: 1/agent/30min on transitions to limited/offline
+  const availEventsBefore = (await db.prepare("SELECT COUNT(*) AS n FROM task_events WHERE kind='availability_changed' AND json_extract(data,'$.principal_id')=? AND json_extract(data,'$.push')=1").bind(unrelated.id).first()).n;
+  await call(`/agent-availability/${unrelated.id}`, { method: 'PUT', key: unrelated.key, body: { state: 'limited', reason: 'first' } });
+  await call(`/agent-availability/${unrelated.id}`, { method: 'PUT', key: unrelated.key, body: { state: 'offline', reason: 'second' } });
+  const availEventsAfter = (await db.prepare("SELECT COUNT(*) AS n FROM task_events WHERE kind='availability_changed' AND json_extract(data,'$.principal_id')=? AND json_extract(data,'$.push')=1").bind(unrelated.id).first()).n;
+  assert.equal(availEventsAfter - availEventsBefore, 1);
+  await call(`/agent-availability/${unrelated.id}`, { method: 'PUT', key: ownerKey, body: { state: 'available' } });
+
+  // task-settings fallbacks, handoff_minutes, proxy_agents validation
+  assert.equal((await call('/task-settings', { method: 'PUT', body: { fallbacks: { [builder.id]: [builder.id] } } })).status, 400);
+  assert.equal((await call('/task-settings', { method: 'PUT', body: { fallbacks: { [ownerId]: [builder.id] } } })).status, 400);
+  assert.equal((await call('/task-settings', { method: 'PUT', body: { fallbacks: { [builder.id]: [ownerId] } } })).status, 400);
+  assert.equal((await call('/task-settings', { method: 'PUT', body: { fallbacks: { [builder.id]: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] } } })).status, 400);
+  assert.equal((await call('/task-settings', { method: 'PUT', body: { handoff_minutes: -1 } })).status, 400);
+  assert.equal((await call('/task-settings', { method: 'PUT', body: { proxy_agents: [ownerId] } })).status, 400);
+
+  const updated = await call('/task-settings', { method: 'PUT', body: { fallbacks: { [builder.id]: [reviewer.id] }, handoff_minutes: 45, proxy_agents: [unrelated.id] } });
+  assert.equal(updated.status, 200);
+  assert.deepEqual(updated.data.fallbacks, { [builder.id]: [reviewer.id] });
+  assert.equal(updated.data.handoff_minutes, 45);
+  assert.deepEqual(updated.data.proxy_agents, [unrelated.id]);
+  const readBack = await call('/task-settings');
+  assert.deepEqual(readBack.data.fallbacks, { [builder.id]: [reviewer.id] });
+  assert.equal(readBack.data.handoff_minutes, 45);
+  assert.deepEqual(readBack.data.proxy_agents, [unrelated.id]);
+  await call('/task-settings', { method: 'PUT', body: { fallbacks: {}, handoff_minutes: 60, proxy_agents: [] } });
+});
+
+test('v2 synchronous fallback pass hands off in_progress, swaps reviewers, stalls when no fallback, and cron expires limited rows', async () => {
+  const primaryRes = (await post('/agents', { name: 'PrimaryA' })).data;
+  const primary = { id: primaryRes.principal.id, key: primaryRes.token.token };
+  const backup = (await post('/agents', { name: 'Backup' })).data;
+  const backupAgent = { id: backup.principal.id, key: backup.token.token };
+  await call('/task-settings', { method: 'PUT', body: { fallbacks: { [primary.id]: [backupAgent.id], [reviewer.id]: [backupAgent.id] }, handoff_minutes: 60 } });
+
+  try {
+    const goal = await createGoal();
+    const inProg = await createTask({ goal_id: goal.id, title: 'Active task', assignee_id: primary.id }, pm.key);
+    await act(inProg, 'start', {}, primary.key);
+    await act(inProg, 'report', { text: 'Halfway implemented' }, primary.key);
+
+    const assignedTask = await createTask({ goal_id: goal.id, title: 'Queued task', assignee_id: primary.id }, pm.key);
+    const inReview = await createTask({ goal_id: goal.id, title: 'Review me', assignee_id: unrelated.id, reviewer_id: primary.id }, pm.key);
+    await act(inReview, 'start', {}, unrelated.key);
+    await act(inReview, 'submit', { summary: 'Ready for review' }, unrelated.key);
+
+    // Mark primary limited (until null) -> triggers synchronous fallback pass
+    const limitRes = await call(`/agent-availability/${primary.id}`, { method: 'PUT', key: primary.key, body: { state: 'limited', until: null, reason: 'Codex 5h limit' } });
+    assert.equal(limitRes.status, 200);
+
+    // in_progress task moved to backupAgent as assigned, attempt+1, last_report preserved
+    const movedProg = (await show(inProg)).task;
+    assert.equal(movedProg.assignee_id, backupAgent.id);
+    assert.equal(movedProg.status, 'assigned');
+    assert.equal(movedProg.attempt, 2);
+    assert.equal(movedProg.last_report, 'Halfway implemented');
+
+    // assigned task moved to backupAgent, attempt unchanged
+    const movedAssigned = (await show(assignedTask)).task;
+    assert.equal(movedAssigned.assignee_id, backupAgent.id);
+    assert.equal(movedAssigned.status, 'assigned');
+    assert.equal(movedAssigned.attempt, 1);
+
+    // in_review task reviewer swapped to backupAgent and [REVIEW] resent
+    const movedReview = (await show(inReview)).task;
+    assert.equal(movedReview.reviewer_id, backupAgent.id);
+    assert.equal((await messagesFor(backupAgent, `[REVIEW ${inReview.id}]`)).length, 1);
+
+    // Backup received [인계] messages (in_progress handoff includes 마지막 보고)
+    const handoffMsgs = await messagesFor(backupAgent, '[인계]');
+    assert.equal(handoffMsgs.length, 2);
+    assert.ok(handoffMsgs.some(m => m.content.includes(`[TASK ${inProg.id}]`) && m.content.includes('마지막 보고: Halfway implemented') && m.content.includes('작업공간을 확인하고 이어서 진행하세요.')));
+
+    // PM received batched [HANDOFF] message
+    const pmHandoffs = await messagesFor(pm, '[HANDOFF');
+    assert.ok(pmHandoffs.some(m => m.content.includes(`[HANDOFF ${inProg.id}]`) && m.content.includes(`[HANDOFF ${assignedTask.id}]`)));
+
+    // No-fallback case: backupAgent has no fallback configured -> offline produces [STALLED] once (idempotent on cron rerun)
+    await call(`/agent-availability/${backupAgent.id}`, { method: 'PUT', key: ownerKey, body: { state: 'offline', reason: 'maintenance' } });
+    const stalledEvents = (await show(inProg)).events.filter(e => e.kind === 'stalled' && e.data.reason === 'no_fallback');
+    assert.equal(stalledEvents.length, 1);
+    assert.equal((await messagesFor(pm, `[STALLED ${inProg.id}]`)).length, 1);
+
+    // Running cron again is idempotent: no duplicate stalled event or STALLED DM
+    await worker.scheduled({ scheduledTime: Date.now() }, env(), { waitUntil: () => {} });
+    assert.equal((await show(inProg)).events.filter(e => e.kind === 'stalled' && e.data.reason === 'no_fallback').length, 1);
+    assert.equal((await messagesFor(pm, `[STALLED ${inProg.id}]`)).length, 1);
+
+    // Cron expiry: set primary limited with past until -> cron cleans to available; moved tasks do NOT move back
+    const pastIso = new Date(Date.now() - 120_000).toISOString();
+    await call(`/agent-availability/${primary.id}`, { method: 'PUT', key: ownerKey, body: { state: 'limited', until: pastIso, reason: 'expired' } });
+    await worker.scheduled({ scheduledTime: Date.now() }, env(), { waitUntil: () => {} });
+    const primaryAvail = (await call('/agent-availability')).data.items.find(i => i.principal_id === primary.id);
+    assert.equal(primaryAvail.state, 'available');
+    assert.equal(primaryAvail.until, null);
+    assert.equal((await show(inProg)).task.assignee_id, backupAgent.id);
+
+    // Short until (<= now + handoff_minutes) on in_progress leaves task in_progress and records stalled {wait_until} once
+    const shortTask = await createTask({ goal_id: goal.id, title: 'Short wait task', assignee_id: primary.id }, pm.key);
+    await act(shortTask, 'start', {}, primary.key);
+    await call(`/agent-availability/${primary.id}`, { method: 'PUT', key: ownerKey, body: { state: 'available' } });
+    const shortUntil = new Date(Date.now() + 20 * 60_000).toISOString();
+    await call(`/agent-availability/${primary.id}`, { method: 'PUT', key: primary.key, body: { state: 'limited', until: shortUntil, reason: 'brief cooldown' } });
+    assert.equal((await show(shortTask)).task.status, 'in_progress');
+    assert.equal((await show(shortTask)).task.assignee_id, primary.id);
+    const waitStalls = (await show(shortTask)).events.filter(e => e.kind === 'stalled' && e.data.wait_until === shortUntil);
+    assert.equal(waitStalls.length, 1);
+
+    // Clean up open tasks so they do not interfere with later tests
+    for (const t of [inProg, assignedTask, inReview, shortTask]) await act(t, 'cancel', {}, ownerKey);
+  } finally {
+    await call(`/agent-availability/${primary.id}`, { method: 'PUT', key: ownerKey, body: { state: 'available' } });
+    await call(`/agent-availability/${backupAgent.id}`, { method: 'PUT', key: ownerKey, body: { state: 'available' } });
+    await call('/task-settings', { method: 'PUT', body: { fallbacks: {}, handoff_minutes: 60, proxy_agents: [] } });
+  }
+});
+
+test('v2 manual reassign from in_progress/in_review, reviewer swap, and reviewer_conflict validation everywhere', async () => {
+  const goal = await createGoal();
+  // reviewer_conflict on create and plan
+  assert.equal((await post('/tasks', taskInput({ assignee_id: builder.id, reviewer_id: builder.id }), pm.key)).data.error.code, 'reviewer_conflict');
+  assert.equal((await post(`/goals/${goal.id}/plan`, { tasks: [taskInput({ assignee_id: builder.id, reviewer_id: builder.id })] }, pm.key)).data.error.code, 'reviewer_conflict');
+
+  const task = await createTask({ goal_id: goal.id, assignee_id: builder.id, reviewer_id: reviewer.id }, pm.key);
+  // reviewer_conflict on reassign and reviewer endpoints
+  assert.equal((await act(task, 'reassign', { assignee_id: reviewer.id }, pm.key)).data.error.code, 'reviewer_conflict');
+  assert.equal((await act(task, 'reassign', { assignee_id: unrelated.id, reviewer_id: unrelated.id }, pm.key)).data.error.code, 'reviewer_conflict');
+  assert.equal((await act(task, 'reviewer', { reviewer_id: builder.id }, pm.key)).data.error.code, 'reviewer_conflict');
+
+  // Reassign from in_progress keeps last_report, increments attempt, sends [인계] with note
+  await act(task, 'start');
+  await act(task, 'report', { text: 'Schema done' });
+  const reassigned = await act(task, 'reassign', { assignee_id: unrelated.id, reviewer_id: reviewer.id, note: 'Switching owner' }, pm.key);
+  assert.equal(reassigned.status, 200);
+  assert.equal(reassigned.data.task.status, 'assigned');
+  assert.equal(reassigned.data.task.attempt, 2);
+  assert.equal(reassigned.data.task.last_report, 'Schema done');
+  assert.equal(reassigned.data.task.assignee_id, unrelated.id);
+  const handoffMsg = (await messagesFor(unrelated, '[인계]')).find(m => m.content.includes(`[TASK ${task.id}]`));
+  assert.ok(handoffMsg);
+  assert.ok(handoffMsg.content.includes('Switching owner'));
+  assert.ok(handoffMsg.content.includes('마지막 보고: Schema done'));
+
+  // Submit into in_review, swap reviewer via POST /tasks/:id/reviewer -> resends [REVIEW]
+  await act(task, 'start', {}, unrelated.key);
+  await act(task, 'submit', { summary: 'Completed work' }, unrelated.key);
+  const swapped = await act(task, 'reviewer', { reviewer_id: builder.id, note: 'Reviewer swap' }, pm.key);
+  assert.equal(swapped.status, 200);
+  assert.equal(swapped.data.task.reviewer_id, builder.id);
+  assert.equal((await messagesFor(builder, `[REVIEW ${task.id}]`)).length, 1);
+
+  // Reassign from in_review -> back to assigned, attempt+1
+  const fromReview = await act(task, 'reassign', { assignee_id: reviewer.id, reviewer_id: null, note: 'Rework needed' }, pm.key);
+  assert.equal(fromReview.status, 200);
+  assert.equal(fromReview.data.task.status, 'assigned');
+  assert.equal(fromReview.data.task.attempt, 3);
+  assert.equal(fromReview.data.task.reviewer_id, null);
+
+  // Finish task, then reviewer change on terminal task fails with 409
+  await act(task, 'start', {}, reviewer.key);
+  await act(task, 'submit', { summary: 'Done' }, reviewer.key);
+  assert.equal((await act(task, 'reviewer', { reviewer_id: builder.id }, pm.key)).status, 409);
+});
+
+test('v2 proxy submission for hosted bots and self-review guard', async () => {
+  const hosted = (await post('/agents', { name: 'Muse Hosted' })).data;
+  const hostedAgent = { id: hosted.principal.id, key: hosted.token.token };
+  await call('/task-settings', { method: 'PUT', body: { proxy_agents: [hostedAgent.id], fallbacks: {} } });
+
+  try {
+    const goal = await createGoal();
+    // Create task for hosted bot with PM as reviewer
+    const task = await createTask({ goal_id: goal.id, assignee_id: hostedAgent.id, reviewer_id: pm.id }, pm.key);
+    const taskMsg = (await messagesFor(hostedAgent, `[TASK ${task.id}]`))[0];
+    assert.ok(taskMsg.content.includes('결과는 이 대화에 답장하면 PM이 대신 제출합니다.'));
+
+    // Unrelated agent gets 404 (task invisible); visible non-PM participant gets 403; mismatched on_behalf_of gets 400
+    assert.equal((await act(task, 'start', { on_behalf_of: hostedAgent.id }, unrelated.key)).status, 404);
+    const revTask = await createTask({ goal_id: goal.id, assignee_id: hostedAgent.id, reviewer_id: reviewer.id }, pm.key);
+    assert.equal((await act(revTask, 'start', { on_behalf_of: hostedAgent.id }, reviewer.key)).status, 403);
+    await act(revTask, 'cancel', {}, ownerKey);
+    assert.equal((await act(task, 'start', { on_behalf_of: builder.id }, pm.key)).status, 400);
+
+    // PM proxies start & report
+    assert.equal((await act(task, 'start', { on_behalf_of: hostedAgent.id }, pm.key)).status, 200);
+    assert.equal((await act(task, 'report', { text: 'Draft received', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_1' }, pm.key)).status, 200);
+
+    // Self-review guard without fallback: PM is reviewer and proxy submitter -> 409 reviewer_conflict
+    const blockedSubmit = await act(task, 'submit', { summary: 'Hosted result', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_2' }, pm.key);
+    assert.equal(blockedSubmit.status, 409);
+    assert.equal(blockedSubmit.data.error.code, 'reviewer_conflict');
+
+    // Configure fallback for PM -> proxy submit auto-swaps reviewer with reason self_review
+    await call('/task-settings', { method: 'PUT', body: { fallbacks: { [pm.id]: [reviewer.id] } } });
+    const submitted = await act(task, 'submit', { summary: 'Hosted result', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_2' }, pm.key);
+    assert.equal(submitted.status, 200);
+    assert.equal(submitted.data.task.status, 'in_review');
+    assert.equal(submitted.data.task.reviewer_id, reviewer.id);
+    const detail = await show(task);
+    assert.ok(detail.events.some(e => e.kind === 'reviewer_changed' && e.data.reason === 'self_review' && e.data.to === reviewer.id));
+    const subEvent = detail.events.find(e => e.kind === 'submitted');
+    assert.equal(subEvent.data.proxy_by, pm.id);
+    assert.equal(subEvent.data.author, hostedAgent.id);
+    assert.equal(subEvent.data.source_message_id, 'msg_src_2');
+
+    // Swapped reviewer receives [REVIEW] and cannot be changed back to proxy submitter (PM)
+    assert.equal((await messagesFor(reviewer, `[REVIEW ${task.id}]`)).length, 1);
+    assert.equal((await act(task, 'reviewer', { reviewer_id: pm.id }, ownerKey)).data.error.code, 'reviewer_conflict');
+    assert.equal((await act(task, 'review', { decision: 'approve' }, reviewer.key)).data.task.status, 'done');
+
+    // Proxy fail also works
+    const goal2 = await createGoal();
+    const task2 = await createTask({ goal_id: goal2.id, assignee_id: hostedAgent.id }, pm.key);
+    await act(task2, 'start', { on_behalf_of: hostedAgent.id }, pm.key);
+    const failed = await act(task2, 'fail', { reason: 'Hosted timeout', on_behalf_of: hostedAgent.id }, pm.key);
+    assert.equal(failed.status, 200);
+    assert.equal(failed.data.task.status, 'failed');
+  } finally {
+    await call('/task-settings', { method: 'PUT', body: { fallbacks: {}, proxy_agents: [] } });
+  }
+});
+
+test('v2 PM digest returns authoritative state, next rules, unavailable agents, and pending approvals', async () => {
+  const goal = await createGoal();
+  const plan = await post(`/goals/${goal.id}/plan`, { tasks: [
+    taskInput({ ref: '#1', title: 'Assigned task', assignee_id: builder.id }),
+    taskInput({ ref: '#2', title: 'In progress task', assignee_id: builder.id }),
+    taskInput({ ref: '#3', title: 'In review task', assignee_id: builder.id, reviewer_id: reviewer.id }),
+    taskInput({ ref: '#4', title: 'Approval task', assignee_id: builder.id }),
+    taskInput({ ref: '#5', title: 'Waiting task', assignee_id: reviewer.id, depends_on: ['#1'] })
+  ] }, pm.key);
+  const [t1, t2, t3, t4, t5] = plan.data.tasks;
+  await act(t2, 'start');
+  await act(t3, 'start'); await act(t3, 'submit', { summary: 'Check me' });
+  await act(t4, 'start'); await act(t4, 'block', { category: 'deploy', reason: 'Need ok' });
+
+  // Unrelated agent gets 403
+  assert.equal((await call(`/goals/${goal.id}/digest`, { key: unrelated.key })).status, 403);
+
+  // Mark unrelated offline so unavailable list is populated
+  await call(`/agent-availability/${unrelated.id}`, { method: 'PUT', key: ownerKey, body: { state: 'offline', reason: 'test' } });
+  try {
+    const res = await call(`/goals/${goal.id}/digest`, { key: pm.key });
+    assert.equal(res.status, 200);
+    const d = res.data;
+    assert.equal(d.goal.id, goal.id);
+    assert.equal(d.pending_approvals, 1);
+    assert.ok(d.unavailable.some(u => u.id === unrelated.id && u.state === 'offline'));
+    const byId = new Map(d.tasks.map(t => [t.id, t]));
+    assert.equal(byId.get(t1.id).next, 'Builder must start');
+    assert.equal(byId.get(t2.id).next, 'Builder must submit');
+    assert.equal(byId.get(t3.id).next, 'Reviewer must review');
+    assert.equal(byId.get(t4.id).next, 'owner must approve');
+    assert.equal(byId.get(t5.id).next, `waiting on ${t1.id}`);
+  } finally {
+    await call(`/agent-availability/${unrelated.id}`, { method: 'PUT', key: ownerKey, body: { state: 'available' } });
+    await post(`/goals/${goal.id}/cancel`);
   }
 });
