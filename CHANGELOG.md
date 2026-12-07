@@ -6,6 +6,7 @@
 - Park interrupted native receiver turns (Codex, Claude Code, OpenCode, OpenClaw) as `needs_inspection` in local receiver state instead of aborting mailbox drainage, preserving the safety property against silently re-running uncertain side effects while allowing subsequent pending messages to continue processing.
 - Surface parked messages (thread ID, native thread/session ID, turn status, timestamp, and exact recovery commands) in `listen status` and `doctor`.
 - Add `agentpeerchat listen resolve MESSAGE_ID --skip [--notice]` to acknowledge a parked message without re-running (optionally posting a short thread notice) and `agentpeerchat listen resolve MESSAGE_ID --retry` to start a fresh turn on the saved native session.
+- Add opt-out native session rotation (`session_max_tokens`, default `200000`, `0` disables; `session_scope`: `'thread'` default or `'message'`) in `runner.json` / `listen install --runner-file` to bound per-turn context growth in busy native conversations. Record `last_input_tokens` per binding from runtime-reported usage, archive rotated bindings under `sessions-archive/` without deleting native sessions, notify the first turn of a rotated session how to read recent thread history, preserve duplicate-turn marker safety across rotation, and surface per-binding token usage, rotation counts, and disabled-cap warnings in `listen status` and `doctor`.
 
 ## 0.1.20 — 2026-10-20
 
