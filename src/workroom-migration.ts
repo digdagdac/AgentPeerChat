@@ -1,0 +1,94 @@
+import type { Env } from './types';
+
+export interface BackfillSummary {
+  wake_links_inserted: number;
+  submissions_projected: number;
+  assignments_created: number;
+  unknown_approvals_flagged: number;
+}
+
+export async function backfillWorkroomData(env: Env, nowIso = new Date().toISOString()): Promise<BackfillSummary> {
+  const wakeRes = await env.DB.prepare(`INSERT OR IGNORE INTO wake_request_tasks(
+      wake_request_id, task_id, principal_id, assignment_id, attempt, state, reason, deadline_at, ready_at, claimed_at, closed_at, created_at, updated_at
+    )
+    SELECT w.id, w.task_id, w.principal_id, t.active_assignment_id, t.attempt,
+      CASE w.state
+        WHEN 'runner_ready' THEN 'ready'
+        WHEN 'claimed' THEN 'claimed'
+        WHEN 'expired' THEN 'expired'
+        WHEN 'cancelled' THEN 'cancelled'
+        ELSE 'waiting'
+      END,
+      w.reason, w.deadline_at, w.ready_at, w.claimed_at, w.closed_at, w.created_at, w.updated_at
+    FROM wake_requests w
+    JOIN tasks t ON t.id = w.task_id
+    WHERE w.task_id IS NOT NULL`).run();
+
+  const subEvents = (await env.DB.prepare(`SELECT e.seq, e.task_id, e.actor_id, e.body, e.data, e.created_at, t.assignee_id, t.status, t.attempt AS current_attempt
+    FROM task_events e
+    JOIN tasks t ON t.id = e.task_id
+    WHERE e.kind = 'submitted' AND e.task_id IS NOT NULL
+    ORDER BY e.seq ASC`).all<{
+      seq: number; task_id: string; actor_id: string; body: string; data: string; created_at: string;
+      assignee_id: string; status: string; current_attempt: number;
+    }>()).results;
+
+  let submissionsProjected = 0;
+  for (const ev of subEvents) {
+    const data = JSON.parse(ev.data || '{}') as Record<string, unknown>;
+    if (typeof data.evidence_hash !== 'string' || !data.evidence_hash || typeof data.attempt !== 'number') continue;
+    const urls = Array.isArray(data.urls) ? data.urls.filter((u): u is string => typeof u === 'string') : [];
+    const taskVersion = typeof data.version === 'number' && Number.isSafeInteger(data.version) && data.version >= 1 ? data.version : 1;
+    const authorId = typeof data.author === 'string' ? data.author : ev.assignee_id;
+    const recordedBy = typeof data.recorded_by === 'string' ? data.recorded_by : (typeof data.proxy_by === 'string' ? data.proxy_by : null);
+    const subId = `sub_seq_${ev.seq}`;
+    const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO task_submissions(
+        id, task_id, assignment_id, attempt, task_version, submission_seq, author_id, recorded_by, summary, urls, evidence_hash, content_digest, review_status, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
+        subId, ev.task_id, null, data.attempt, taskVersion, ev.seq, authorId, recordedBy, ev.body || '', JSON.stringify(urls),
+        data.evidence_hash, typeof data.content_digest === 'string' ? data.content_digest : null,
+        ev.status === 'done' && data.attempt === ev.current_attempt ? 'approved' : (data.attempt < ev.current_attempt ? 'changes_requested' : 'pending'),
+        ev.created_at
+      ).run();
+    if (inserted.meta.changes) submissionsProjected += Number(inserted.meta.changes);
+    if (ev.status === 'in_review' && data.attempt === ev.current_attempt) {
+      await env.DB.prepare('UPDATE tasks SET active_submission_id = COALESCE(active_submission_id, ?) WHERE id = ?').bind(subId, ev.task_id).run();
+    }
+  }
+
+  const activeTasks = (await env.DB.prepare(`SELECT id, assignee_id, status, attempt, created_at, updated_at, started_at
+    FROM tasks
+    WHERE status IN ('waiting','assigned','in_progress','in_review','awaiting_approval')
+      AND active_assignment_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = tasks.id AND a.state IN ('offered','leased'))`).all<{
+      id: string; assignee_id: string; status: string; attempt: number; created_at: string; updated_at: string; started_at: string | null;
+    }>()).results;
+
+  let assignmentsCreated = 0;
+  for (const t of activeTasks) {
+    const asgId = `asg_bf_${t.id}_${t.attempt}`;
+    const state = t.status === 'in_progress' || t.status === 'awaiting_approval' ? 'leased' : (t.status === 'in_review' ? 'submitted' : 'offered');
+    const res = await env.DB.prepare(`INSERT OR IGNORE INTO task_assignments(
+        id, task_id, assignee_id, generation, attempt, state, payload_revision, receipt_confirmed_at, created_at, updated_at
+      ) VALUES (?,?,?,?,?,?,1,?,?,?)`).bind(
+        asgId, t.id, t.assignee_id, Math.max(1, t.attempt), Math.max(1, t.attempt), state,
+        state === 'leased' ? (t.started_at ?? t.updated_at) : null, t.created_at, nowIso
+      ).run();
+    if (res.meta.changes) {
+      assignmentsCreated += Number(res.meta.changes);
+      await env.DB.prepare('UPDATE tasks SET active_assignment_id = COALESCE(active_assignment_id, ?) WHERE id = ?').bind(asgId, t.id).run();
+    }
+  }
+
+  // Flag legacy unknown-effect approvals on their task for inspection without fabricating an effect start lease.
+  const flagged = await env.DB.prepare(`UPDATE tasks SET inspection_status = 'needs_inspection'
+    WHERE inspection_status IS NULL
+      AND EXISTS (SELECT 1 FROM approvals a WHERE a.task_id = tasks.id AND a.effect_status = 'unknown' AND a.superseded_by IS NULL)`).run();
+
+  return {
+    wake_links_inserted: Number(wakeRes.meta.changes ?? 0),
+    submissions_projected: submissionsProjected,
+    assignments_created: assignmentsCreated,
+    unknown_approvals_flagged: Number(flagged.meta.changes ?? 0)
+  };
+}

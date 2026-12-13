@@ -226,7 +226,7 @@ export class Mutation {
     const columns = taskColumns.filter(c => !['id', 'seq', 'version'].includes(c));
     const values = columns.map(c => {
       const v = task[c as keyof Task];
-      return Array.isArray(v) ? JSON.stringify(v) : v;
+      return Array.isArray(v) ? JSON.stringify(v) : (v ?? null);
     });
     this.add(`UPDATE tasks SET ${columns.map(c => `${c}=?`).join(',')},version=CASE WHEN version=? THEN version+1 ELSE NULL END WHERE id=?`, ...values, previousVersion, task.id);
   }
@@ -277,7 +277,7 @@ async function createGoal(m: Mutation, text: unknown) {
   await participant(m.env, config.pm_id, 'pm_id');
   const goal: Goal = { id: id('goal'), owner_id: m.p.id, text: str(text, 'text', 4000), status: 'planning', pm_id: config.pm_id, thread_id: await directTaskThread(m.p.id, config.pm_id), created_at: m.timestamp, updated_at: m.timestamp, summary: null };
   m.guard('EXISTS(SELECT 1 FROM task_settings WHERE id=1 AND pm_id=?)', config.pm_id);
-  m.add(`INSERT INTO goals(${goalColumns.join(',')}) VALUES(${goalColumns.map(() => '?').join(',')})`, ...goalColumns.map(c => goal[c as keyof Goal]));
+  m.add(`INSERT INTO goals(${goalColumns.join(',')}) VALUES(${goalColumns.map(() => '?').join(',')})`, ...goalColumns.map(c => goal[c as keyof Goal] ?? null));
   m.event('goal_created', null, goal.id, goal.text);
   return goal;
 }
@@ -330,7 +330,7 @@ export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | n
   for (let offset = 0; offset < tasks.length; offset += tasksPerInsert) {
     const chunk = tasks.slice(offset, offset + tasksPerInsert);
     m.add(`INSERT INTO tasks(${columns.join(',')}) VALUES ${chunk.map(() => `(${columns.map(() => '?').join(',')})`).join(',')}`, ...chunk.flatMap(t => columns.map(c => {
-      const value = t[c as keyof Task]; return Array.isArray(value) ? JSON.stringify(value) : value;
+      const value = t[c as keyof Task]; return Array.isArray(value) ? JSON.stringify(value) : (value ?? null);
     })));
   }
   const eventValues = tasks.flatMap(t => [

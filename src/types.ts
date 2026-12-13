@@ -44,7 +44,10 @@ export interface TaskSettings {
 export interface Goal {
   id: string; owner_id: string; text: string; status: GoalStatus; pm_id: string; thread_id: string;
   created_at: string; updated_at: string; summary: string | null;
+  room_id?: string | null; source_message_id?: string | null;
 }
+export type StageApprovalMode = 'auto' | 'owner_gate';
+export type InspectionStatus = 'needs_inspection' | 'resolved_done' | 'resolved_retry' | 'resolved_stopped';
 export interface Task {
   id: string; seq: number; goal_id: string | null; creator_id: string; assignee_id: string; reviewer_id: string | null;
   role: string | null; title: string; description: string; workspace: string | null; status: TaskStatus; prev_status: TaskStatus | null;
@@ -53,6 +56,40 @@ export interface Task {
   // Room work (migration 0022). room_id is the conversation (thread) the task belongs to;
   // source_message_id is the message it was made from, omitted in responses when unreadable.
   room_id: string | null; source_message_id: string | null; kind: string | null;
+  // Workroom recovery (migration 0025).
+  stage_approval_mode?: StageApprovalMode; active_assignment_id?: string | null;
+  active_submission_id?: string | null; inspection_status?: InspectionStatus | null;
+}
+export interface TaskAssignment {
+  id: string; task_id: string; assignee_id: string; generation: number; attempt: number;
+  state: 'offered' | 'leased' | 'submitted' | 'closed'; close_reason: string | null;
+  lease_deadline_at: string | null; payload_fetched_at: string | null; payload_revision: number;
+  receipt_confirmed_at: string | null; input_handoffs: string[];
+  created_at: string; updated_at: string; closed_at: string | null;
+}
+export interface TaskSubmission {
+  id: string; task_id: string; assignment_id: string | null; attempt: number; task_version: number;
+  submission_seq: number | null; author_id: string; recorded_by: string | null; summary: string;
+  urls: string[]; evidence_hash: string; content_digest: string | null;
+  review_status: 'pending' | 'approved' | 'changes_requested' | 'superseded';
+  reviewed_by: string | null; reviewed_at: string | null; review_note: string | null; created_at: string;
+}
+export interface ApprovalEffectLease {
+  approval_id: string; effect_id: string; task_id: string; assignment_id: string | null; attempt: number;
+  holder_id: string; request_hash: string;
+  state: 'started' | 'succeeded' | 'failed' | 'unknown' | 'resolved_done' | 'resolved_retry' | 'resolved_stopped';
+  external_receipt_id: string | null; resolution_note: string | null; resolved_by: string | null;
+  resolved_at: string | null; started_at: string; updated_at: string;
+}
+export interface TaskHandoff {
+  id: string; from_task_id: string; from_submission_id: string; to_task_id: string; to_assignment_id: string | null;
+  evidence_hash: string; urls: string[]; summary: string; stage_approval_required: number;
+  stage_approved_by: string | null; stage_approved_at: string | null; delivered_at: string | null; created_at: string;
+}
+export interface StaleAttemptAudit {
+  id: string; task_id: string; room_id: string | null; actor_id: string; command: string;
+  rejected_attempt: number | null; rejected_assignment_id: string | null; reason: string;
+  dedupe_key: string; hit_count: number; first_seen_at: string; last_seen_at: string;
 }
 export interface Approval {
   id: string; task_id: string; requester_id: string; category: ApprovalCategory; reason: string; detail: string | null;
