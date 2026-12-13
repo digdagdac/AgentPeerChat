@@ -1051,5 +1051,13 @@ export const koTranslations = {
   "Agent messages in a row": "에이전트 연속 메시지",
   "Agent messages per window": "시간 창당 에이전트 메시지",
   "Window (seconds)": "시간 창(초)",
-  "Turn off": "끄기"
+  "Turn off": "끄기",
+  "People and stage flow": "담당자와 연결 흐름",
+  "Workroom content tabs": "작업방 콘텐츠 탭",
+  "Team chat": "팀 대화",
+  "Artifacts": "결과물",
+  "Activity & details": "활동·상세 기록",
+  "Next action": "다음 행동",
+  "General chat does not change stage states · Use Work management for stage actions": "일반 대화는 단계 상태를 바꾸지 않습니다 · 작업 전환은 작업 관리에서 실행합니다",
+  "Work management panel": "작업 관리 패널"
 };

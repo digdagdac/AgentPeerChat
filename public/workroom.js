@@ -1,0 +1,729 @@
+// AgentPeerChat Single Workroom v2.2 — Live Product Controller
+// Wires group rooms to GET /threads/{id}/workroom, POST /threads/{id}/plan,
+// and task/approval/wake commands with stable Idempotency-Keys, monotonic snapshot
+// guards, pinned review-version detection, and 5-state visual separation.
+
+export function deriveWorkroomState(task, pinnedReview) {
+  if (!task) return { key: 'empty', tone: 'muted', icon: '○', label: '대기' };
+  const isReviewChanged = task.status === 'in_review' && pinnedReview && pinnedReview.taskId === task.id && (
+    (pinnedReview.submissionId && task.active_submission_id && pinnedReview.submissionId !== task.active_submission_id) ||
+    (pinnedReview.version && task.version > pinnedReview.version)
+  );
+  if (isReviewChanged) return { key: 'review_changed', tone: 'warn', icon: '↻', label: '검토 대상 변경됨' };
+  if (task.workroom_status === 'needs_inspection' || task.inspection_status === 'needs_inspection') {
+    return { key: 'needs_inspection', tone: 'danger', icon: '🛡', label: '확인 필요' };
+  }
+  if (task.workroom_status === 'limit_paused') return { key: 'limit_paused', tone: 'purple', icon: '⊘', label: '한도 중단' };
+  if (task.workroom_status === 'receipt_pending') return { key: 'receipt_pending', tone: 'sky', icon: '?', label: '수령 확인 대기' };
+  if (task.workroom_status === 'wake_expired') {
+    const maxExp = Math.max(0, ...(task.wake_counters || []).map(c => c.consecutive_expired_count || 0));
+    return { key: 'wake_expired', tone: 'danger', icon: maxExp >= 2 ? '!' : '✕', label: maxExp >= 2 ? `연속 ${maxExp}회 만료` : '기상 만료 (1/2)', consecutiveExpired: maxExp };
+  }
+  switch (task.status) {
+    case 'done': return { key: 'done', tone: 'ok', icon: '✓', label: task.stage_approval_mode === 'owner_gate' ? '통과 · 승인 대기' : '통과' };
+    case 'in_progress': return { key: 'in_progress', tone: 'brand', icon: '…', label: task.attempt > 1 ? `보완 중 (${task.attempt}차)` : '응답 대기' };
+    case 'in_review': return { key: 'in_review', tone: 'warn', icon: '◎', label: '검토 대기' };
+    case 'awaiting_approval': return { key: 'awaiting_approval', tone: 'warn', icon: '🛡', label: '외부 승인 대기' };
+    case 'assigned': return { key: 'assigned', tone: 'brand', icon: '●', label: task.attempt > 1 ? `${task.attempt}차 준비` : '배정됨' };
+    case 'paused': return { key: 'paused', tone: 'muted', icon: '⏸', label: '일시 정지' };
+    case 'cancelled': return { key: 'cancelled', tone: 'muted', icon: '■', label: '중단됨' };
+    case 'failed': return { key: 'failed', tone: 'danger', icon: '✕', label: '실패' };
+    default: return { key: 'waiting', tone: 'muted', icon: '○', label: '선행 대기' };
+  }
+}
+
+export function groupTasksIntoColumns(tasks) {
+  if (!tasks || !tasks.length) return [];
+  const byId = new Map(tasks.map(t => [t.id, t]));
+  const depthOf = new Map();
+  const compute = (id, seen = new Set()) => {
+    if (depthOf.has(id)) return depthOf.get(id);
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const task = byId.get(id);
+    if (!task || !task.depends_on?.length) { depthOf.set(id, 0); return 0; }
+    const d = 1 + Math.max(...task.depends_on.map(dep => byId.has(dep) ? compute(dep, seen) : 0));
+    depthOf.set(id, d);
+    return d;
+  };
+  for (const t of tasks) compute(t.id);
+  const cols = new Map();
+  for (const t of tasks) {
+    const d = depthOf.get(t.id) ?? 0;
+    if (!cols.has(d)) cols.set(d, []);
+    cols.get(d).push(t);
+  }
+  return [...cols.entries()].sort(([a], [b]) => a - b).map(([, list]) => list);
+}
+
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+
+export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => null, onMutated = () => {}, refs }) {
+  let threadId = null;
+  let threadKind = null;
+  let snapshot = null;
+  let selectedTaskId = null;
+  let activeTab = 'chat'; // 'chat' | 'artifacts' | 'activity' | 'manage'
+  let latestCursor = 0;
+  let maxVersionSeen = 0;
+  let loadSeq = 0;
+  let pinnedReview = null; // { taskId, submissionId, attempt, version, evidenceHash }
+  let conflictMessage = null;
+  let showPlanForm = false;
+  const pendingKeys = new Map(); // actionKey -> { key, fingerprint }
+
+  const stableKey = (actionKey, payload) => {
+    const fp = JSON.stringify(payload ?? {});
+    const existing = pendingKeys.get(actionKey);
+    if (existing && existing.fingerprint === fp) return existing.key;
+    const key = `wr-${actionKey}-${crypto.randomUUID()}`;
+    pendingKeys.set(actionKey, { key, fingerprint: fp });
+    return key;
+  };
+  const clearKey = actionKey => pendingKeys.delete(actionKey);
+  const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  function setTab(nextTab) {
+    activeTab = nextTab;
+    renderVisibility();
+    render();
+  }
+
+  function renderVisibility() {
+    const isGroup = Boolean(threadId && threadKind === 'group');
+    if (refs.pipeline) refs.pipeline.hidden = !isGroup || !snapshot?.tasks?.length;
+    if (refs.tabs) refs.tabs.hidden = !isGroup;
+    if (refs.nonTransitionHint) refs.nonTransitionHint.hidden = !isGroup || activeTab !== 'chat';
+    if (refs.panel) {
+      refs.panel.hidden = !isGroup;
+      refs.panel.dataset.mobileHidden = String(activeTab !== 'manage');
+    }
+    const showChat = !isGroup || activeTab === 'chat';
+    if (refs.messageList) refs.messageList.hidden = !showChat;
+    if (refs.composeForm && isGroup) refs.composeForm.hidden = !showChat;
+    if (refs.artifactsPane) refs.artifactsPane.hidden = !isGroup || activeTab !== 'artifacts';
+    if (refs.activityPane) refs.activityPane.hidden = !isGroup || activeTab !== 'activity';
+    if (refs.mobileAlert) refs.mobileAlert.hidden = !isGroup || activeTab === 'manage' || !getTopAlert();
+    if (refs.tabs) {
+      for (const btn of refs.tabs.querySelectorAll('[data-wr-tab]')) {
+        const active = btn.dataset.wrTab === activeTab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+      }
+    }
+  }
+
+  function getTopAlert() {
+    if (conflictMessage) return { tone: 'danger', text: conflictMessage, btn: '최신 상태 불러오기', onClick: () => { conflictMessage = null; void load(threadId, threadKind, { force: true }); } };
+    const selected = getSelectedTask();
+    if (!selected) return null;
+    const st = deriveWorkroomState(selected, pinnedReview);
+    if (st.key === 'review_changed') return { tone: 'warn', text: `검토 대상 변경됨 (${selected.title}) · 최신 버전 불러오기 필요`, btn: '최신 불러오기', onClick: () => { pinReviewFor(selected); render(); } };
+    if (st.key === 'needs_inspection') return { tone: 'danger', text: `외부 실행 확인 필요 (${selected.title}) · 타 작업은 계속 진행`, btn: '점검 열기', onClick: () => setTab('manage') };
+    if (st.key === 'receipt_pending') return { tone: 'sky', text: `수령 확인 대기 (${selected.title}) · 실행 기록 확인 필요`, btn: '기록 확인', onClick: () => void load(threadId, threadKind, { force: true }) };
+    if (st.key === 'limit_paused') return { tone: 'purple', text: `한도 중단 (${selected.title}) · 자동 재배정 없음`, btn: '관리 열기', onClick: () => setTab('manage') };
+    if (st.key === 'wake_expired') return { tone: 'danger', text: `${st.label} (${selected.title})`, btn: '관리 열기', onClick: () => setTab('manage') };
+    return null;
+  }
+
+  function getSelectedTask() {
+    const tasks = snapshot?.tasks || [];
+    return tasks.find(t => t.id === selectedTaskId) || tasks.find(t => !['done', 'cancelled'].includes(t.status)) || tasks[0] || null;
+  }
+
+  function pinReviewFor(task) {
+    if (!task || task.status !== 'in_review') { pinnedReview = null; return; }
+    const activeSub = (task.submissions || []).find(s => s.id === task.active_submission_id) || (task.submissions || []).at(-1);
+    pinnedReview = {
+      taskId: task.id,
+      submissionId: task.active_submission_id || activeSub?.id || null,
+      attempt: task.attempt,
+      version: task.version,
+      evidenceHash: activeSub?.evidence_hash || null
+    };
+  }
+
+  async function mutate(actionKey, path, data, onSuccessMsg) {
+    if (isOffline()) { toast('오프라인 상태에서는 작업 상태를 변경할 수 없습니다.'); return null; }
+    try {
+      const key = stableKey(actionKey, data);
+      const res = await api(path, { method: 'POST', data, key });
+      clearKey(actionKey);
+      conflictMessage = null;
+      if (onSuccessMsg) toast(onSuccessMsg);
+      await load(threadId, threadKind, { force: true });
+      onMutated();
+      return res;
+    } catch (error) {
+      if (error.status === 409) {
+        clearKey(actionKey);
+        conflictMessage = `상태 충돌(409): ${error.message}`;
+        toast(conflictMessage);
+        await load(threadId, threadKind, { force: true });
+      } else {
+        toast(error.message || '요청을 처리하지 못했습니다.');
+      }
+      return null;
+    }
+  }
+
+  function renderPipeline() {
+    if (!refs.pipeline) return;
+    refs.pipeline.replaceChildren();
+    const tasks = snapshot?.tasks || [];
+    if (!tasks.length) return;
+    const cols = groupTasksIntoColumns(tasks);
+    const track = el('div', 'wr-track');
+    cols.forEach((colTasks, colIdx) => {
+      const colEl = el('div', colTasks.length > 1 ? 'wr-col parallel' : 'wr-col');
+      for (const task of colTasks) {
+        const st = deriveWorkroomState(task, pinnedReview);
+        const btn = el('button', `wr-node${task.id === selectedTaskId ? ' selected' : ''}`);
+        btn.type = 'button';
+        btn.dataset.taskId = task.id;
+        const ring = el('div', `wr-ring ${st.tone}`, (nameOf(task.assignee_id) || '?').slice(0, 2));
+        ring.append(el('span', `wr-corner ${st.tone}`, st.icon));
+        const meta = el('div', 'wr-node-meta');
+        meta.append(
+          el('span', 'wr-node-stage', task.title),
+          el('span', 'wr-node-name', nameOf(task.assignee_id)),
+          el('span', `wr-node-state ${st.tone}`, st.label)
+        );
+        btn.append(ring, meta);
+        btn.addEventListener('click', () => {
+          selectedTaskId = task.id;
+          if (!pinnedReview || pinnedReview.taskId !== task.id) pinReviewFor(task);
+          render();
+        });
+        colEl.append(btn);
+      }
+      track.append(colEl);
+      if (colIdx < cols.length - 1) {
+        const nextCol = cols[colIdx + 1];
+        const joinProg = (snapshot.parallel_progress || []).find(p => nextCol.some(nt => nt.id === p.join_task_id));
+        const allDone = colTasks.every(t => t.status === 'done');
+        const hasGate = colTasks.some(t => t.stage_approval_mode === 'owner_gate');
+        const arrow = el('div', 'wr-arrow');
+        arrow.append(
+          el('div', `wr-arrow-line${allDone ? ' ok' : joinProg ? ' warn' : ''}`),
+          el('span', 'wr-arrow-label', joinProg ? joinProg.label : (hasGate ? '단계 승인' : '자동 인계'))
+        );
+        track.append(arrow);
+      }
+    });
+    refs.pipeline.append(track);
+  }
+
+  function renderArtifacts() {
+    if (!refs.artifactsPane) return;
+    refs.artifactsPane.replaceChildren();
+    const tasks = snapshot?.tasks || [];
+    const items = [];
+    for (const task of tasks) {
+      for (const sub of task.submissions || []) items.push({ task, sub });
+    }
+    if (!items.length) {
+      refs.artifactsPane.append(el('div', 'wr-card', '아직 제출된 결과물이 없습니다.'));
+      return;
+    }
+    for (const { task, sub } of items) {
+      const tone = sub.review_status === 'approved' ? 'ok' : sub.review_status === 'changes_requested' ? 'warn' : 'brand';
+      const statusText = sub.review_status === 'approved' ? '통과 · 확정' : sub.review_status === 'changes_requested' ? '반려 · 보존됨' : '검토 대기';
+      const card = el('article', `wr-card ${tone}`);
+      const head = el('div', 'wr-panel-head');
+      head.append(el('h3', '', `${task.title} · v${sub.attempt}`), el('span', `wr-badge ${tone}`, statusText));
+      card.append(head);
+      const whoLine = sub.recorded_by
+        ? `담당자: ${nameOf(sub.author_id)} · 실제 등록자: ${nameOf(sub.recorded_by)}`
+        : `작성자: ${nameOf(sub.author_id)}`;
+      card.append(el('span', 'wr-muted', whoLine), el('p', '', sub.summary));
+      if (sub.urls?.length) {
+        const evList = el('div', 'wr-evidence-list');
+        for (const u of sub.urls) evList.append(el('span', 'wr-evidence-chip', u));
+        card.append(evList);
+      }
+      const tech = el('div', 'wr-tech');
+      const det = document.createElement('details');
+      det.append(el('summary', '', '상세 기록 보기'), el('pre', '', `submission_id=${sub.id}\nattempt=${sub.attempt}, task_version=${sub.task_version}\nevidence_hash=${sub.evidence_hash}${sub.recorded_by ? `\nrecorded_by=${sub.recorded_by}` : ''}`));
+      tech.append(det);
+      card.append(tech);
+      refs.artifactsPane.append(card);
+    }
+  }
+
+  function renderActivity() {
+    if (!refs.activityPane) return;
+    refs.activityPane.replaceChildren();
+    const events = snapshot?.activity || [];
+    const audits = snapshot?.stale_audits || [];
+    const headCard = el('div', 'wr-card');
+    headCard.append(el('span', 'wr-muted', `활동 커서: ${snapshot?.activity_cursor ?? 0} · 스냅샷 기준 동기화`));
+    refs.activityPane.append(headCard);
+
+    for (const audit of audits) {
+      const card = el('article', 'wr-card warn');
+      const h = el('div', 'wr-panel-head');
+      h.append(el('h3', '', '늦은 응답 무시됨'), el('span', 'wr-badge warn', `${audit.hit_count}회 집계`));
+      card.append(h, el('p', '', `${nameOf(audit.actor_id)}의 이전 실행권 요청(${audit.command})이 현재 상태를 변경하지 않고 차단되었습니다.`));
+      const tech = el('div', 'wr-tech');
+      const det = document.createElement('details');
+      det.append(el('summary', '', '기술 상세'), el('pre', '', `code=stale_attempt_ignored\nreason=${audit.reason}\ntask_id=${audit.task_id}\nrejected_attempt=${audit.rejected_attempt ?? '-'}\nrejected_assignment_id=${audit.rejected_assignment_id ?? '-'}`));
+      tech.append(det);
+      card.append(tech);
+      refs.activityPane.append(card);
+    }
+    if (!events.length && !audits.length) {
+      refs.activityPane.append(el('div', 'wr-card', '아직 작업방 활동 기록이 없습니다.'));
+      return;
+    }
+    for (const ev of [...events].reverse()) {
+      const card = el('article', 'wr-card');
+      const h = el('div', 'wr-panel-head');
+      h.append(el('h3', '', `${nameOf(ev.actor_id)} · ${ev.kind}`), el('span', 'wr-badge muted', `#${ev.seq}`));
+      card.append(h);
+      if (ev.body) card.append(el('p', '', ev.body));
+      const tech = el('div', 'wr-tech');
+      const det = document.createElement('details');
+      det.append(el('summary', '', '상세 기록'), el('pre', '', JSON.stringify(ev.data || {}, null, 2)));
+      tech.append(det);
+      card.append(tech);
+      refs.activityPane.append(card);
+    }
+  }
+
+  function renderPlanBuilder(container) {
+    const members = (snapshot?.members || []).filter(m => m.active);
+    const agents = members.filter(m => m.kind === 'agent');
+    const isOwner = Boolean(snapshot?.viewer?.is_owner);
+    const isLead = Boolean(snapshot?.viewer?.is_lead);
+    const card = el('section', 'wr-card brand');
+    card.append(el('h3', '', '단일 작업방 일괄 계획 제출'), el('p', '', '목표와 필요한 단계·담당자·별도 검토자를 한 번에 제출합니다.'));
+    if (!isOwner && !isLead) {
+      card.append(el('p', 'wr-muted', '소유자 또는 위임받은 방 팀장만 일괄 계획을 제출할 수 있습니다.'));
+      container.append(card);
+      return;
+    }
+    const form = document.createElement('form');
+    form.className = 'wr-step-list';
+    const goalField = el('label', 'wr-field', '목표 요약');
+    const goalInput = document.createElement('input');
+    goalInput.required = true; goalInput.placeholder = '예: 파트너 행사 안내문 작성';
+    goalField.append(goalInput);
+
+    const s1Field = el('label', 'wr-field', '1단계 제목');
+    const s1Title = document.createElement('input');
+    s1Title.required = true; s1Title.value = '기획';
+    s1Field.append(s1Title);
+
+    const a1Field = el('label', 'wr-field', '1단계 담당자');
+    const a1Sel = document.createElement('select');
+    for (const ag of agents) { const o = document.createElement('option'); o.value = ag.id; o.textContent = ag.name; a1Sel.append(o); }
+    a1Field.append(a1Sel);
+
+    const r1Field = el('label', 'wr-field', '별도 검토자 (선택)');
+    const r1Sel = document.createElement('select');
+    const noneOpt = document.createElement('option'); noneOpt.value = ''; noneOpt.textContent = '검토자 없음'; r1Sel.append(noneOpt);
+    for (const m of members) { const o = document.createElement('option'); o.value = m.id; o.textContent = m.name; r1Sel.append(o); }
+    if (snapshot?.roles?.review?.principal_id) r1Sel.value = snapshot.roles.review.principal_id;
+    r1Field.append(r1Sel);
+
+    const s2Field = el('label', 'wr-field', '2단계 제목 (선택, 1단계 자동 인계)');
+    const s2Title = document.createElement('input');
+    s2Title.placeholder = '비워두면 1단계만 생성';
+    s2Field.append(s2Title);
+
+    const a2Field = el('label', 'wr-field', '2단계 담당자');
+    const a2Sel = document.createElement('select');
+    for (const ag of agents) { const o = document.createElement('option'); o.value = ag.id; o.textContent = ag.name; a2Sel.append(o); }
+    if (agents.length > 1) a2Sel.value = agents[1].id;
+    a2Field.append(a2Sel);
+
+    let gateCheck = null;
+    if (isOwner) {
+      const gateLabel = el('label', 'wr-check');
+      gateCheck = document.createElement('input'); gateCheck.type = 'checkbox';
+      gateLabel.append(gateCheck, el('span', '', '1단계 완료 후 선택적 내부 단계 승인 켜기 (A06)'));
+      form.append(goalField, s1Field, a1Field, r1Field, s2Field, a2Field, gateLabel);
+    } else {
+      form.append(goalField, s1Field, a1Field, r1Field, s2Field, a2Field);
+    }
+
+    const submitBtn = el('button', 'wr-btn primary full', '방 계획 한 번에 제출');
+    submitBtn.type = 'submit'; submitBtn.disabled = isOffline();
+    form.append(submitBtn);
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const kindVal = isLead ? (snapshot.lead?.delegated_policy?.allowed_task_kinds?.[0] || 'build') : 'build';
+      const tasks = [{
+        ref: '#1', title: s1Title.value.trim(), kind: kindVal, assignee_id: a1Sel.value,
+        ...(r1Sel.value ? { reviewer_id: r1Sel.value } : { reviewer_id: null }),
+        ...(gateCheck?.checked ? { stage_approval_mode: 'owner_gate' } : {})
+      }];
+      if (s2Title.value.trim()) {
+        tasks.push({
+          ref: '#2', title: s2Title.value.trim(), kind: kindVal, assignee_id: a2Sel.value,
+          ...(r1Sel.value && r1Sel.value !== a2Sel.value ? { reviewer_id: r1Sel.value } : { reviewer_id: null }),
+          depends_on: ['#1']
+        });
+      }
+      const res = await mutate(`plan-${threadId}`, `/threads/${encodeURIComponent(threadId)}/plan`, { text: goalInput.value.trim(), tasks }, '방 일괄 계획을 제출했습니다.');
+      if (res?.tasks?.[0]) {
+        selectedTaskId = res.tasks[0].id;
+        showPlanForm = false;
+        render();
+      }
+    });
+    card.append(form);
+    container.append(card);
+  }
+
+  function renderPanel() {
+    if (!refs.panel) return;
+    refs.panel.replaceChildren();
+    if (!snapshot) return;
+    const tasks = snapshot.tasks || [];
+    const viewer = snapshot.viewer || {};
+    const me = getMe();
+    const isOwner = Boolean(viewer.is_owner);
+    const isLead = Boolean(viewer.is_lead);
+    const offline = isOffline();
+
+    const head = el('div', 'wr-panel-head');
+    head.append(el('h2', '', '작업 관리'), el('span', 'wr-badge muted', `${tasks.length}단계`));
+    refs.panel.append(head);
+
+    if (conflictMessage) {
+      const cCard = el('div', 'wr-card danger');
+      cCard.append(el('h3', '', '동시 변경 충돌 (409)'), el('p', '', conflictMessage));
+      const syncBtn = el('button', 'wr-btn primary', '최신 스냅샷 동기화');
+      syncBtn.type = 'button';
+      syncBtn.addEventListener('click', () => { conflictMessage = null; void load(threadId, threadKind, { force: true }); });
+      cCard.append(syncBtn);
+      refs.panel.append(cCard);
+    }
+
+    if (!tasks.length || showPlanForm) {
+      renderPlanBuilder(refs.panel);
+      if (tasks.length) {
+        const backBtn = el('button', 'wr-btn full', '단계 관리로 돌아가기');
+        backBtn.type = 'button'; backBtn.addEventListener('click', () => { showPlanForm = false; render(); });
+        refs.panel.append(backBtn);
+      }
+      return;
+    }
+
+    const selected = getSelectedTask();
+    if (selected) {
+      const st = deriveWorkroomState(selected, pinnedReview);
+      const card = el('section', `wr-card ${st.tone}`);
+      const cHead = el('div', 'wr-panel-head');
+      cHead.append(el('h3', '', `${selected.title} · ${nameOf(selected.assignee_id)}`), el('span', `wr-badge ${st.tone}`, `${st.icon} ${st.label}`));
+      card.append(cHead);
+
+      // Parallel progress summary if part of fan-in
+      const fanIn = (snapshot.parallel_progress || []).find(p => p.join_task_id === selected.id || p.passed_task_ids.includes(selected.id) || p.pending_task_ids.includes(selected.id));
+      if (fanIn) card.append(el('span', 'wr-badge warn', `병렬 진행: ${fanIn.label} (통과 분기 보존)`));
+
+      // State-specific guidance & real API actions
+      const actions = el('div', 'wr-actions');
+      const isReviewer = me && selected.reviewer_id === me.id;
+      const isProxyTarget = (snapshot.proxy_agents || []).includes(selected.assignee_id);
+
+      if (st.key === 'receipt_pending') {
+        card.append(el('p', '', '기상·예약은 되었으나 본문 전달 또는 시작 여부가 확인되지 않았습니다. 중복 시작 없이 실행 기록을 먼저 확인하세요.'));
+        const recheck = el('button', 'wr-btn primary full', '실행 기록 다시 확인');
+        recheck.type = 'button'; recheck.disabled = offline;
+        recheck.addEventListener('click', () => void load(threadId, threadKind, { force: true }));
+        actions.append(recheck);
+      } else if (st.key === 'limit_paused') {
+        card.append(el('p', '', `공급자 한도(${selected.assignee_availability?.reason || 'limited'})로 중단되었습니다. 기상 만료 횟수에 포함되지 않으며 자동 재배정하지 않습니다.`));
+      } else if (st.key === 'wake_expired') {
+        if ((st.consecutiveExpired || 0) >= 2) {
+          card.append(el('p', '', `같은 머신에서 서로 다른 기상 요청이 연속 ${st.consecutiveExpired}회 만료되었습니다. 자동 재배정은 수행하지 않습니다.`));
+          const guide = el('button', 'wr-btn warn full', '집 PC 수동 켜기 안내');
+          guide.type = 'button';
+          guide.addEventListener('click', () => toast('집 PC 전원과 WSL 실행기를 직접 켠 뒤 준비 상태를 확인하거나 다른 담당자로 재배정하세요.'));
+          actions.append(guide);
+        } else {
+          card.append(el('p', '', '5분 기상 기한이 만료되었습니다. 연장이나 자동 재배정 없이 다시 깨우기 또는 재배정을 선택하세요.'));
+          if (isOwner) {
+            const wakeBtn = el('button', 'wr-btn primary', '다시 깨우기');
+            wakeBtn.type = 'button'; wakeBtn.disabled = offline;
+            wakeBtn.addEventListener('click', () => void mutate(`wake-${selected.id}`, `/agents/${encodeURIComponent(selected.assignee_id)}/wake-requests`, { task_id: selected.id }, '새 기상 요청을 보냈습니다.'));
+            actions.append(wakeBtn);
+          }
+        }
+      } else if (st.key === 'needs_inspection') {
+        card.append(el('p', '', '외부 실행 결과가 불명확해 자동 재시도를 중단했습니다. 같은 방의 다른 독립 작업은 막히지 않고 계속 진행됩니다.'));
+        if (isOwner) {
+          const noteField = el('label', 'wr-field', '확인 근거 메모 (필수)');
+          const noteInput = document.createElement('textarea'); noteInput.placeholder = '외부 시스템 확인 근거를 입력하세요.';
+          noteField.append(noteInput);
+          const safeCheckLabel = el('label', 'wr-check');
+          const safeCheck = document.createElement('input'); safeCheck.type = 'checkbox';
+          safeCheckLabel.append(safeCheck, el('span', '', '이전 효과가 미적용이거나 재실행 안전 확인됨 (새 시도용)'));
+          card.append(noteField, safeCheckLabel);
+          for (const [dec, label, cls] of [['confirm_done', '완료 확정', 'ok'], ['new_attempt', '새 시도', 'warn'], ['stop_close', '중단 마감', 'danger']]) {
+            const b = el('button', `wr-btn ${cls}`, label);
+            b.type = 'button'; b.disabled = offline;
+            b.addEventListener('click', () => {
+              const note = noteInput.value.trim();
+              if (!note) { toast('확인 근거 메모를 입력하세요.'); return; }
+              if (dec === 'new_attempt' && !safeCheck.checked) { toast('새 시도는 안전 확인 체크가 필요합니다.'); return; }
+              void mutate(`inspect-${selected.id}-${dec}`, `/tasks/${encodeURIComponent(selected.id)}/inspection/resolve`, {
+                decision: dec, note, safe_to_retry: dec === 'new_attempt' ? true : undefined, expected_version: selected.version, expected_attempt: selected.attempt
+              }, `외부 실행 점검을 처리했습니다(${label}).`);
+            });
+            actions.append(b);
+          }
+        } else {
+          card.append(el('span', 'wr-muted', '소유자만 확인 필요 상태를 확정·재시도·중단할 수 있습니다.'));
+        }
+      } else if (selected.status === 'awaiting_approval') {
+        const pendingApr = (selected.approvals || []).find(a => a.status === 'pending');
+        card.append(el('p', '', pendingApr ? `외부 실행 승인 요청: ${pendingApr.reason} (${pendingApr.target || pendingApr.category})` : '외부 실행 소유자 승인을 기다리고 있습니다.'));
+        if (isOwner && pendingApr) {
+          const okBtn = el('button', 'wr-btn ok', '승인 (실행대기)');
+          const noBtn = el('button', 'wr-btn danger', '거절');
+          okBtn.type = 'button'; noBtn.type = 'button'; okBtn.disabled = offline; noBtn.disabled = offline;
+          okBtn.addEventListener('click', () => void mutate(`apr-${pendingApr.id}-ok`, `/approvals/${encodeURIComponent(pendingApr.id)}/decision`, { decision: 'approve', note: '소유자 승인', expected_version: selected.version }, '외부 실행을 승인했습니다(승인됨 · 실행대기).'));
+          noBtn.addEventListener('click', () => void mutate(`apr-${pendingApr.id}-no`, `/approvals/${encodeURIComponent(pendingApr.id)}/decision`, { decision: 'reject', note: '소유자 거절', expected_version: selected.version }, '외부 실행을 거절했습니다.'));
+          actions.append(okBtn, noBtn);
+        }
+      } else if (selected.status === 'in_review') {
+        const activeSub = (selected.submissions || []).find(s => s.id === selected.active_submission_id) || (selected.submissions || []).at(-1);
+        if (st.key === 'review_changed') {
+          card.append(el('p', '', `고정된 검토 버전(v${pinnedReview.attempt}) 이후 새 제출(v${selected.attempt})이 도착했습니다. 최신 버전을 불러온 뒤 판정하세요.`));
+          const reloadBtn = el('button', 'wr-btn warn full', `최신 버전(v${selected.attempt}) 불러오기`);
+          reloadBtn.type = 'button';
+          reloadBtn.addEventListener('click', () => { pinReviewFor(selected); render(); toast(`최신 버전(v${selected.attempt})을 고정했습니다.`); });
+          actions.append(reloadBtn);
+        } else {
+          if (!pinnedReview || pinnedReview.taskId !== selected.id) pinReviewFor(selected);
+          card.append(el('p', '', `고정 검토 대상: v${selected.attempt} (${activeSub?.summary || selected.result_summary || ''})`));
+          if (isReviewer) {
+            card.append(el('span', 'wr-badge purple', '🔒 읽기 전용 검토자 (판정만 허용)'));
+            const noteField = el('label', 'wr-field', '검토 의견 (반려 시 필수)');
+            const noteInput = document.createElement('input'); noteInput.placeholder = '예: 운영 시간 근거 보강 필요';
+            noteField.append(noteInput);
+            card.append(noteField);
+            const appBtn = el('button', 'wr-btn ok', '통과 승인');
+            const chgBtn = el('button', 'wr-btn warn', '보완 요청 (반려)');
+            appBtn.type = 'button'; chgBtn.type = 'button'; appBtn.disabled = offline; chgBtn.disabled = offline;
+            const sendReview = decision => {
+              const note = noteInput.value.trim();
+              if (decision === 'changes' && !note) { toast('반려 사유를 입력하세요.'); return; }
+              void mutate(`rev-${selected.id}-${pinnedReview?.submissionId || selected.version}-${decision}`, `/tasks/${encodeURIComponent(selected.id)}/review`, {
+                decision, note,
+                expected_attempt: pinnedReview?.attempt ?? selected.attempt,
+                expected_version: pinnedReview?.version ?? selected.version,
+                ...(pinnedReview?.submissionId ? { submission_id: pinnedReview.submissionId } : {}),
+                ...(pinnedReview?.evidenceHash ? { expected_evidence_hash: pinnedReview.evidenceHash } : {})
+              }, decision === 'approve' ? '검토를 통과시켰습니다.' : '보완을 요청했습니다.');
+            };
+            appBtn.addEventListener('click', () => sendReview('approve'));
+            chgBtn.addEventListener('click', () => sendReview('changes'));
+            actions.append(appBtn, chgBtn);
+          } else {
+            card.append(el('span', 'wr-muted', `검토자(${nameOf(selected.reviewer_id)})의 판정을 기다리고 있습니다.`));
+          }
+        }
+      } else if (selected.status === 'done' && selected.stage_approval_mode === 'owner_gate' && isOwner) {
+        card.append(el('p', '', '선택적 내부 단계 승인(A06)이 켜져 있습니다. 확인 후 다음 단계 인계를 열 수 있습니다.'));
+        const gateBtn = el('button', 'wr-btn ok full', '내부 단계 인계 승인');
+        gateBtn.type = 'button'; gateBtn.disabled = offline;
+        gateBtn.addEventListener('click', () => void mutate(`gate-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/stage-approve`, { note: '소유자 내부 단계 확인' }, '다음 단계 인계를 승인했습니다.'));
+        actions.append(gateBtn);
+      } else {
+        const aprApproved = (selected.approvals || []).find(a => a.card_state === 'approved' && a.effect_state === 'not_reported');
+        if (aprApproved) {
+          card.append(el('span', 'wr-badge ok', `승인됨 · 실행대기 (승인자: ${nameOf(aprApproved.decided_by)})`));
+        }
+        card.append(el('p', '', selected.description || '선택한 단계의 서버 확정 상태입니다.'));
+      }
+
+      // A18: Unlinked proxy manual submission (owner-only; locked for Lead/members)
+      if (isProxyTarget && ['assigned', 'in_progress'].includes(selected.status)) {
+        const proxyBox = el('div', 'wr-card purple');
+        proxyBox.append(el('h3', '', '비연동 수동 답변 등록 (소유자 전용)'));
+        if (isOwner) {
+          const sumField = el('label', 'wr-field', '수동 결과 요약');
+          const sumInput = document.createElement('textarea'); sumInput.placeholder = '비연동 에이전트의 회신 내용을 입력하세요.';
+          sumField.append(sumInput);
+          const regBtn = el('button', 'wr-btn primary full', '소유자 대리 등록 (실제 등록자 기록)');
+          regBtn.type = 'button'; regBtn.disabled = offline;
+          regBtn.addEventListener('click', async () => {
+            const summary = sumInput.value.trim();
+            if (!summary) { toast('결과 요약을 입력하세요.'); return; }
+            if (selected.status === 'assigned') {
+              const started = await mutate(`proxy-start-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/start`, { on_behalf_of: selected.assignee_id });
+              if (!started) return;
+            }
+            await mutate(`proxy-sub-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/submit`, { summary, on_behalf_of: selected.assignee_id }, '소유자 대리 등록을 저장했습니다(실제 등록자: 소유자).');
+          });
+          proxyBox.append(sumField, regBtn);
+        } else {
+          proxyBox.append(el('p', 'wr-muted', '🔒 소유자만 허용됩니다. 방 팀장과 일반 멤버는 비연동 수동 답변을 등록할 수 없습니다.'));
+        }
+        card.append(proxyBox);
+      }
+
+      // Safe manual reassign (Owner or Lead, blocked when needs_inspection or reviewer)
+      if ((isOwner || isLead) && !isReviewer && !['done', 'cancelled', 'paused', 'awaiting_approval'].includes(selected.status) && st.key !== 'needs_inspection') {
+        const candidates = (snapshot.members || []).filter(m => m.active && m.kind === 'agent' && m.id !== selected.assignee_id && m.id !== selected.reviewer_id);
+        if (candidates.length) {
+          const reRow = el('div', 'wr-actions');
+          const sel = document.createElement('select');
+          sel.style.flex = '1'; sel.style.minHeight = '44px'; sel.style.background = '#141720'; sel.style.border = '1px solid var(--wr-line)'; sel.style.borderRadius = '8px'; sel.style.padding = '0 8px';
+          for (const c of candidates) { const o = document.createElement('option'); o.value = c.id; o.textContent = c.name; sel.append(o); }
+          const reBtn = el('button', 'wr-btn', '다른 담당자로 재배정');
+          reBtn.type = 'button'; reBtn.disabled = offline;
+          reBtn.addEventListener('click', () => void mutate(`reassign-${selected.id}-${sel.value}`, `/tasks/${encodeURIComponent(selected.id)}/reassign`, { assignee_id: sel.value, expected_version: selected.version, note: '작업방 수동 재배정' }, '담당자를 재배정했습니다.'));
+          reRow.append(sel, reBtn);
+          card.append(reRow);
+        }
+      }
+
+      if (isOwner && !['done', 'cancelled'].includes(selected.status)) {
+        const ctrl = el('div', 'wr-actions');
+        if (selected.status === 'paused') {
+          const rBtn = el('button', 'wr-btn ok', '재개'); rBtn.type = 'button'; rBtn.disabled = offline;
+          rBtn.addEventListener('click', () => void mutate(`resume-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/resume`, { expected_version: selected.version }, '작업을 재개했습니다.'));
+          ctrl.append(rBtn);
+        } else {
+          const pBtn = el('button', 'wr-btn', '⏸ 일시 정지'); pBtn.type = 'button'; pBtn.disabled = offline;
+          pBtn.addEventListener('click', () => void mutate(`pause-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/pause`, { expected_version: selected.version }, '작업을 일시 정지했습니다.'));
+          ctrl.append(pBtn);
+        }
+        const stopBtn = el('button', 'wr-btn danger', '■ 작업 중단'); stopBtn.type = 'button'; stopBtn.disabled = offline;
+        stopBtn.addEventListener('click', () => void mutate(`cancel-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/cancel`, { expected_version: selected.version }, '작업을 중단했습니다.'));
+        ctrl.append(stopBtn);
+        actions.append(ctrl);
+      }
+
+      if (actions.childNodes.length) card.append(actions);
+      refs.panel.append(card);
+    }
+
+    // Compact stage list
+    const listWrap = el('section', 'wr-step-list');
+    listWrap.append(el('span', 'wr-muted', '작업 단계 (클릭해 선택)'));
+    for (const task of tasks) {
+      const st = deriveWorkroomState(task, pinnedReview);
+      const row = el('button', `wr-step-row${task.id === selectedTaskId ? ' selected' : ''}`);
+      row.type = 'button';
+      const left = el('span', '', '');
+      left.style.display = 'inline-flex'; left.style.alignItems = 'center'; left.style.gap = '7px';
+      left.append(el('span', `wr-dot ${st.tone}`), el('strong', '', task.title));
+      row.append(left, el('span', 'wr-muted', `${nameOf(task.assignee_id)} ›`));
+      row.addEventListener('click', () => {
+        selectedTaskId = task.id;
+        if (!pinnedReview || pinnedReview.taskId !== task.id) pinReviewFor(task);
+        render();
+      });
+      listWrap.append(row);
+    }
+    refs.panel.append(listWrap);
+
+    // Lead delegation summary (shown only when server provides it — owner or Lead)
+    if (snapshot.lead?.delegated_policy) {
+      const pol = snapshot.lead.delegated_policy;
+      const pCard = el('div', 'wr-card');
+      pCard.append(
+        el('strong', '', `팀장 위임: ${nameOf(snapshot.lead.principal_id)}`),
+        el('span', 'wr-muted', `허용 종류: ${pol.allowed_task_kinds.join(', ')} · 남은 배정: ${pol.assignment_quota.remaining}/${pol.assignment_quota.limit}`),
+        el('span', 'wr-muted', '소유자 전용(역할·머신·외부 승인·비연동 수동 답변)은 잠금됩니다.')
+      );
+      refs.panel.append(pCard);
+    }
+
+    if (isOwner || isLead) {
+      const newPlanBtn = el('button', 'wr-btn full', '+ 새 방 일괄 계획');
+      newPlanBtn.type = 'button'; newPlanBtn.disabled = offline;
+      newPlanBtn.addEventListener('click', () => { showPlanForm = true; render(); });
+      refs.panel.append(newPlanBtn);
+    }
+  }
+
+  function renderMobileAlert() {
+    if (!refs.mobileAlert) return;
+    refs.mobileAlert.replaceChildren();
+    const alert = getTopAlert();
+    if (!alert) { refs.mobileAlert.hidden = true; return; }
+    refs.mobileAlert.className = `workroom-mobile-alert ${alert.tone}`;
+    refs.mobileAlert.append(el('span', '', alert.text));
+    const btn = el('button', 'wr-btn', alert.btn);
+    btn.type = 'button'; btn.style.minHeight = '44px'; btn.style.padding = '4px 10px';
+    btn.addEventListener('click', alert.onClick);
+    refs.mobileAlert.append(btn);
+    refs.mobileAlert.hidden = activeTab === 'manage';
+  }
+
+  function render() {
+    renderVisibility();
+    if (!threadId || threadKind !== 'group') return;
+    renderPipeline();
+    renderArtifacts();
+    renderActivity();
+    renderPanel();
+    renderMobileAlert();
+    if (refs.artifactCount) refs.artifactCount.textContent = String((snapshot?.tasks || []).reduce((n, t) => n + (t.submissions?.length || 0), 0));
+    if (refs.activityCount) refs.activityCount.textContent = String((snapshot?.activity?.length || 0) + (snapshot?.stale_audits?.length || 0));
+  }
+
+  async function load(id, kind, opts = {}) {
+    if (id !== threadId) {
+      threadId = id;
+      threadKind = kind;
+      snapshot = null;
+      selectedTaskId = null;
+      pinnedReview = null;
+      conflictMessage = null;
+      showPlanForm = false;
+      latestCursor = 0;
+      maxVersionSeen = 0;
+      activeTab = 'chat';
+    } else if (kind) {
+      threadKind = kind;
+    }
+    if (!id || threadKind !== 'group') {
+      renderVisibility();
+      return;
+    }
+    const seq = ++loadSeq;
+    try {
+      const data = await api(`/threads/${encodeURIComponent(id)}/workroom`);
+      if (seq !== loadSeq || id !== threadId) return;
+      // Monotonic freshness guard: never regress UI state to an older cursor/version receipt.
+      const nextMaxVer = Math.max(0, ...(data.tasks || []).map(t => t.version || 0));
+      if (!opts.force && data.activity_cursor < latestCursor && nextMaxVer < maxVersionSeen) return;
+      latestCursor = Math.max(latestCursor, data.activity_cursor || 0);
+      maxVersionSeen = Math.max(maxVersionSeen, nextMaxVer);
+      snapshot = data;
+      if (!selectedTaskId || !(data.tasks || []).some(t => t.id === selectedTaskId)) {
+        const active = (data.tasks || []).find(t => !['done', 'cancelled'].includes(t.status)) || (data.tasks || [])[0];
+        selectedTaskId = active?.id || null;
+        if (active && (!pinnedReview || pinnedReview.taskId !== active.id)) pinReviewFor(active);
+      }
+      render();
+    } catch {
+      renderVisibility();
+    }
+  }
+
+  if (refs.tabs) {
+    refs.tabs.addEventListener('click', ev => {
+      const btn = ev.target.closest('[data-wr-tab]');
+      if (btn) setTab(btn.dataset.wrTab);
+    });
+  }
+  window.addEventListener('online', () => { if (threadId && threadKind === 'group') void load(threadId, threadKind, { force: true }); });
+  window.addEventListener('offline', () => render());
+
+  return { load, render, setTab, clear: () => load(null, null), getSnapshot: () => snapshot };
+}

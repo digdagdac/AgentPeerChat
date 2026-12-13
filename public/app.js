@@ -12,6 +12,7 @@ import { createChatSync } from './chat-sync.js';
 import { createReceivingPage } from './receiving-status.js';
 import { createTaskBoardHost } from './task-board-loader.js';
 import { createRoomWork } from './room-work.js';
+import { createWorkroomUI } from './workroom.js';
 import { createReplyLimitStrip } from './reply-limit.js';
 initLanguage();
 const $ = selector => document.querySelector(selector);
@@ -30,6 +31,26 @@ const time = value => new Date(value).toLocaleTimeString(getLocale(), { hour: '2
 const date = value => new Date(value).toLocaleDateString(getLocale(), { month: 'short', day: 'numeric' });
 const composer=createComposer({input:$('#message-text'),form:$('#compose-form'),popup:$('#mention-menu'),mentionButton:$('#mention-button'),replyBar:$('#reply-bar'),replyName:$('#reply-name'),replyText:$('#reply-text'),cancelReply:$('#cancel-reply'),feedback:$('#compose-feedback'),counter:$('#compose-counter'),getMembers:()=>state.members,getMe:()=>state.me,onSubmit:sendMessage});
 const roomWork=createRoomWork({api:(path,options)=>api(path,options),t,root:$('#room-work'),me:()=>state.me,nameOf:humanName,openTask:id=>{state.pendingTask=id;void consumePendingTask();},onChange:()=>{if(state.messages.length)renderMessages(false);}});
+const workroom=createWorkroomUI({
+  api:(path,options)=>api(path,options),
+  toast,
+  nameOf:humanName,
+  getMe:()=>state.me,
+  onMutated:()=>{if(state.selected)void roomWork.load(state.selected);},
+  refs:{
+    pipeline:$('#workroom-pipeline'),
+    tabs:$('#workroom-tabs'),
+    mobileAlert:$('#workroom-mobile-alert'),
+    panel:$('#workroom-panel'),
+    messageList:$('#message-list'),
+    composeForm:$('#compose-form'),
+    artifactsPane:$('#workroom-artifacts'),
+    activityPane:$('#workroom-activity'),
+    artifactCount:$('#workroom-artifact-count'),
+    activityCount:$('#workroom-activity-count'),
+    nonTransitionHint:$('#workroom-non-transition-hint')
+  }
+});
 const replyLimit=createReplyLimitStrip({api:(path,options)=>api(path,options),t,root:$('#reply-limit'),isOwner:()=>state.me?.kind==='owner',nameOf:humanName});
 $('#jump-latest').addEventListener('click',()=>{const list=$('#message-list');list.scrollTop=list.scrollHeight;$('#jump-latest').hidden=true;});
 $('#message-list').addEventListener('scroll',()=>{const list=$('#message-list');if(list.scrollHeight-list.scrollTop-list.clientHeight<100)$('#jump-latest').hidden=true;});
@@ -52,7 +73,7 @@ async function allPages(path, initial = '0') {
 }
 function authMode(mode) {
   chatSync.stop();
-  receivingPage.reset();taskBoard.reset();browserEvents.stop();notifications.stop();state.presence.clear();state.presenceAt=0;state.presenceAttempt=0;
+  receivingPage.reset();taskBoard.reset();workroom.clear();browserEvents.stop();notifications.stop();state.presence.clear();state.presenceAt=0;state.presenceAttempt=0;
   state.authMode = mode;
   $('.skip-link').href = '#onboarding'; $('#menu-toggle').hidden = true; $('#onboarding').hidden = false; $('#shell').hidden = true; $('#auth-error').textContent = '';
   const setup = mode === 'setup', invite = mode === 'invite';
@@ -321,6 +342,8 @@ async function selectThread(threadId) {
   $('#observe-actions').hidden = true; $('#message-text').disabled = true; $('#send-button').disabled = true;
   $('#compose-error').textContent = '';
   void roomWork.load(threadId);
+  const knownThread = state.threads.find(item => item.id === threadId);
+  void workroom.load(threadId, knownThread?.kind ?? null);
   replyLimit.load(threadId);
   $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = ''; renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
   try { await loadMessages(true); } catch (error) { if (state.selected === threadId) { $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); toast(error.message); } } finally { if (state.selected === threadId) $('#message-list').setAttribute('aria-busy', 'false'); }
@@ -333,6 +356,7 @@ async function loadMessages(forceScroll = false) {
   $('#chat-members').textContent = conversationSubtitle(result.last.thread);
   $('#chat-avatar').replaceChildren(...conversationAvatar(result.last.thread).childNodes); $('#chat-avatar').className = conversationAvatar(result.last.thread).className;
   state.members = result.last.thread.members; state.currentThread = result.last.thread;
+  void workroom.load(threadId, result.last.thread.kind);
   const observing = result.last.thread.kind === 'direct' && !state.members.some(p => p.id === state.me.id);
   $('#observe-actions').hidden = !observing; $('#compose-form').hidden = observing;
   $('#message-text').disabled = observing; $('#send-button').disabled = observing;
