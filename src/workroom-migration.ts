@@ -4,6 +4,7 @@ export interface BackfillSummary {
   wake_links_inserted: number;
   submissions_projected: number;
   assignments_created: number;
+  pointers_repaired: number;
   unknown_approvals_flagged: number;
 }
 
@@ -34,6 +35,7 @@ export async function backfillWorkroomData(env: Env, nowIso = new Date().toISOSt
     }>()).results;
 
   let submissionsProjected = 0;
+  let pointersRepaired = 0;
   for (const ev of subEvents) {
     const data = JSON.parse(ev.data || '{}') as Record<string, unknown>;
     if (typeof data.evidence_hash !== 'string' || !data.evidence_hash || typeof data.attempt !== 'number') continue;
@@ -42,25 +44,45 @@ export async function backfillWorkroomData(env: Env, nowIso = new Date().toISOSt
     const authorId = typeof data.author === 'string' ? data.author : ev.assignee_id;
     const recordedBy = typeof data.recorded_by === 'string' ? data.recorded_by : (typeof data.proxy_by === 'string' ? data.proxy_by : null);
     const subId = `sub_seq_${ev.seq}`;
-    const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO task_submissions(
+    const stmts: D1PreparedStatement[] = [
+      env.DB.prepare(`INSERT OR IGNORE INTO task_submissions(
         id, task_id, assignment_id, attempt, task_version, submission_seq, author_id, recorded_by, summary, urls, evidence_hash, content_digest, review_status, created_at
       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
         subId, ev.task_id, null, data.attempt, taskVersion, ev.seq, authorId, recordedBy, ev.body || '', JSON.stringify(urls),
         data.evidence_hash, typeof data.content_digest === 'string' ? data.content_digest : null,
         ev.status === 'done' && data.attempt === ev.current_attempt ? 'approved' : (data.attempt < ev.current_attempt ? 'changes_requested' : 'pending'),
         ev.created_at
-      ).run();
-    if (inserted.meta.changes) submissionsProjected += Number(inserted.meta.changes);
+      )
+    ];
     if (ev.status === 'in_review' && data.attempt === ev.current_attempt) {
-      await env.DB.prepare('UPDATE tasks SET active_submission_id = COALESCE(active_submission_id, ?) WHERE id = ?').bind(subId, ev.task_id).run();
+      stmts.push(env.DB.prepare('UPDATE tasks SET active_submission_id = COALESCE(active_submission_id, ?) WHERE id = ? AND active_submission_id IS NULL').bind(subId, ev.task_id));
     }
+    const batchRes = await env.DB.batch(stmts);
+    if (batchRes[0]?.meta.changes) submissionsProjected += Number(batchRes[0].meta.changes);
+    if (batchRes[1]?.meta.changes) pointersRepaired += Number(batchRes[1].meta.changes);
   }
+
+  // Unconditional pointer repair for any in_review task whose submission row already existed before an interrupted backfill.
+  const subRepair = await env.DB.prepare(`UPDATE tasks SET active_submission_id = (
+      SELECT s.id FROM task_submissions s WHERE s.task_id = tasks.id AND s.attempt = tasks.attempt ORDER BY s.created_at DESC, s.id DESC LIMIT 1
+    )
+    WHERE status = 'in_review' AND active_submission_id IS NULL
+      AND EXISTS (SELECT 1 FROM task_submissions s WHERE s.task_id = tasks.id AND s.attempt = tasks.attempt)`).run();
+  pointersRepaired += Number(subRepair.meta.changes ?? 0);
+
+  // Unconditional pointer repair for any active task whose assignment row was already inserted before a crash.
+  const asgRepairBefore = await env.DB.prepare(`UPDATE tasks SET active_assignment_id = (
+      SELECT a.id FROM task_assignments a WHERE a.task_id = tasks.id ORDER BY a.generation DESC, a.created_at DESC LIMIT 1
+    )
+    WHERE status IN ('waiting','assigned','in_progress','in_review','awaiting_approval')
+      AND active_assignment_id IS NULL
+      AND EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = tasks.id)`).run();
+  pointersRepaired += Number(asgRepairBefore.meta.changes ?? 0);
 
   const activeTasks = (await env.DB.prepare(`SELECT id, assignee_id, status, attempt, created_at, updated_at, started_at
     FROM tasks
     WHERE status IN ('waiting','assigned','in_progress','in_review','awaiting_approval')
-      AND active_assignment_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM task_assignments a WHERE a.task_id = tasks.id AND a.state IN ('offered','leased'))`).all<{
+      AND active_assignment_id IS NULL`).all<{
       id: string; assignee_id: string; status: string; attempt: number; created_at: string; updated_at: string; started_at: string | null;
     }>()).results;
 
@@ -68,16 +90,19 @@ export async function backfillWorkroomData(env: Env, nowIso = new Date().toISOSt
   for (const t of activeTasks) {
     const asgId = `asg_bf_${t.id}_${t.attempt}`;
     const state = t.status === 'in_progress' || t.status === 'awaiting_approval' ? 'leased' : (t.status === 'in_review' ? 'submitted' : 'offered');
-    const res = await env.DB.prepare(`INSERT OR IGNORE INTO task_assignments(
+    const [insRes, updRes] = await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO task_assignments(
         id, task_id, assignee_id, generation, attempt, state, payload_revision, receipt_confirmed_at, created_at, updated_at
       ) VALUES (?,?,?,?,?,?,1,?,?,?)`).bind(
         asgId, t.id, t.assignee_id, Math.max(1, t.attempt), Math.max(1, t.attempt), state,
         state === 'leased' ? (t.started_at ?? t.updated_at) : null, t.created_at, nowIso
-      ).run();
-    if (res.meta.changes) {
-      assignmentsCreated += Number(res.meta.changes);
-      await env.DB.prepare('UPDATE tasks SET active_assignment_id = COALESCE(active_assignment_id, ?) WHERE id = ?').bind(asgId, t.id).run();
-    }
+      ),
+      env.DB.prepare(`UPDATE tasks SET active_assignment_id = COALESCE(active_assignment_id, (
+        SELECT a.id FROM task_assignments a WHERE a.task_id = tasks.id ORDER BY a.generation DESC, a.created_at DESC LIMIT 1
+      )) WHERE id = ? AND active_assignment_id IS NULL`).bind(t.id)
+    ]);
+    if (insRes?.meta.changes) assignmentsCreated += Number(insRes.meta.changes);
+    if (updRes?.meta.changes && !insRes?.meta.changes) pointersRepaired += Number(updRes.meta.changes);
   }
 
   // Flag legacy unknown-effect approvals on their task for inspection without fabricating an effect start lease.
@@ -89,6 +114,7 @@ export async function backfillWorkroomData(env: Env, nowIso = new Date().toISOSt
     wake_links_inserted: Number(wakeRes.meta.changes ?? 0),
     submissions_projected: submissionsProjected,
     assignments_created: assignmentsCreated,
+    pointers_repaired: pointersRepaired,
     unknown_approvals_flagged: Number(flagged.meta.changes ?? 0)
   };
 }

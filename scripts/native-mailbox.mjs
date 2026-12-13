@@ -3,7 +3,23 @@ import {readdir,rm} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {requestJSON} from './client-transport.mjs';
 import {readState,writeState} from './native-runtime.mjs';
-export {reconcileWorkroomCheckpoint,computeSubmissionEvidenceHash} from './workroom-checkpoint.mjs';
+import {reconcileWorkroomCheckpoint,computeSubmissionEvidenceHash} from './workroom-checkpoint.mjs';
+export {reconcileWorkroomCheckpoint,computeSubmissionEvidenceHash};
+
+function makeGuardedApi(call, role) {
+ return (path, options = {}) => {
+  const method = String(options.method || 'GET').toUpperCase();
+  if (role === 'reviewer' && method !== 'GET') {
+   const allowedReview = /^\/tasks\/tsk_[A-Za-z0-9_]+\/review$/.test(path) || /^\/messages(?:\/msg_[A-Za-z0-9_]+\/ack)?$/.test(path);
+   if (!allowedReview) {
+    const err = new Error(`Reviewer read-only boundary blocked ${method} ${path}`);
+    err.code = 'REVIEWER_READONLY';
+    throw err;
+   }
+  }
+  return call(path, options);
+ };
+}
 
 export function resolveCommands(messageId){
  return {
@@ -94,17 +110,57 @@ export async function drainNative({identity,root,engine,signal=engine.signal,req
      }
      parked++;continue;
     }
+    let runMeta={role:'assignee',readOnly:false,workroomCheckpoint:null,reviewTarget:null};
     if(receipt?.phase!=='completed'&&receipt?.phase!=='acked'){
-     // Check authoritative task status before running a turn for a [TASK <id>] notice so
-     // cancelled, paused, completed, or needs_inspection tasks are never re-executed on stale mail.
-     const taskMatch=typeof message.content==='string'?/^\[TASK (tsk_[A-Za-z0-9_]+)\]/.exec(message.content):null;
-     if(taskMatch){
+     // Reconcile authoritative server workroom checkpoint & enforce reviewer read-only before running a turn.
+     const contentStr=typeof message.content==='string'?message.content:'';
+     const taskMatch=/^\[TASK (tsk_[A-Za-z0-9_]+)\]/m.exec(contentStr);
+     const reviewMatch=/^\[REVIEW (tsk_[A-Za-z0-9_]+)\]/m.exec(contentStr);
+     const targetTaskId=reviewMatch?.[1]||taskMatch?.[1]||null;
+     if(targetTaskId){
       try{
-       const detail=await call('/tasks/'+taskMatch[1]);
+       const detail=await call('/tasks/'+targetTaskId);
        const t=detail?.task;
-       if(t&&(['cancelled','paused','done'].includes(t.status)||t.inspection_status==='needs_inspection')){
-        receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:t.inspection_status==='needs_inspection'?'needs_inspection':t.status,completed_at:new Date().toISOString()};
-        await writeState(path,receipt);
+       if(t&&t.reviewer_id===identity.principal_id&&t.assignee_id!==identity.principal_id){
+        if(t.status!=='in_review'){
+         receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:t.status,completed_at:new Date().toISOString()};
+         await writeState(path,receipt);
+        }else{
+         const activeSub=(detail?.submissions||[]).find(s=>s.id===t.active_submission_id)||null;
+         runMeta={role:'reviewer',readOnly:true,workroomCheckpoint:null,reviewTarget:{task_id:t.id,attempt:t.attempt,version:t.version,submission_id:t.active_submission_id||null,evidence_hash:activeSub?.evidence_hash||null}};
+        }
+       }else if(t){
+        let heldDecision=null;
+        let skipStatus=null;
+        if(t.room_id){
+         try{
+          const snap=await call('/threads/'+t.room_id+'/workroom');
+          const rec=reconcileWorkroomCheckpoint({snapshot:snap,principalId:identity.principal_id});
+          const dec=rec.decisions.find(d=>d.task_id===t.id);
+          runMeta.workroomCheckpoint=rec;
+          if(dec&&(dec.action==='hold_inspection'||dec.action==='hold_mismatch')) heldDecision=dec;
+          else if(dec&&(dec.action==='keep_stopped'||dec.action==='skip_passed')) skipStatus=dec.status||dec.action;
+         }catch{}
+        }
+        if(!heldDecision&&!skipStatus&&(['cancelled','paused','done'].includes(t.status)||t.inspection_status==='needs_inspection'||(detail?.effect_leases||[]).some(l=>l.state==='started'||l.state==='unknown'))){
+         if(t.inspection_status==='needs_inspection'||(detail?.effect_leases||[]).some(l=>l.state==='started'||l.state==='unknown')){
+          heldDecision={action:'hold_inspection',task_id:t.id,reason:'external_effect_unknown'};
+         }else{
+          skipStatus=t.status;
+         }
+        }
+        if(heldDecision){
+         const detectedAt=new Date().toISOString();
+         const parkedEntry={message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,runtime:'workroom-checkpoint',native_id:t.id,native_turn_id:null,turn_status:heldDecision.action,reason:heldDecision.reason||'Workroom checkpoint held task for inspection.',detected_at:detectedAt};
+         receipt={...(receipt||{}),...parkedEntry,phase:'needs_inspection'};
+         await writeState(path,receipt);
+         await writeState(join(root,'needs-inspection',message.id+'.json'),parkedEntry);
+         parked++;continue;
+        }
+        if(skipStatus){
+         receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:skipStatus,completed_at:new Date().toISOString()};
+         await writeState(path,receipt);
+        }
        }
       }catch{}
      }
@@ -116,7 +172,7 @@ export async function drainNative({identity,root,engine,signal=engine.signal,req
      const context=await call('/threads/'+message.thread_id+'?after=0&limit=1');
      let text;
      try{
-      modelTurns++;text=await engine.run({message,thread:context.thread,checkpoint});
+      modelTurns++;text=await engine.run({message,thread:context.thread,checkpoint,role:runMeta.role,readOnly:runMeta.readOnly,reviewTarget:runMeta.reviewTarget,workroomCheckpoint:runMeta.workroomCheckpoint,api:makeGuardedApi(call,runMeta.role)});
      }catch(error){
       if(error?.code==='NATIVE_NEEDS_INSPECTION'){
        modelTurns--;

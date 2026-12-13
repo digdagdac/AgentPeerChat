@@ -305,4 +305,14 @@
   .workroom-mobile-alert:not([hidden]) { display: flex; }
   /* On mobile, right desktop sidebar stays hidden; Next action renders inside #workroom-manage-pane below tabs */
   .workroom-panel { display: none !important; }
+  /* Keep message actions (including Make task) reachable on 390px touch devices without hover */
+  #conversations.chat-open .message { flex-wrap: wrap; }
+  #conversations.chat-open .message-actions {
+    position: static; opacity: 1; pointer-events: auto; width: 100%;
+    margin: 4px 0 0 42px; padding: 0; border: 0; background: none; box-shadow: none; gap: 6px;
+  }
+  #conversations.chat-open .message-action {
+    min-height: 34px; padding: 6px 10px; border: 1px solid var(--wr-line);
+    border-radius: 7px; background: var(--wr-surface); font-size: 11px;
+  }
 }

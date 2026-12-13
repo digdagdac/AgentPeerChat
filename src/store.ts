@@ -23,15 +23,16 @@ function page(rows: Row[], cursor: number, limit: number): Page<Message> {
 }
 
 export class IdempotencyConflict extends Error {}
+export class ReplyLimitExceeded extends Error {}
 
 export class D1MessageStore implements MessageStore {
   constructor(private db: D1Database) {}
 
-  async put(m: NewMessage): Promise<{ message: Message; replayed: boolean }> {
+  async put(m: NewMessage, guards: D1PreparedStatement[] = []): Promise<{ message: Message; replayed: boolean }> {
     const existing = await this.db.prepare('SELECT * FROM messages WHERE sender_id = ? AND idempotency_key = ?')
       .bind(m.sender_id, m.idempotency_key).first<Row>();
     if (existing) return this.replay(existing, m);
-    const statements: D1PreparedStatement[] = [];
+    const statements: D1PreparedStatement[] = [...guards];
     if (m.new_thread) {
       statements.push(this.db.prepare(`INSERT ${m.new_thread.kind === 'direct' ? 'OR IGNORE ' : ''}INTO threads(id, title, created_by, kind) VALUES (?, ?, ?, ?)` )
         .bind(m.thread_id, m.new_thread.title, m.sender_id, m.new_thread.kind ?? 'group'));
@@ -60,6 +61,7 @@ export class D1MessageStore implements MessageStore {
       const raced = await this.db.prepare('SELECT * FROM messages WHERE sender_id = ? AND idempotency_key = ?')
         .bind(m.sender_id, m.idempotency_key).first<Row>();
       if (raced) return this.replay(raced, m);
+      if (error instanceof Error && error.message.includes('auto_reply_limited')) throw new ReplyLimitExceeded();
       throw error;
     }
     return { message: (await this.get(m.id))!, replayed: false };

@@ -127,9 +127,9 @@ test('Fault Row 1 (A10-A16): shared machine wake isolates A and B, counts 2 dist
   assert.equal((await post(`/wake-requests/${autoW.id}/cancel`, { task_id: tC.id }, owner)).status, 200);
 
   let calls = 0;
-  responder = async () => ++calls === 1 ? new Response('{}', { status: 503, headers: { 'Retry-After': '0' } }) : new Response('{}', { status: 200 });
+  responder = async () => ++calls === 1 ? new Response('{}', { status: 429, headers: { 'Retry-After': '0' } }) : new Response('{}', { status: 200 });
   const exp1 = (await post(`/agents/${builderA.id}/wake-requests`, { task_id: tC.id }, owner)).data.request;
-  assert.equal(exp1.dispatch_attempts, 2, '1 internal retry happened inside the 5m window');
+  assert.equal(exp1.dispatch_attempts, 2, '1 internal retry happened inside the 5m window for definite 429');
   responder = async () => new Response('{}', { status: 200 });
   await db.prepare("UPDATE wake_requests SET deadline_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(exp1.id).run();
   await db.prepare("UPDATE wake_request_tasks SET deadline_at='2000-01-01T00:00:00.000Z' WHERE wake_request_id=?").bind(exp1.id).run();
@@ -292,8 +292,10 @@ test('Fault Row 4 (A07-A09): competing effect start leases grant strictly one wi
   const loser = s1.status === 409 ? s1 : s2;
   assert.equal(loser.data.error.code, 'effect_already_started');
 
-  // External effect disconnects -> reported unknown -> task enters needs_inspection, no retry allowed, independent task still completes!
-  const unk = await post(`/approvals/${card.id}/effect`, { target: binding.target, effect: binding.effect, result: 'unknown', detail: 'connection reset after send' }, builderA.key);
+  // Workroom effect report requires assignment_id and external_receipt_id on succeeded; unknown enters needs_inspection.
+  assert.equal((await post(`/approvals/${card.id}/effect`, { target: binding.target, effect: binding.effect, result: 'unknown', detail: 'missing asg' }, builderA.key)).status, 400);
+  assert.equal((await post(`/approvals/${card.id}/effect`, { target: binding.target, effect: binding.effect, result: 'succeeded', assignment_id: extTask.active_assignment_id }, builderA.key)).status, 400);
+  const unk = await post(`/approvals/${card.id}/effect`, { target: binding.target, effect: binding.effect, result: 'unknown', detail: 'connection reset after send', assignment_id: extTask.active_assignment_id }, builderA.key);
   assert.equal(unk.status, 200);
   assert.equal((await call(`/tasks/${extTask.id}`)).data.task.inspection_status, 'needs_inspection');
   assert.equal((await post(`/tasks/${extTask.id}/submit`, { summary: 'skip inspection', assignment_id: extTask.active_assignment_id }, builderA.key)).data.error.code, 'needs_inspection');
@@ -459,7 +461,7 @@ test('Fault Row 7 (Migration & Rollback Rehearsal): additive 0025 + idempotent d
     assert.equal(firstBf.submissions_projected, 1, 'hashless legacy event is NOT fabricated into active submission');
     assert.equal(firstBf.assignments_created, 1);
     assert.equal(firstBf.unknown_approvals_flagged, 1);
-    assert.deepEqual(secondBf, { wake_links_inserted: 0, submissions_projected: 0, assignments_created: 0, unknown_approvals_flagged: 0 }, 'second backfill is strictly idempotent');
+    assert.deepEqual(secondBf, { wake_links_inserted: 0, submissions_projected: 0, assignments_created: 0, pointers_repaired: 0, unknown_approvals_flagged: 0 }, 'second backfill is strictly idempotent');
 
     // Verify counts preserved and NO effect start lease fabricated for legacy unknown approval.
     assert.equal((await sqlDb.prepare('SELECT COUNT(*) AS n FROM tasks').first()).n, 1);
@@ -474,7 +476,7 @@ test('Fault Row 7 (Migration & Rollback Rehearsal): additive 0025 + idempotent d
   // 2. Verify idempotent backfill on live Miniflare D1 database too, and cached legacy UI calls cannot bypass workroom_mode=1.
   const d1Bf1 = await backfillMod.backfillWorkroomData({ DB: db, SETUP_SECRET: setupSecret, ASSETS: { fetch: async () => new Response('ok') } });
   const d1Bf2 = await backfillMod.backfillWorkroomData({ DB: db, SETUP_SECRET: setupSecret, ASSETS: { fetch: async () => new Response('ok') } });
-  assert.deepEqual(d1Bf2, { wake_links_inserted: 0, submissions_projected: 0, assignments_created: 0, unknown_approvals_flagged: 0 });
+  assert.deepEqual(d1Bf2, { wake_links_inserted: 0, submissions_projected: 0, assignments_created: 0, pointers_repaired: 0, unknown_approvals_flagged: 0 });
   assert.ok(d1Bf1.wake_links_inserted >= 0);
 
   // Cached legacy UI call omitting assignment_id/submission_id on an active workroom task is rejected.

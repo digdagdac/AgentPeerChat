@@ -91,7 +91,7 @@ test('explicit non-acceptance retries once; persistent rejection needs manual wa
   await call(`/agents/${bot.id}/wake/config`, { method: 'PUT', body: { provider: 'claude_routine', url: routineUrl, token: routineKey } });
   await call(`/agents/${bot.id}/wake-adapter`, { method: 'PUT', body: { adapter: 'routine_webhook' } });
   let calls = 0;
-  responder = async () => ++calls === 1 ? new Response('{}', { status: 503, headers: { 'Retry-After': '0' } }) : new Response('{}', { status: 200 });
+  responder = async () => ++calls === 1 ? new Response('{}', { status: 429, headers: { 'Retry-After': '0' } }) : new Response('{}', { status: 200 });
   const retried = (await call(`/agents/${bot.id}/wake-requests`, { method: 'POST', body: {} })).data.request;
   assert.equal(retried.state, 'wake_requested'); assert.equal(retried.dispatch_attempts, 2);
   await call(`/wake-requests/${retried.id}/cancel`, { method: 'POST', body: {} });

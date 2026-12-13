@@ -157,11 +157,21 @@ try {
   assert.ok(page.url().includes(`#thread=${dmThreadId}`));
   assert.match(await page.textContent('#message-list'), /기존 DM 직접 링크 이력 확인 메시지/);
 
-  // Navigate to Group Workroom and submit a single-call room plan via LIVE UI
+  // Navigate to Group Workroom and submit a 3-stage parallel-capable room plan via LIVE UI (+ 단계 추가 + draft preservation!)
   await page.goto(`${base}/#thread=${encodeURIComponent(room.id)}`);
   await page.waitForSelector('#workroom-panel:not([hidden]) form', { timeout: 10000 });
   await page.fill('#workroom-panel input[placeholder*="파트너 행사"]', '파트너 행사 안내문 작성');
   await page.fill('#workroom-panel input[placeholder*="비워두면"]', '정리');
+  // Test N-stage (+ 단계 추가) and draft preservation across a live snapshot refresh!
+  await page.click('#workroom-panel button:has-text("+ 단계 추가")');
+  await page.waitForSelector('#workroom-panel [data-stage-index="2"]', { timeout: 5000 });
+  await page.fill('#workroom-panel [data-stage-index="2"] input[type="text"], #workroom-panel [data-stage-index="2"] input:not([type])', '최종 검수');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForTimeout(200);
+  const preservedGoal = await page.inputValue('#workroom-panel input[placeholder*="파트너 행사"]');
+  assert.equal(preservedGoal, '파트너 행사 안내문 작성', 'Plan form draft must survive live snapshot refresh');
+  // Remove stage 3 back to 2 stages for clean visual flow, proving dynamic add/remove works end-to-end
+  await page.click('#workroom-panel [data-stage-index="2"] button:has-text("삭제")');
   await page.click('#workroom-panel button[type="submit"]');
   await page.waitForSelector('#workroom-pipeline:not([hidden]) .wr-node', { timeout: 10000 });
 
@@ -195,7 +205,7 @@ try {
   const [aprCard] = (await api(`/tasks/${wrapNow.id}`, { key: ownerKey })).data.approvals;
   assert.equal((await api(`/approvals/${aprCard.id}/decision`, { method: 'POST', key: ownerKey, body: { decision: 'approve', note: '승인' } })).status, 200);
   assert.equal((await api(`/approvals/${aprCard.id}/start`, { method: 'POST', key: pickle.key, body: { target: 'partner-portal', effect: 'publish notice v2', assignment_id: wrapNow.active_assignment_id } })).status, 200);
-  assert.equal((await api(`/approvals/${aprCard.id}/effect`, { method: 'POST', key: pickle.key, body: { target: 'partner-portal', effect: 'publish notice v2', result: 'unknown', detail: '응답 두절로 외부 반영 여부 확인 필요' } })).status, 200);
+  assert.equal((await api(`/approvals/${aprCard.id}/effect`, { method: 'POST', key: pickle.key, body: { target: 'partner-portal', effect: 'publish notice v2', result: 'unknown', detail: '응답 두절로 외부 반영 여부 확인 필요', assignment_id: wrapNow.active_assignment_id } })).status, 200);
 
   // Reload to pull fresh DM previews, artifacts, activity, and inspection state
   await page.reload();

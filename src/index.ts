@@ -7,7 +7,8 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Principal } from './types';
-import { D1MessageStore, IdempotencyConflict } from './store';
+import { D1MessageStore, IdempotencyConflict, ReplyLimitExceeded } from './store';
+import { backfillWorkroomData } from './workroom-migration';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
@@ -458,13 +459,45 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     }
     // Room auto-reply limit: agents only, after idempotent replay so retries of an accepted message still succeed.
     const exemption = p.kind === 'agent' ? await messageExemption(env, p, typeof destination === 'string' ? threadId : null, b, replyTo, type, content) : null;
+    const replyGuards: D1PreparedStatement[] = [];
+    let activeLimit = null as Awaited<ReturnType<typeof readLimit>>;
     if (p.kind === 'agent' && !exemption) {
-      const limit = await readLimit(env, threadId);
-      const hit = limit ? await checkReplyLimit(env, limit, Date.now()) : null;
-      if (hit) { await recordLimited(env, threadId, p.id, hit, new Date().toISOString()); return limitedResponse(hit); }
+      activeLimit = await readLimit(env, threadId);
+      const nowMs = Date.now();
+      const hit = activeLimit ? await checkReplyLimit(env, activeLimit, nowMs) : null;
+      if (hit) { await recordLimited(env, threadId, p.id, hit, new Date(nowMs).toISOString()); return limitedResponse(hit); }
+      if (activeLimit?.max_consecutive_agent) {
+        replyGuards.push(env.DB.prepare(`SELECT CASE WHEN (
+          (SELECT COUNT(*) FROM (SELECT p2.kind FROM messages m2 JOIN principals p2 ON p2.id = m2.sender_id WHERE m2.thread_id = ? ORDER BY m2.seq DESC LIMIT ?) r WHERE r.kind = 'agent') < ?
+          OR EXISTS(SELECT 1 FROM (SELECT p2.kind FROM messages m2 JOIN principals p2 ON p2.id = m2.sender_id WHERE m2.thread_id = ? ORDER BY m2.seq DESC LIMIT ?) r WHERE r.kind != 'agent')
+        ) THEN 1 ELSE json_extract('auto_reply_limited','$') END`).bind(threadId, activeLimit.max_consecutive_agent, activeLimit.max_consecutive_agent, threadId, activeLimit.max_consecutive_agent));
+      }
+      if (activeLimit?.max_agent_per_window) {
+        const sinceIso = new Date(nowMs - activeLimit.window_seconds * 1000).toISOString();
+        replyGuards.push(env.DB.prepare(`SELECT CASE WHEN (
+          (SELECT COUNT(*) FROM messages m2 JOIN principals p2 ON p2.id = m2.sender_id WHERE m2.thread_id = ? AND p2.kind = 'agent' AND m2.created_at >= ?) < ?
+        ) THEN 1 ELSE json_extract('auto_reply_limited','$') END`).bind(threadId, sinceIso, activeLimit.max_agent_per_window));
+      }
     }
-    const result = await putMessage(env, ctx, url.origin, { id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
-      idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions, ...(exemption ? { purpose: exemption } : {}) });
+    let result;
+    try {
+      result = await putMessage(env, ctx, url.origin, { id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
+        idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions, ...(exemption ? { purpose: exemption } : {}) }, replyGuards);
+    } catch (error) {
+      if (error instanceof ReplyLimitExceeded && activeLimit) {
+        const nowMs = Date.now();
+        const hit = (await checkReplyLimit(env, activeLimit, nowMs)) ?? {
+          rule: activeLimit.max_consecutive_agent ? 'consecutive' as const : 'rate' as const,
+          limit: activeLimit.max_consecutive_agent ?? activeLimit.max_agent_per_window ?? 1,
+          count: activeLimit.max_consecutive_agent ?? activeLimit.max_agent_per_window ?? 1,
+          window_seconds: activeLimit.max_consecutive_agent ? null : activeLimit.window_seconds,
+          retry_after: activeLimit.max_consecutive_agent ? null : 1
+        };
+        await recordLimited(env, threadId, p.id, hit, new Date(nowMs).toISOString());
+        return limitedResponse(hit);
+      }
+      throw error;
+    }
     const direct=await directHints(env,result.message,recipients);
     return json({...result,...(direct.length?{direct}:{})}, result.replayed ? 200 : 201);
   }
@@ -528,6 +561,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   }
   fail(404, 'not_found', 'API endpoint not found.');
 }
+
+export { backfillWorkroomData } from './workroom-migration';
 
 export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {

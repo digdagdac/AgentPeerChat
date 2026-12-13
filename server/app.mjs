@@ -10,7 +10,7 @@ function readBody(request) {
     request.on('data', data); request.once('end', () => resolveBody(Buffer.concat(chunks))); request.once('error', reject);
   });
 }
-export async function createApplication({ worker, databasePath, setupSecret, publicUrl, assetsDirectory, migrationsDirectory }) {
+export async function createApplication({ worker, backfillWorkroom = null, databasePath, setupSecret, publicUrl, assetsDirectory, migrationsDirectory }) {
   const origin = new URL(publicUrl);
   if (origin.pathname !== '/' || origin.username || origin.password || origin.search || origin.hash || !['http:', 'https:'].includes(origin.protocol)) throw new Error('AGENTPEERCHAT_PUBLIC_URL must be an HTTP(S) origin without a path or credentials.');
   if (origin.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) throw new Error('Use HTTPS for a public server; terminate TLS at your reverse proxy.');
@@ -32,6 +32,10 @@ export async function createApplication({ worker, databasePath, setupSecret, pub
     try { const bytes = await readFile(join(assetsDirectory, filename)); return new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': types[extension], 'Cache-Control': 'no-cache' } }); }
     catch (error) { if (['ENOENT', 'EISDIR'].includes(error.code)) return new Response('Not found.', { status: 404 }); throw error; }
   } } };
+  const runBackfill = backfillWorkroom ?? worker?.backfillWorkroom;
+  if (typeof runBackfill === 'function') {
+    try { await runBackfill(environment); } catch (error) { database.close(); throw error; }
+  }
   const server = createServer(async (incoming, outgoing) => {
     try {
       if (!incoming.url?.startsWith('/') || incoming.url.startsWith('//')) throw Object.assign(new Error('Invalid request URL.'), { status: 400 });
@@ -53,5 +57,5 @@ export async function createApplication({ worker, databasePath, setupSecret, pub
     }
   });
   server.requestTimeout = 30000; server.headersTimeout = 15000;
-  return { server, database, async close() { await new Promise((resolveClose, reject) => server.close(error => error ? reject(error) : resolveClose())); database.close(); } };
+  return { server, database, async close() { if (server.listening) await new Promise((resolveClose, reject) => server.close(error => error ? reject(error) : resolveClose())); database.close(); } };
 }

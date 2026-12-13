@@ -4,7 +4,7 @@ import { D1MessageStore } from './store';
 import { notifyAgents, notifyBrowsers } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
-import { assertTaskWakeClaimable, cancelTaskWakeStatements, claimTaskWake, wakeForAssignment } from './wake-requests';
+import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTaskWakeStatements, claimTaskWakeStatements, wakeForAssignment } from './wake-requests';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit } from './workroom-domain';
 
@@ -92,8 +92,8 @@ const canonical = (value: unknown): string => JSON.stringify(value && typeof val
 export async function directTaskThread(sender: string, recipient: string) {
   return `thr_dm_${(await hash([sender, recipient].sort().join(':'))).slice(0, 40)}`;
 }
-export async function putMessage(env: Env, ctx: ExecutionContext | undefined, origin: string, message: NewMessage) {
-  const result = await new D1MessageStore(env.DB).put(message);
+export async function putMessage(env: Env, ctx: ExecutionContext | undefined, origin: string, message: NewMessage, guards: D1PreparedStatement[] = []) {
+  const result = await new D1MessageStore(env.DB).put(message, guards);
   if (result.replayed) await enqueueWakeWebhooks(env, message.recipients);
   else {
     await notifyAgents(env, message.recipients);
@@ -170,7 +170,16 @@ async function goalAccess(env: Env, p: Principal, goalId: string) {
 }
 async function pmAccess(env: Env, p: Principal, goalId: string | null) {
   const g = goalId ? await getGoal(env, goalId) : null;
-  if (p.kind !== 'owner' && (g ? g.pm_id !== p.id : (await settings(env)).pm_id !== p.id)) fail(403, 'forbidden', 'Only the owner or PM can plan tasks.');
+  if (p.kind !== 'owner') {
+    if (g?.room_id) {
+      const member = await env.DB.prepare('SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1').bind(g.room_id, p.id).first();
+      if (!member) fail(403, 'forbidden', 'Only an active member of this room can manage room work.');
+      const roomLead = await env.DB.prepare('SELECT principal_id FROM room_leads WHERE thread_id=?').bind(g.room_id).first<{ principal_id: string }>();
+      if (!roomLead || roomLead.principal_id !== p.id) fail(403, 'forbidden', 'Only the owner or this room\'s Lead can manage room work.');
+    } else if (g ? g.pm_id !== p.id : (await settings(env)).pm_id !== p.id) {
+      fail(403, 'forbidden', 'Only the owner or PM can plan tasks.');
+    }
+  }
   if (g && !['planning', 'active', 'failed'].includes(g.status)) fail(409, 'invalid_state', 'This goal is closed.');
   return g;
 }
@@ -415,6 +424,13 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         await recordStaleAttemptAudit(m.env, { taskId: task.id, roomId: task.room_id, actorId: m.p.id, command: action, rejectedAttempt: requestedAttempt, rejectedAssignmentId: requestedAssignmentId, reason: 'assignee_changed', nowIso: m.timestamp });
         fail(403, 'assignee_only', 'Only the assignee can do this.');
       }
+      if (workroomMode && m.p.kind === 'agent') {
+        const availRow = await m.env.DB.prepare('SELECT principal_id,state,until,reason,set_by,updated_at FROM agent_availability WHERE principal_id=?').bind(m.p.id).first<AvailabilityEntry>();
+        if (effectiveAvailabilityState(availRow ?? null, Date.parse(m.timestamp)) === 'limited') {
+          await recordStaleAttemptAudit(m.env, { taskId: task.id, roomId: task.room_id, actorId: m.p.id, command: action, rejectedAttempt: requestedAttempt, rejectedAssignmentId: requestedAssignmentId, reason: 'agent_limited', nowIso: m.timestamp });
+          fail(409, 'agent_limited', 'Execution authority is paused while this Agent is provider-limited.');
+        }
+      }
       if (b.assignment_id !== undefined && b.assignment_id !== null) {
         const asgId = str(b.assignment_id, 'assignment_id', 80);
         if (task.active_assignment_id && asgId !== task.active_assignment_id) {
@@ -425,10 +441,22 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         await recordStaleAttemptAudit(m.env, { taskId: task.id, roomId: task.room_id, actorId: m.p.id, command: action, rejectedAttempt: requestedAttempt, rejectedAssignmentId: null, reason: 'missing_assignment_id', nowIso: m.timestamp });
         fail(400, 'missing_execution_authority', 'Workroom execution commands require the current assignment_id.');
       }
+      if (task.active_assignment_id) {
+        const activeAsg = await m.env.DB.prepare('SELECT id,state,lease_deadline_at FROM task_assignments WHERE id=? AND task_id=?').bind(task.active_assignment_id, task.id).first<{ id: string; state: string; lease_deadline_at: string | null }>();
+        if (activeAsg && !['offered', 'leased'].includes(activeAsg.state)) {
+          await recordStaleAttemptAudit(m.env, { taskId: task.id, roomId: task.room_id, actorId: m.p.id, command: action, rejectedAttempt: requestedAttempt, rejectedAssignmentId: requestedAssignmentId ?? activeAsg.id, reason: `assignment_${activeAsg.state}`, nowIso: m.timestamp });
+          fail(409, 'assignment_conflict', 'This execution authority is no longer active.');
+        }
+        if (action !== 'start' && activeAsg?.lease_deadline_at && Date.parse(activeAsg.lease_deadline_at) <= Date.parse(m.timestamp)) {
+          await recordStaleAttemptAudit(m.env, { taskId: task.id, roomId: task.room_id, actorId: m.p.id, command: action, rejectedAttempt: requestedAttempt, rejectedAssignmentId: requestedAssignmentId ?? activeAsg.id, reason: 'lease_expired', nowIso: m.timestamp });
+          fail(409, 'lease_expired', 'Execution lease expired. Renew or request a new assignment before continuing.');
+        }
+      }
     }
   }
-  if (task.inspection_status === 'needs_inspection' && ['start', 'submit', 'block', 'reassign'].includes(action)) {
-    fail(409, 'needs_inspection', 'This task has an unconfirmed external effect and requires owner inspection first.');
+  const hasUnresolvedLease = Boolean(await m.env.DB.prepare("SELECT 1 FROM approval_effect_leases WHERE task_id=? AND state IN ('started','unknown') LIMIT 1").bind(task.id).first());
+  if ((task.inspection_status === 'needs_inspection' || hasUnresolvedLease) && ['start', 'submit', 'block', 'reassign'].includes(action)) {
+    fail(409, 'needs_inspection', 'This task has an unconfirmed external effect and requires inspection or effect resolution first.');
   }
   const sourceMessageId = proxyable ? optionalText(b.source_message_id, 'source_message_id', 80) : null;
   const proxyData: Record<string, unknown> = proxyBy
@@ -444,6 +472,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         m.add("UPDATE task_assignments SET state='leased',receipt_confirmed_at=COALESCE(receipt_confirmed_at,?),lease_deadline_at=COALESCE(lease_deadline_at,?),updated_at=? WHERE id=? AND state='offered'",
           m.timestamp, new Date(Date.parse(m.timestamp) + 300_000).toISOString(), m.timestamp, task.active_assignment_id);
       }
+      for (const stmt of claimTaskWakeStatements(m.env, task.assignee_id, task.id, m.timestamp)) m.statements.push(stmt);
       m.add(`INSERT INTO task_daily_usage(utc_date,principal_id,started_count) VALUES(?,?,1) ON CONFLICT(utc_date,principal_id) DO UPDATE SET started_count=started_count+1`, m.timestamp.slice(0, 10), effectiveActorId);
       data = { ...proxyData, ...(task.active_assignment_id ? { assignment_id: task.active_assignment_id } : {}) };
       event = 'started'; break;
@@ -596,23 +625,32 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       event = 'resumed'; break;
     case 'reassign': {
       let authorized = false;
+      let leadReassignKind: string | null = null;
       if (pKindIsOwner(m.p)) authorized = true;
       else if (task.room_id) {
+        const leadMember = await m.env.DB.prepare('SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1').bind(task.room_id, m.p.id).first();
+        if (!leadMember) fail(403, 'forbidden', 'The Lead must be an active member of this room.');
         const roomLead = await m.env.DB.prepare('SELECT principal_id,allowed_task_kinds FROM room_leads WHERE thread_id=?').bind(task.room_id).first<{ principal_id: string; allowed_task_kinds: string }>();
-        if (roomLead && roomLead.principal_id === m.p.id) {
-          const allowedKinds = JSON.parse(roomLead.allowed_task_kinds || '[]') as string[];
-          if (task.kind && !allowedKinds.includes(task.kind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
-          authorized = true;
-        }
+        if (!roomLead || roomLead.principal_id !== m.p.id) fail(403, 'forbidden', 'Only the owner or this room\'s Lead can reassign room tasks.');
+        const allowedKinds = JSON.parse(roomLead.allowed_task_kinds || '[]') as string[];
+        if (!task.kind || !allowedKinds.includes(task.kind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
+        leadReassignKind = task.kind;
+        authorized = true;
       }
       if (!authorized) await pmAccess(m.env, m.p, task.goal_id);
       requireState(task, 'waiting', 'assigned', 'in_progress', 'failed', 'in_review');
       const prevAssignee = task.assignee_id, prevReviewer = task.reviewer_id;
       const newAssignee = await participant(m.env, b.assignee_id, 'assignee_id');
       const newReviewer = b.reviewer_id === undefined ? task.reviewer_id : b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
-      if (task.room_id && m.p.kind !== 'owner') {
-        const roomMembers = new Set((await m.env.DB.prepare('SELECT principal_id FROM thread_members WHERE thread_id=?').bind(task.room_id).all<{ principal_id: string }>()).results.map(r => r.principal_id));
+      if (task.room_id) {
+        const roomMembers = new Set((await m.env.DB.prepare('SELECT tm.principal_id FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND pr.active=1').bind(task.room_id).all<{ principal_id: string }>()).results.map(r => r.principal_id));
         if (!roomMembers.has(newAssignee) || (newReviewer && !roomMembers.has(newReviewer))) fail(400, 'invalid_assignee', 'Assignee and reviewer must be active members of this room.');
+        m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, newAssignee);
+        if (newReviewer) m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, newReviewer);
+        if (leadReassignKind) {
+          m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, m.p.id);
+          m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=?)', task.room_id, m.p.id, leadReassignKind);
+        }
       }
       if (newReviewer && newReviewer === newAssignee) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
       const note = optionalText(b.note, 'note', 4000) ?? '';
@@ -634,6 +672,13 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       const opened = buildOpenAssignmentStatements(m.env, { taskId: task.id, assigneeId: newAssignee, generation: gen, attempt: task.attempt, state: 'offered', closeReason: 'reassigned', nowIso: m.timestamp });
       task.active_assignment_id = opened.assignmentId;
       m.statements.push(...opened.statements);
+      // Rebind incoming confirmed handoffs to the new assignment and preserve input_handoffs.
+      const deliveredHandoffs = (await m.env.DB.prepare('SELECT from_submission_id FROM task_handoffs WHERE to_task_id=? AND (stage_approval_required=0 OR stage_approved_at IS NOT NULL) ORDER BY created_at ASC').bind(task.id).all<{ from_submission_id: string }>()).results;
+      m.add('UPDATE task_handoffs SET to_assignment_id=? WHERE to_task_id=?', opened.assignmentId, task.id);
+      if (deliveredHandoffs.length) {
+        const uniqueSubIds = [...new Set(deliveredHandoffs.map(h => h.from_submission_id))];
+        m.add('UPDATE task_assignments SET input_handoffs=?,updated_at=? WHERE id=?', JSON.stringify(uniqueSubIds), m.timestamp, opened.assignmentId);
+      }
       m.add("UPDATE task_submissions SET review_status='superseded' WHERE task_id=? AND review_status='pending'", task.id);
       for (const stmt of cancelTaskWakeStatements(m.env, task.id, 'reassigned', m.timestamp)) m.statements.push(stmt);
       m.add("UPDATE approvals SET superseded_by='reassigned' WHERE task_id=? AND superseded_by IS NULL AND effect_status IS NULL AND status='approved'", task.id);
@@ -649,10 +694,30 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       event = 'reassigned'; break;
     }
     case 'reviewer': {
-      await pmAccess(m.env, m.p, task.goal_id);
+      let leadReviewerKind: string | null = null;
+      if (task.room_id && !pKindIsOwner(m.p)) {
+        const leadMember = await m.env.DB.prepare('SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1').bind(task.room_id, m.p.id).first();
+        if (!leadMember) fail(403, 'forbidden', 'The Lead must be an active member of this room.');
+        const roomLead = await m.env.DB.prepare('SELECT principal_id,allowed_task_kinds FROM room_leads WHERE thread_id=?').bind(task.room_id).first<{ principal_id: string; allowed_task_kinds: string }>();
+        if (!roomLead || roomLead.principal_id !== m.p.id) fail(403, 'forbidden', 'Only the owner or this room\'s Lead can change room reviewers.');
+        const allowedKinds = JSON.parse(roomLead.allowed_task_kinds || '[]') as string[];
+        if (!task.kind || !allowedKinds.includes(task.kind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
+        leadReviewerKind = task.kind;
+      } else {
+        await pmAccess(m.env, m.p, task.goal_id);
+      }
       if (terminal.has(task.status)) fail(409, 'invalid_state', 'Task is already terminal.');
       if (b.reviewer_id === undefined) fail(400, 'invalid_field', 'reviewer_id must be a principal ID or null.');
       const newReviewer = b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
+      if (task.room_id && newReviewer) {
+        const inRoom = await m.env.DB.prepare('SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1').bind(task.room_id, newReviewer).first();
+        if (!inRoom) fail(400, 'invalid_assignee', 'Reviewer must be an active member of this room.');
+        m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, newReviewer);
+      }
+      if (task.room_id && leadReviewerKind) {
+        m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, m.p.id);
+        m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=?)', task.room_id, m.p.id, leadReviewerKind);
+      }
       if (newReviewer && newReviewer === task.assignee_id) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
       if (newReviewer && task.status === 'in_review') {
         const submitters = await lastTaskSubmitters(m.env, task.id);
@@ -673,7 +738,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   for (const extra of extraEvents) m.event(extra.kind, task, task.goal_id, extra.text, extra.data);
   m.event(event, task, task.goal_id, text, data);
   if (recheckDependencies) {
-    m.add("UPDATE tasks AS t SET status=CASE WHEN EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done') THEN 'waiting' ELSE 'assigned' END WHERE t.id=?", task.id);
+    m.add("UPDATE tasks AS t SET status=CASE WHEN EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done' OR (dep.stage_approval_mode='owner_gate' AND NOT EXISTS(SELECT 1 FROM task_handoffs h WHERE h.from_task_id=dep.id AND h.to_task_id=t.id AND h.stage_approved_at IS NOT NULL))) THEN 'waiting' ELSE 'assigned' END WHERE t.id=?", task.id);
     m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'assigned',?,?,? FROM tasks WHERE id=? AND status='assigned'", m.p.id, JSON.stringify({ ...assignedData, mutation: m.marker }), m.timestamp, task.id);
   }
   if (task.status === 'done' && before !== 'done') m.event('done', task, task.goal_id, task.result_summary ?? '');
@@ -748,17 +813,46 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       const taskId = identifier(match[1], 'tsk');
       const task = await taskAccess(env, p, taskId);
       if (p.kind !== 'owner' && p.id !== task.assignee_id) fail(403, 'assignee_only', 'Only the current assignee can fetch this assignment payload.');
+      if (task.room_id && p.kind !== 'owner') {
+        const activeMember = await env.DB.prepare('SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1').bind(task.room_id, p.id).first();
+        if (!activeMember) fail(403, 'room_access_lost', 'Room membership is no longer active; execution payload is held.');
+      }
       const assignmentRow = task.active_assignment_id
         ? await env.DB.prepare('SELECT * FROM task_assignments WHERE id=? AND task_id=?').bind(task.active_assignment_id, task.id).first<Omit<import('./types').TaskAssignment, 'input_handoffs'> & { input_handoffs: string }>()
         : await env.DB.prepare('SELECT * FROM task_assignments WHERE task_id=? ORDER BY generation DESC, created_at DESC LIMIT 1').bind(task.id).first<Omit<import('./types').TaskAssignment, 'input_handoffs'> & { input_handoffs: string }>();
-      if (assignmentRow && p.id === task.assignee_id && !assignmentRow.payload_fetched_at) {
+      if (p.kind !== 'owner') {
+        if (['cancelled', 'paused', 'done', 'failed'].includes(task.status)) fail(409, 'task_not_executable', `Task is ${task.status}; assignment payload is held.`);
+        if (!assignmentRow || (task.active_assignment_id && assignmentRow.id !== task.active_assignment_id) || assignmentRow.assignee_id !== p.id || !['offered', 'leased'].includes(assignmentRow.state)) {
+          fail(409, 'assignment_conflict', 'This execution authority is no longer active.');
+        }
+        if (assignmentRow.lease_deadline_at && Date.parse(assignmentRow.lease_deadline_at) <= Date.now()) {
+          fail(409, 'lease_expired', 'This execution lease expired.');
+        }
+      }
+      // Only expose confirmed/approved handoffs and revalidate upstream submission evidence hashes before delivery.
+      const rawHandoffs = (await env.DB.prepare('SELECT * FROM task_handoffs WHERE to_task_id=? AND (stage_approval_required=0 OR stage_approved_at IS NOT NULL) ORDER BY created_at ASC').bind(task.id).all<Omit<import('./types').TaskHandoff, 'urls'> & { urls: string }>()).results;
+      const handoffs = rawHandoffs.map(decodeHandoff);
+      for (const h of handoffs) {
+        const sub = await env.DB.prepare('SELECT id,task_id,attempt,summary,urls,evidence_hash,review_status FROM task_submissions WHERE id=? AND task_id=?').bind(h.from_submission_id, h.from_task_id).first<{
+          id: string; task_id: string; attempt: number; summary: string; urls: string; evidence_hash: string; review_status: string;
+        }>();
+        if (!sub || sub.review_status !== 'approved' || sub.evidence_hash !== h.evidence_hash) {
+          fail(409, 'evidence_mismatch', 'Upstream handoff evidence failed verification; execution is held.');
+        }
+        const computed = await hash(canonical({ task_id: sub.task_id, attempt: sub.attempt, summary: sub.summary, urls: JSON.parse(sub.urls || '[]') }));
+        if (computed !== h.evidence_hash) {
+          fail(409, 'evidence_mismatch', 'Upstream handoff evidence digest mismatch; execution is held.');
+        }
+      }
+      const unresolvedLease = await env.DB.prepare("SELECT 1 FROM approval_effect_leases WHERE task_id=? AND state IN ('started','unknown') LIMIT 1").bind(task.id).first();
+      const held = task.inspection_status === 'needs_inspection' || Boolean(unresolvedLease);
+      if (assignmentRow && p.id === task.assignee_id && !assignmentRow.payload_fetched_at && !held) {
         const fetchedAt = now();
         await env.DB.prepare('UPDATE task_assignments SET payload_fetched_at=COALESCE(payload_fetched_at,?),updated_at=? WHERE id=?').bind(fetchedAt, fetchedAt, assignmentRow.id).run();
         assignmentRow.payload_fetched_at = fetchedAt;
       }
-      const handoffs = (await env.DB.prepare('SELECT * FROM task_handoffs WHERE to_task_id=? ORDER BY created_at ASC').bind(task.id).all<Omit<import('./types').TaskHandoff, 'urls'> & { urls: string }>()).results.map(decodeHandoff);
       const [visible] = await redactTaskSources(env, p, [task]);
-      return json({ task: visible, assignment: assignmentRow ? decodeAssignment(assignmentRow) : null, handoffs });
+      return json({ task: visible, assignment: assignmentRow ? decodeAssignment(assignmentRow) : null, handoffs, held, ...(held ? { hold_reason: 'needs_inspection' } : {}) });
     }
     match = /^\/tasks\/([^/]+)$/.exec(path);
     if (match) {
@@ -878,6 +972,25 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       'INSERT INTO agent_availability(principal_id,state,until,reason,set_by,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(principal_id) DO UPDATE SET state=excluded.state,until=excluded.until,reason=excluded.reason,set_by=excluded.set_by,updated_at=excluded.updated_at',
       target.id, state, until, reason, p.id, m.timestamp
     );
+    if (nextEffective === 'limited') {
+      for (const stmt of cancelAgentWakesForLimitStatements(env, target.id, m.timestamp)) m.statements.push(stmt);
+      m.add(`UPDATE task_assignments SET state='closed',close_reason='agent_limited',closed_at=?,updated_at=?
+        WHERE assignee_id=? AND state IN ('offered','leased')
+          AND task_id IN (SELECT t.id FROM tasks t JOIN threads th ON th.id=t.room_id WHERE th.workroom_mode=1)`, m.timestamp, m.timestamp, target.id);
+    } else if (nextEffective === 'available' && prevEffective === 'limited') {
+      // Re-issue fresh offered assignments for workroom tasks whose previous execution lease was closed on limit.
+      const limitRevoked = (await env.DB.prepare(`SELECT t.id,t.attempt,t.status FROM tasks t
+        JOIN threads th ON th.id=t.room_id
+        JOIN task_assignments a ON a.id=t.active_assignment_id
+        WHERE t.assignee_id=? AND th.workroom_mode=1 AND t.status IN ('assigned','in_progress') AND a.state='closed' AND a.close_reason='agent_limited'`)
+        .bind(target.id).all<{ id: string; attempt: number; status: string }>()).results;
+      for (const lt of limitRevoked) {
+        const gen = await nextAssignmentGeneration(env, lt.id);
+        const opened = buildOpenAssignmentStatements(env, { taskId: lt.id, assigneeId: target.id, generation: gen, attempt: lt.attempt, state: 'offered', closeReason: 'limit_recovered', nowIso: m.timestamp });
+        m.statements.push(...opened.statements);
+        m.add("UPDATE tasks SET status='assigned',active_assignment_id=?,started_at=NULL,version=version+1,updated_at=? WHERE id=?", opened.assignmentId, m.timestamp, lt.id);
+      }
+    }
     if (nextEffective !== 'available' && prevEffective !== nextEffective) {
       const recent = await env.DB.prepare("SELECT 1 FROM task_events WHERE kind='availability_changed' AND json_extract(data,'$.principal_id')=? AND json_extract(data,'$.push')=1 AND created_at>? LIMIT 1")
         .bind(target.id, new Date(nowMs - 1_800_000).toISOString()).first();
@@ -906,8 +1019,43 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     if (match[2] === 'plan') {
       const goal = (await pmAccess(env, p, goalId))!;
       if (!Array.isArray(b.tasks) || b.tasks.length < 1 || b.tasks.length > 20) fail(400, 'invalid_plan', 'A plan must contain 1 to 20 tasks.');
-      await createTasks(m, b.tasks, goal, true);
-      m.settle(); return m.commit(goalResult(goal.id, true), 201, url.origin, ctx);
+      if (goal.room_id) {
+        const roomMembers = new Set((await env.DB.prepare('SELECT tm.principal_id FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND pr.active=1').bind(goal.room_id).all<{ principal_id: string }>()).results.map(r => r.principal_id));
+        const roomLead = p.kind !== 'owner' ? await env.DB.prepare('SELECT principal_id,allowed_task_kinds,assignment_limit,assignment_used,reset_period,period_started_at FROM room_leads WHERE thread_id=?').bind(goal.room_id).first<{ principal_id: string; allowed_task_kinds: string; assignment_limit: number; assignment_used: number; reset_period: string; period_started_at: string }>() : null;
+        const allowedKinds = roomLead ? JSON.parse(roomLead.allowed_task_kinds || '[]') as string[] : null;
+        const memberIds = new Set<string>();
+        const kindSet = new Set<string>();
+        for (const item of b.tasks) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) fail(400, 'invalid_task', 'Each task must be an object.');
+          const t = item as Record<string, unknown>;
+          const aId = str(t.assignee_id, 'assignee_id', 80);
+          const rId = t.reviewer_id == null ? null : str(t.reviewer_id, 'reviewer_id', 80);
+          if (!roomMembers.has(aId) || (rId && !roomMembers.has(rId))) fail(400, 'invalid_assignee', 'Assignee and reviewer must be active members of this room.');
+          memberIds.add(aId);
+          if (rId) memberIds.add(rId);
+          if (p.kind !== 'owner') {
+            const k = t.kind == null ? null : str(t.kind, 'kind', 40);
+            if (!k || !allowedKinds?.includes(k)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
+            kindSet.add(k);
+            if (t.stage_approval_mode === 'owner_gate') fail(403, 'owner_only', 'Only the owner can enable optional internal stage approval.');
+          }
+        }
+        for (const pid of memberIds) m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', goal.room_id, pid);
+        if (p.kind !== 'owner') {
+          m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', goal.room_id, p.id);
+          for (const k of kindSet) m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) jk WHERE rl.thread_id=? AND rl.principal_id=? AND jk.value=?)', goal.room_id, p.id, k);
+          m.add('UPDATE room_leads SET assignment_used=assignment_used+? WHERE thread_id=? AND principal_id=?', b.tasks.length, goal.room_id, p.id);
+        }
+        await createTasks(m, b.tasks, goal, true, { room_id: goal.room_id, source_message_id: goal.source_message_id ?? null });
+      } else {
+        await createTasks(m, b.tasks, goal, true);
+      }
+      m.settle();
+      try { return m.commit(goalResult(goal.id, true), 201, url.origin, ctx); }
+      catch (error) {
+        if (error instanceof Error && error.message.includes('delegation_quota')) fail(429, 'delegation_quota_exhausted', 'The Lead\'s assignment quota is used up.');
+        throw error;
+      }
     }
     ownerOnly(p);
     const goal = await getGoal(env, goalId);
@@ -924,6 +1072,30 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   }
   if (path === '/tasks' && method === 'POST') {
     const goalId = b.goal_id == null ? null : identifier(b.goal_id, 'goal'), goal = await pmAccess(env, p, goalId);
+    if (goal?.room_id) {
+      const aId = str(b.assignee_id, 'assignee_id', 80);
+      const rId = b.reviewer_id == null ? null : str(b.reviewer_id, 'reviewer_id', 80);
+      const roomMembers = new Set((await env.DB.prepare('SELECT tm.principal_id FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND pr.active=1').bind(goal.room_id).all<{ principal_id: string }>()).results.map(r => r.principal_id));
+      if (!roomMembers.has(aId) || (rId && !roomMembers.has(rId))) fail(400, 'invalid_assignee', 'Assignee and reviewer must be active members of this room.');
+      m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', goal.room_id, aId);
+      if (rId) m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', goal.room_id, rId);
+      if (p.kind !== 'owner') {
+        const k = b.kind == null ? null : str(b.kind, 'kind', 40);
+        const roomLead = await env.DB.prepare('SELECT principal_id,allowed_task_kinds FROM room_leads WHERE thread_id=?').bind(goal.room_id).first<{ principal_id: string; allowed_task_kinds: string }>();
+        const allowedKinds = roomLead ? JSON.parse(roomLead.allowed_task_kinds || '[]') as string[] : [];
+        if (!roomLead || roomLead.principal_id !== p.id || !k || !allowedKinds.includes(k)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
+        m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', goal.room_id, p.id);
+        m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) jk WHERE rl.thread_id=? AND rl.principal_id=? AND jk.value=?)', goal.room_id, p.id, k);
+        m.add('UPDATE room_leads SET assignment_used=assignment_used+1 WHERE thread_id=? AND principal_id=?', goal.room_id, p.id);
+      }
+      const tasks = await createTasks(m, [b], goal, false, { room_id: goal.room_id, source_message_id: goal.source_message_id ?? null });
+      m.settle();
+      try { return m.commit(taskResult(tasks[0].id), 201, url.origin, ctx); }
+      catch (error) {
+        if (error instanceof Error && error.message.includes('delegation_quota')) fail(429, 'delegation_quota_exhausted', 'The Lead\'s assignment quota is used up.');
+        throw error;
+      }
+    }
     const tasks = await createTasks(m, [b], goal);
     m.settle(); return m.commit(taskResult(tasks[0].id), 201, url.origin, ctx);
   }
@@ -950,8 +1122,17 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     }
     version(task, b); attemptGuard(task, b);
     requireState(task, 'assigned', 'in_progress');
+    const currentAsg = await env.DB.prepare('SELECT state,lease_deadline_at FROM task_assignments WHERE id=? AND task_id=?').bind(asgId, task.id).first<{ state: string; lease_deadline_at: string | null }>();
+    if (!currentAsg || !['offered', 'leased'].includes(currentAsg.state)) {
+      await recordStaleAttemptAudit(env, { taskId: task.id, roomId: task.room_id, actorId: p.id, command: 'renew', rejectedAttempt: typeof b.expected_attempt === 'number' ? b.expected_attempt : null, rejectedAssignmentId: asgId, reason: 'assignment_revoked', nowIso: m.timestamp });
+      fail(409, 'assignment_conflict', 'This execution authority is no longer active.');
+    }
+    if (currentAsg.lease_deadline_at && Date.parse(currentAsg.lease_deadline_at) <= Date.parse(m.timestamp)) {
+      await recordStaleAttemptAudit(env, { taskId: task.id, roomId: task.room_id, actorId: p.id, command: 'renew', rejectedAttempt: typeof b.expected_attempt === 'number' ? b.expected_attempt : null, rejectedAssignmentId: asgId, reason: 'lease_expired', nowIso: m.timestamp });
+      fail(409, 'lease_expired', 'Execution lease already expired and cannot be renewed.');
+    }
     const nextDeadline = new Date(Date.parse(m.timestamp) + 300_000).toISOString();
-    m.guard("EXISTS(SELECT 1 FROM task_assignments WHERE id=? AND task_id=? AND assignee_id=? AND state IN ('offered','leased'))", asgId, task.id, p.id);
+    m.guard("EXISTS(SELECT 1 FROM task_assignments WHERE id=? AND task_id=? AND assignee_id=? AND state IN ('offered','leased') AND (lease_deadline_at IS NULL OR lease_deadline_at>?))", asgId, task.id, p.id, m.timestamp);
     m.add('UPDATE task_assignments SET lease_deadline_at=?,updated_at=? WHERE id=?', nextDeadline, m.timestamp, asgId);
     return m.commit(`json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id='${task.id}')),'assignment',json((SELECT json_object('id',a.id,'task_id',a.task_id,'assignee_id',a.assignee_id,'generation',a.generation,'attempt',a.attempt,'state',a.state,'lease_deadline_at',a.lease_deadline_at,'payload_revision',a.payload_revision,'updated_at',a.updated_at) FROM task_assignments a WHERE a.id=?)))`, 200, url.origin, ctx, [asgId]);
   }
@@ -1009,7 +1190,19 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     const task = await getTask(env, identifier(match[1], 'tsk'));
     if (task.status !== 'done' || task.stage_approval_mode !== 'owner_gate') fail(409, 'invalid_state', 'Only a completed owner_gate stage can be stage-approved.');
     const note = optionalText(b.note, 'note', 4000) ?? '';
-    m.add('UPDATE task_handoffs SET stage_approved_by=?,stage_approved_at=?,delivered_at=COALESCE(delivered_at,?) WHERE from_task_id=? AND stage_approval_required=1 AND stage_approved_at IS NULL', p.id, m.timestamp, m.timestamp, task.id);
+    const pendingHandoffs = (await env.DB.prepare(`SELECT h.id,h.from_submission_id,h.to_task_id,t.active_assignment_id
+      FROM task_handoffs h JOIN tasks t ON t.id=h.to_task_id
+      WHERE h.from_task_id=? AND h.stage_approval_required=1 AND h.stage_approved_at IS NULL`).bind(task.id).all<{
+        id: string; from_submission_id: string; to_task_id: string; active_assignment_id: string | null;
+      }>()).results;
+    for (const h of pendingHandoffs) {
+      m.add('UPDATE task_handoffs SET stage_approved_by=?,stage_approved_at=?,delivered_at=COALESCE(delivered_at,?),to_assignment_id=COALESCE(?,to_assignment_id) WHERE id=?',
+        p.id, m.timestamp, m.timestamp, h.active_assignment_id, h.id);
+      if (h.active_assignment_id) {
+        m.add(`UPDATE task_assignments SET input_handoffs=json_insert(input_handoffs,'$[#]',?),updated_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM json_each(input_handoffs) WHERE value=?)`,
+          h.from_submission_id, m.timestamp, h.active_assignment_id, h.from_submission_id);
+      }
+    }
     m.event('progress', task, task.goal_id, note || 'stage handoff approved', { stage_approved: true });
     m.settle();
     return redactResponse(env, p, await m.commit(taskResult(task.id), 200, url.origin, ctx));
@@ -1028,7 +1221,6 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     }
     await taskAction(m, task, match[2], b);
     const response = await m.commit(taskResult(task.id), 200, url.origin, ctx);
-    if (match[2] === 'start' && !m.replayed) await claimTaskWake(env, task.assignee_id, task.id);
     return redactResponse(env, p, response);
   }
   match = /^\/approvals\/([^/]+)\/decision$/.exec(path);
@@ -1065,7 +1257,12 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     if (match[2] === 'verify') {
       // Read-only check right before executing the effect. Not stored.
       const reason = await effectBlock(approval, task, target, effect, nowMs, false);
-      return json({ valid: reason === null, reason, approval: approvalCard(approval, nowMs) });
+      if (reason) return json({ valid: false, reason, approval: approvalCard(approval, nowMs) });
+      const existingLease = await env.DB.prepare('SELECT * FROM approval_effect_leases WHERE approval_id=?').bind(approval.id).first<ApprovalEffectLease>();
+      if (existingLease) {
+        return json({ valid: false, reason: 'effect_lease_exists', effect_lease: existingLease, approval: approvalCard(approval, nowMs) });
+      }
+      return json({ valid: true, reason: null, approval: approvalCard(approval, nowMs) });
     }
     if (match[2] === 'start') {
       if (p.id !== task.assignee_id) {
@@ -1107,6 +1304,16 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
         fail(403, 'assignee_only', 'Only the assignee reports the effect result.');
       }
       version(task, b); attemptGuard(task, b);
+      const workroomMode = await isWorkroomRoom(env, task.room_id);
+      if (b.assignment_id !== undefined && b.assignment_id !== null) {
+        const asgId = str(b.assignment_id, 'assignment_id', 80);
+        if (task.active_assignment_id && asgId !== task.active_assignment_id) {
+          await recordStaleAttemptAudit(env, { taskId: task.id, roomId: task.room_id, actorId: p.id, command: 'effect', rejectedAssignmentId: asgId, reason: 'assignment_conflict', nowIso: m.timestamp });
+          fail(409, 'assignment_conflict', 'This execution authority is no longer active.');
+        }
+      } else if (workroomMode && task.active_assignment_id) {
+        fail(400, 'missing_execution_authority', 'Workroom effect reporting requires the current assignment_id.');
+      }
       const result = str(b.result, 'result', 20);
       if (!effectResults.has(result)) fail(400, 'invalid_field', 'result must be succeeded, failed or unknown.');
       const reason = await effectBlock(approval, task, target, effect, nowMs, true);
@@ -1114,6 +1321,19 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       if (approval.effect_status) fail(409, 'effect_already_reported', 'The effect result was already reported.');
       const detail = optionalText(b.detail, 'detail', 4000);
       const externalReceiptId = optionalText(b.external_receipt_id, 'external_receipt_id', 200) || null;
+      const lease = await env.DB.prepare('SELECT * FROM approval_effect_leases WHERE approval_id=?').bind(approval.id).first<ApprovalEffectLease>();
+      if (workroomMode || lease) {
+        if (!lease) fail(409, 'effect_lease_required', 'Acquire an effect start lease via POST /approvals/{id}/start before reporting effect results.');
+        if (lease.state !== 'started' || lease.holder_id !== p.id || lease.attempt !== task.attempt || (lease.assignment_id && task.active_assignment_id && lease.assignment_id !== task.active_assignment_id)) {
+          await recordStaleAttemptAudit(env, { taskId: task.id, roomId: task.room_id, actorId: p.id, command: 'effect', rejectedAttempt: task.attempt, rejectedAssignmentId: typeof b.assignment_id === 'string' ? b.assignment_id : null, reason: 'effect_lease_mismatch', nowIso: m.timestamp });
+          fail(409, 'effect_lease_mismatch', 'Effect lease holder, assignment, or state does not match.');
+        }
+        if (workroomMode && result === 'succeeded' && !externalReceiptId) {
+          fail(400, 'external_receipt_required', 'Reporting a succeeded workroom external effect requires external_receipt_id.');
+        }
+        m.guard("EXISTS(SELECT 1 FROM approval_effect_leases WHERE approval_id=? AND holder_id=? AND state='started' AND attempt=? AND (? IS NULL OR assignment_id IS NULL OR assignment_id=?))",
+          approval.id, p.id, task.attempt, task.active_assignment_id ?? null, task.active_assignment_id ?? null);
+      }
       m.guard("EXISTS(SELECT 1 FROM approvals WHERE id=? AND effect_status IS NULL AND superseded_by IS NULL AND status='approved')", approval.id);
       m.add('UPDATE approvals SET effect_status=?,effect_detail=?,effect_reported_at=?,effect_reported_by=? WHERE id=?', result, detail, m.timestamp, p.id, approval.id);
       m.add('UPDATE approval_effect_leases SET state=?,external_receipt_id=COALESCE(?,external_receipt_id),updated_at=? WHERE approval_id=?', result, externalReceiptId, m.timestamp, approval.id);
@@ -1445,11 +1665,19 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
     if (event.kind === 'submitted' && task?.status === 'in_review') {
       const submitSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;
       await send(submitSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
+      if (task.reviewer_id && task.reviewer_id !== owner.id) {
+        const wake = wakeForAssignment(env, ctx, origin, task.reviewer_id, task.id, submitSender);
+        if (ctx) ctx.waitUntil(wake); else await wake;
+      }
       if (task.reviewer_id === owner.id) title = '검토 요청';
     }
     if (event.kind === 'reviewer_changed' && task?.status === 'in_review' && event.data.notify_review && task.reviewer_id) {
       const reviewSender = event.actor_id === task.reviewer_id ? owner.id : event.actor_id;
       await send(reviewSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
+      if (task.reviewer_id !== owner.id) {
+        const wake = wakeForAssignment(env, ctx, origin, task.reviewer_id, task.id, reviewSender);
+        if (ctx) ctx.waitUntil(wake); else await wake;
+      }
       if (task.reviewer_id === owner.id) title = '검토 요청';
     }
     if (event.kind === 'stalled' && task && event.data.reason === 'no_fallback') {

@@ -189,20 +189,22 @@ async function availabilityCommand() {
 }
 async function taskCommand() {
   const string = {type: 'string'};
-  const guardOptions = {'expected-version': string, 'expected-attempt': string};
+  const guardOptions = {'expected-version': string, 'expected-attempt': string, 'assignment-id': string};
   const proxyOptions = {'on-behalf-of': string, 'source-message': string, ...guardOptions};
   const specs = {
     list: {count: 0, options: {status: string, assignee: string, goal: string}},
     show: {count: 1},
+    assignment: {count: 1},
     start: {count: 1, options: proxyOptions},
     report: {count: 2, options: proxyOptions},
     submit: {count: 2, options: {url: {...string, multiple: true}, ...proxyOptions}},
     fail: {count: 2, options: proxyOptions},
     block: {count: 1, options: {category: string, reason: string, detail: string, target: string, effect: string, 'expires-minutes': string, ...guardOptions}},
     'approval-verify': {count: 1, options: {target: string, effect: string}},
-    'approval-effect': {count: 1, options: {target: string, effect: string, result: string, detail: string, ...guardOptions}},
+    'approval-start': {count: 1, options: {target: string, effect: string, 'effect-id': string, ...guardOptions}},
+    'approval-effect': {count: 1, options: {target: string, effect: string, result: string, detail: string, 'external-receipt-id': string, ...guardOptions}},
     'approval-amend': {count: 1, options: {target: string, effect: string, reason: string, detail: string, 'expires-minutes': string, ...guardOptions}},
-    review: {count: 1, options: {approve: {type: 'boolean'}, note: string, changes: string, 'expected-evidence-hash': string, ...guardOptions}},
+    review: {count: 1, options: {approve: {type: 'boolean'}, note: string, changes: string, 'expected-evidence-hash': string, 'submission-id': string, ...guardOptions}},
     plan: {count: 2},
     create: {count: 0, options: {title: string, assignee: string, goal: string, description: string,
       reviewer: string, workspace: string, 'depends-on': {...string, multiple: true}}},
@@ -210,7 +212,7 @@ async function taskCommand() {
     reviewer: {count: 2, options: {note: string}}
   };
   const action = args[0];
-  if (!Object.hasOwn(specs, action)) throw new Error('Use tasks list|show|start|report|submit|fail|block|approval-verify|approval-effect|approval-amend|review|plan|create|reassign|reviewer. Run help for usage.');
+  if (!Object.hasOwn(specs, action)) throw new Error('Use tasks list|show|assignment|start|report|submit|fail|block|approval-verify|approval-start|approval-effect|approval-amend|review|plan|create|reassign|reviewer. Run help for usage.');
   const spec = specs[action];
   const {values, positionals} = parseArgs({args: args.slice(1), options: spec.options || {}, allowPositionals: true});
   if (positionals.length !== spec.count || positionals.some(value => !value.trim())) throw new Error(`Invalid arguments for tasks ${action}. Run help for usage.`);
@@ -223,7 +225,8 @@ async function taskCommand() {
   };
   const guardBody = {
     ...(values['expected-version'] !== undefined ? {expected_version: positiveInt(values['expected-version'], '--expected-version')} : {}),
-    ...(values['expected-attempt'] !== undefined ? {expected_attempt: positiveInt(values['expected-attempt'], '--expected-attempt')} : {})
+    ...(values['expected-attempt'] !== undefined ? {expected_attempt: positiveInt(values['expected-attempt'], '--expected-attempt')} : {}),
+    ...(values['assignment-id'] !== undefined ? {assignment_id: values['assignment-id']} : {})
   };
   const proxyBody = {
     ...(values['on-behalf-of'] !== undefined ? {on_behalf_of: values['on-behalf-of']} : {}),
@@ -247,6 +250,7 @@ async function taskCommand() {
       return request('/tasks' + (query.size ? '?' + query : ''));
     }
     case 'show': return request(path);
+    case 'assignment': return request(path + '/assignment');
     case 'start': return post(path + '/start', proxyBody);
     case 'report': return post(path + '/report', {text, ...proxyBody});
     case 'submit': return post(path + '/submit', {summary: text, ...(values.url ? {urls: values.url} : {}), ...proxyBody});
@@ -256,10 +260,11 @@ async function taskCommand() {
         throw new Error('Use tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT].');
       return post(path + '/block', {category: values.category, reason: values.reason, ...(values.detail !== undefined ? {detail: values.detail} : {}), ...approvalBinding(values), ...guardBody});
     case 'approval-verify': return post(`/approvals/${encodeURIComponent(id)}/verify`, approvalBinding(values));
+    case 'approval-start': return post(`/approvals/${encodeURIComponent(id)}/start`, {...approvalBinding(values), ...(values['effect-id'] !== undefined ? {effect_id: values['effect-id']} : {}), ...guardBody});
     case 'approval-amend': return post(`/approvals/${encodeURIComponent(id)}/amend`, {...approvalBinding(values), ...(values.reason !== undefined ? {reason: values.reason} : {}), ...(values.detail !== undefined ? {detail: values.detail} : {}), ...guardBody});
     case 'approval-effect':
-      if (!['succeeded', 'failed', 'unknown'].includes(values.result)) throw new Error('Use tasks approval-effect APPROVAL_ID --target TEXT --effect TEXT --result succeeded|failed|unknown [--detail TEXT].');
-      return post(`/approvals/${encodeURIComponent(id)}/effect`, {...approvalBinding(values), result: values.result, ...(values.detail !== undefined ? {detail: values.detail} : {}), ...guardBody});
+      if (!['succeeded', 'failed', 'unknown'].includes(values.result)) throw new Error('Use tasks approval-effect APPROVAL_ID --target TEXT --effect TEXT --result succeeded|failed|unknown [--external-receipt-id ID] [--detail TEXT].');
+      return post(`/approvals/${encodeURIComponent(id)}/effect`, {...approvalBinding(values), result: values.result, ...(values.detail !== undefined ? {detail: values.detail} : {}), ...(values['external-receipt-id'] !== undefined ? {external_receipt_id: values['external-receipt-id']} : {}), ...guardBody});
     case 'review': {
       const approve = values.approve === true, changes = values.changes !== undefined;
       if (approve === changes || changes && (!values.changes.trim() || values.note !== undefined))
@@ -267,6 +272,7 @@ async function taskCommand() {
       return post(path + '/review', {decision: approve ? 'approve' : 'changes',
         ...(changes ? {note: values.changes} : values.note !== undefined ? {note: values.note} : {}),
         ...(values['expected-evidence-hash'] !== undefined ? {expected_evidence_hash: values['expected-evidence-hash']} : {}),
+        ...(values['submission-id'] !== undefined ? {submission_id: values['submission-id']} : {}),
         ...guardBody});
     }
     case 'plan': {

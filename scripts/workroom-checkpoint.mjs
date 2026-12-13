@@ -39,7 +39,9 @@ export function reconcileWorkroomCheckpoint({ snapshot, principalId, localHints 
       skipped.push(item);
       continue;
     }
-    if (task.inspection_status === 'needs_inspection' || (task.approvals || []).some(a => a.effect_status === 'unknown' && !a.superseded_by)) {
+    if (task.inspection_status === 'needs_inspection'
+      || (task.approvals || []).some(a => a.effect_status === 'unknown' && !a.superseded_by)
+      || (task.effect_leases || []).some(l => l.state === 'started' || l.state === 'unknown')) {
       const item = { action: 'hold_inspection', task_id: task.id, reason: 'external_effect_unknown' };
       decisions.push(item);
       held.push(item);

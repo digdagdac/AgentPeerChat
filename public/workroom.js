@@ -185,6 +185,7 @@ export function deriveWorkroomState(task, pinnedReview) {
   }
   if (task.workroom_status === 'limit_paused') return { key: 'limit_paused', tone: 'purple', icon: '⊘', label: '한도 중단' };
   if (task.workroom_status === 'receipt_pending') return { key: 'receipt_pending', tone: 'sky', icon: '?', label: '수령 확인 대기' };
+  if (task.workroom_status === 'runner_ready') return { key: 'runner_ready', tone: 'ok', icon: '●', label: '실행기 준비됨' };
   if (task.workroom_status === 'wake_expired') {
     const maxExp = Math.max(0, ...(task.wake_counters || []).map(c => c.consecutive_expired_count || 0));
     return { key: 'wake_expired', tone: 'danger', icon: maxExp >= 2 ? '!' : '✕', label: maxExp >= 2 ? `연속 ${maxExp}회 만료` : '기상 만료 (1/2)', consecutiveExpired: maxExp };
@@ -240,12 +241,29 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   let selectedTaskId = null;
   let activeTab = 'chat'; // 'chat' | 'artifacts' | 'activity' | 'manage'
   let latestCursor = 0;
+  let latestSeqSeen = 0;
   let maxVersionSeen = 0;
   let loadSeq = 0;
   let pinnedReview = null; // { taskId, submissionId, attempt, version, evidenceHash }
   let conflictMessage = null;
   let showPlanForm = false;
-  const pendingKeys = new Map(); // actionKey -> { key, fingerprint }
+  const PENDING_KEY_STORAGE = 'agentpeerchat.workroom.pendingKeys';
+  const loadStoredKeys = () => {
+    try {
+      const raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(PENDING_KEY_STORAGE) : null;
+      return raw ? new Map(Object.entries(JSON.parse(raw))) : new Map();
+    } catch { return new Map(); }
+  };
+  const pendingKeys = loadStoredKeys(); // actionKey -> { key, fingerprint }
+  const persistKeys = () => {
+    try {
+      if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(PENDING_KEY_STORAGE, JSON.stringify(Object.fromEntries(pendingKeys)));
+    } catch {}
+  };
+  const planDrafts = new Map(); // threadId -> { text, stages: [...] }
+  const inspectDrafts = new Map(); // taskId -> { note, safe_to_retry }
+  const reviewDrafts = new Map(); // taskId -> { note }
+  const proxyDrafts = new Map(); // taskId -> { summary }
 
   const stableKey = (actionKey, payload) => {
     const fp = JSON.stringify(payload ?? {});
@@ -253,9 +271,10 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     if (existing && existing.fingerprint === fp) return existing.key;
     const key = `wr-${actionKey}-${crypto.randomUUID()}`;
     pendingKeys.set(actionKey, { key, fingerprint: fp });
+    persistKeys();
     return key;
   };
-  const clearKey = actionKey => pendingKeys.delete(actionKey);
+  const clearKey = actionKey => { pendingKeys.delete(actionKey); persistKeys(); };
   const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
 
   const mobileMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -331,11 +350,11 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     };
   }
 
-  async function mutate(actionKey, path, data, onSuccessMsg) {
+  async function mutate(actionKey, path, data, onSuccessMsg, method = 'POST') {
     if (isOffline()) { toast('오프라인 상태에서는 작업 상태를 변경할 수 없습니다.'); return null; }
     try {
       const key = stableKey(actionKey, data);
-      const res = await api(path, { method: 'POST', data, key });
+      const res = await api(path, { method, data, key });
       clearKey(actionKey);
       conflictMessage = null;
       if (onSuccessMsg) toast(onSuccessMsg);
@@ -407,11 +426,18 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     refs.artifactsPane.replaceChildren();
     const tasks = snapshot?.tasks || [];
     const items = [];
+    const approvalReceipts = [];
     for (const task of tasks) {
       for (const sub of task.submissions || []) items.push({ task, sub });
+      for (const apr of task.approvals || []) {
+        if (apr.status === 'approved' || apr.effect_status) {
+          const lease = (task.effect_leases || []).find(l => l.approval_id === apr.id) || null;
+          approvalReceipts.push({ task, apr, lease });
+        }
+      }
     }
-    if (!items.length) {
-      refs.artifactsPane.append(el('div', 'wr-card', '아직 제출된 결과물이 없습니다.'));
+    if (!items.length && !approvalReceipts.length) {
+      refs.artifactsPane.append(el('div', 'wr-card', '아직 제출된 결과물이나 외부 실행 영수증이 없습니다.'));
       return;
     }
     for (const { task, sub } of items) {
@@ -433,6 +459,28 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       const tech = el('div', 'wr-tech');
       const det = document.createElement('details');
       det.append(el('summary', '', '상세 기록 보기'), el('pre', '', `submission_id=${sub.id}\nattempt=${sub.attempt}, task_version=${sub.task_version}\nevidence_hash=${sub.evidence_hash}${sub.recorded_by ? `\nrecorded_by=${sub.recorded_by}` : ''}`));
+      tech.append(det);
+      card.append(tech);
+      refs.artifactsPane.append(card);
+    }
+    for (const { task, apr, lease } of approvalReceipts) {
+      const effState = apr.effect_status || lease?.state || 'approved';
+      const tone = effState === 'succeeded' || effState === 'resolved_done' ? 'ok' : effState === 'unknown' || effState === 'started' ? 'danger' : 'brand';
+      const badge = effState === 'succeeded' ? '외부 실행 완료' : effState === 'unknown' ? '외부 결과 불명 · 확인 필요' : effState === 'started' ? '외부 실행 시작됨 · 보고 대기' : effState === 'failed' ? '외부 실행 실패' : '승인됨 · 실행대기';
+      const card = el('article', `wr-card ${tone}`);
+      const head = el('div', 'wr-panel-head');
+      head.append(el('h3', '', `외부 실행 영수증 · ${task.title}`), el('span', `wr-badge ${tone}`, badge));
+      card.append(head);
+      card.append(
+        el('span', 'wr-muted', `승인자: ${apr.decided_by ? nameOf(apr.decided_by) : '-'} · 대상: ${apr.target || apr.category}`),
+        el('p', '', apr.effect_detail || apr.reason || '외부 실행 승인 기록')
+      );
+      if (lease?.external_receipt_id) {
+        card.append(el('span', 'wr-evidence-chip', `외부 영수증: ${lease.external_receipt_id}`));
+      }
+      const tech = el('div', 'wr-tech');
+      const det = document.createElement('details');
+      det.append(el('summary', '', '승인·영수증 상세'), el('pre', '', `approval_id=${apr.id}\nstatus=${apr.status}, effect_status=${apr.effect_status ?? '-'}\nlease_state=${lease?.state ?? '-'}, holder=${lease?.holder_id ?? '-'}\nexternal_receipt_id=${lease?.external_receipt_id ?? '-'}\nrequest_hash=${apr.request_hash ?? '-'}`));
       tech.append(det);
       card.append(tech);
       refs.artifactsPane.append(card);
@@ -480,61 +528,138 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     }
   }
 
+  function getPlanDraft(agents) {
+    let draft = planDrafts.get(threadId);
+    if (!draft) {
+      const defaultRev = snapshot?.roles?.review?.principal_id || '';
+      draft = {
+        text: '',
+        stages: [
+          { title: '기획', assignee_id: agents[0]?.id || '', reviewer_id: defaultRev, depends_on: [], owner_gate: false },
+          { title: '', assignee_id: agents[1]?.id || agents[0]?.id || '', reviewer_id: defaultRev, depends_on: ['#1'], owner_gate: false }
+        ]
+      };
+      planDrafts.set(threadId, draft);
+    }
+    return draft;
+  }
+
   function renderPlanBuilder(container) {
     const members = (snapshot?.members || []).filter(m => m.active);
     const agents = members.filter(m => m.kind === 'agent');
     const isOwner = Boolean(snapshot?.viewer?.is_owner);
     const isLead = Boolean(snapshot?.viewer?.is_lead);
     const card = el('section', 'wr-card brand');
-    card.append(el('h3', '', '단일 작업방 일괄 계획 제출'), el('p', '', '목표와 필요한 단계·담당자·별도 검토자를 한 번에 제출합니다.'));
+    card.append(el('h3', '', '단일 작업방 일괄 계획 제출'), el('p', '', '목표와 필요한 순차·병렬 단계, 담당자, 별도 검토자를 한 번에 제출합니다.'));
     if (!isOwner && !isLead) {
       card.append(el('p', 'wr-muted', '소유자 또는 위임받은 방 팀장만 일괄 계획을 제출할 수 있습니다.'));
       container.append(card);
       return;
     }
+    const draft = getPlanDraft(agents);
     const form = document.createElement('form');
     form.className = 'wr-step-list';
     const goalField = el('label', 'wr-field', '목표 요약');
     const goalInput = document.createElement('input');
-    goalInput.required = true; goalInput.placeholder = '예: 파트너 행사 안내문 작성';
+    goalInput.required = true;
+    goalInput.placeholder = '예: 파트너 행사 안내문 작성';
+    goalInput.value = draft.text || '';
+    goalInput.addEventListener('input', () => { draft.text = goalInput.value; });
     goalField.append(goalInput);
+    form.append(goalField);
 
-    const s1Field = el('label', 'wr-field', '1단계 제목');
-    const s1Title = document.createElement('input');
-    s1Title.required = true; s1Title.value = '기획';
-    s1Field.append(s1Title);
+    draft.stages.forEach((stage, idx) => {
+      const stageCard = el('div', 'wr-card');
+      stageCard.dataset.stageIndex = String(idx);
+      const sHead = el('div', 'wr-panel-head');
+      sHead.append(el('strong', '', `${idx + 1}단계 (#${idx + 1})`));
+      if (idx >= 2) {
+        const delBtn = el('button', 'wr-btn', '삭제');
+        delBtn.type = 'button'; delBtn.style.minHeight = '32px'; delBtn.style.padding = '4px 8px';
+        delBtn.addEventListener('click', () => {
+          draft.stages.splice(idx, 1);
+          renderPanel();
+        });
+        sHead.append(delBtn);
+      }
+      stageCard.append(sHead);
 
-    const a1Field = el('label', 'wr-field', '1단계 담당자');
-    const a1Sel = document.createElement('select');
-    for (const ag of agents) { const o = document.createElement('option'); o.value = ag.id; o.textContent = ag.name; a1Sel.append(o); }
-    a1Field.append(a1Sel);
+      const tField = el('label', 'wr-field', idx === 1 ? '2단계 제목 (선택, 비워두면 생략)' : `${idx + 1}단계 제목`);
+      const tInput = document.createElement('input');
+      tInput.required = idx === 0;
+      tInput.placeholder = idx === 1 ? '비워두면 1단계만 생성' : '예: 초안 작성';
+      tInput.value = stage.title || '';
+      tInput.addEventListener('input', () => { stage.title = tInput.value; });
+      tField.append(tInput);
 
-    const r1Field = el('label', 'wr-field', '별도 검토자 (선택)');
-    const r1Sel = document.createElement('select');
-    const noneOpt = document.createElement('option'); noneOpt.value = ''; noneOpt.textContent = '검토자 없음'; r1Sel.append(noneOpt);
-    for (const m of members) { const o = document.createElement('option'); o.value = m.id; o.textContent = m.name; r1Sel.append(o); }
-    if (snapshot?.roles?.review?.principal_id) r1Sel.value = snapshot.roles.review.principal_id;
-    r1Field.append(r1Sel);
+      const aField = el('label', 'wr-field', `${idx + 1}단계 담당자`);
+      const aSel = document.createElement('select');
+      for (const ag of agents) { const o = document.createElement('option'); o.value = ag.id; o.textContent = ag.name; aSel.append(o); }
+      if (stage.assignee_id && agents.some(a => a.id === stage.assignee_id)) aSel.value = stage.assignee_id;
+      else if (agents[0]) stage.assignee_id = aSel.value = agents[0].id;
+      aSel.addEventListener('change', () => { stage.assignee_id = aSel.value; });
+      aField.append(aSel);
 
-    const s2Field = el('label', 'wr-field', '2단계 제목 (선택, 1단계 자동 인계)');
-    const s2Title = document.createElement('input');
-    s2Title.placeholder = '비워두면 1단계만 생성';
-    s2Field.append(s2Title);
+      const rField = el('label', 'wr-field', '별도 검토자 (선택)');
+      const rSel = document.createElement('select');
+      const noneOpt = document.createElement('option'); noneOpt.value = ''; noneOpt.textContent = '검토자 없음'; rSel.append(noneOpt);
+      for (const m of members) { const o = document.createElement('option'); o.value = m.id; o.textContent = m.name; rSel.append(o); }
+      rSel.value = stage.reviewer_id || '';
+      rSel.addEventListener('change', () => { stage.reviewer_id = rSel.value; });
+      rField.append(rSel);
 
-    const a2Field = el('label', 'wr-field', '2단계 담당자');
-    const a2Sel = document.createElement('select');
-    for (const ag of agents) { const o = document.createElement('option'); o.value = ag.id; o.textContent = ag.name; a2Sel.append(o); }
-    if (agents.length > 1) a2Sel.value = agents[1].id;
-    a2Field.append(a2Sel);
+      stageCard.append(tField, aField, rField);
 
-    let gateCheck = null;
-    if (isOwner) {
-      const gateLabel = el('label', 'wr-check');
-      gateCheck = document.createElement('input'); gateCheck.type = 'checkbox';
-      gateLabel.append(gateCheck, el('span', '', '1단계 완료 후 선택적 내부 단계 승인 켜기 (A06)'));
-      form.append(goalField, s1Field, a1Field, r1Field, s2Field, a2Field, gateLabel);
-    } else {
-      form.append(goalField, s1Field, a1Field, r1Field, s2Field, a2Field);
+      if (idx > 0) {
+        const depWrap = el('div', 'wr-field');
+        depWrap.append(el('span', 'wr-muted', '선행 단계 (복수 선택 시 병렬 합류 · 미선택 시 병렬 시작)'));
+        const depRow = el('div', 'wr-actions');
+        for (let prev = 0; prev < idx; prev++) {
+          const refKey = `#${prev + 1}`;
+          const lbl = el('label', 'wr-check');
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = (stage.depends_on || []).includes(refKey);
+          cb.addEventListener('change', () => {
+            const set = new Set(stage.depends_on || []);
+            if (cb.checked) set.add(refKey); else set.delete(refKey);
+            stage.depends_on = [...set];
+          });
+          lbl.append(cb, el('span', '', `${refKey} ${draft.stages[prev].title || `${prev + 1}단계`}`));
+          depRow.append(lbl);
+        }
+        depWrap.append(depRow);
+        stageCard.append(depWrap);
+      }
+
+      if (isOwner) {
+        const gateLabel = el('label', 'wr-check');
+        const gateCheck = document.createElement('input');
+        gateCheck.type = 'checkbox';
+        gateCheck.checked = Boolean(stage.owner_gate);
+        gateCheck.addEventListener('change', () => { stage.owner_gate = gateCheck.checked; });
+        gateLabel.append(gateCheck, el('span', '', `${idx + 1}단계 완료 후 선택적 내부 단계 승인 켜기 (A06)`));
+        stageCard.append(gateLabel);
+      }
+      form.append(stageCard);
+    });
+
+    if (draft.stages.length < 20) {
+      const addStageBtn = el('button', 'wr-btn full', '+ 단계 추가 (순차·병렬 분기)');
+      addStageBtn.type = 'button';
+      addStageBtn.addEventListener('click', () => {
+        const nextIdx = draft.stages.length;
+        const defaultRev = snapshot?.roles?.review?.principal_id || '';
+        draft.stages.push({
+          title: `단계 ${nextIdx + 1}`,
+          assignee_id: agents[nextIdx % Math.max(1, agents.length)]?.id || '',
+          reviewer_id: defaultRev,
+          depends_on: [`#${nextIdx}`],
+          owner_gate: false
+        });
+        renderPanel();
+      });
+      form.append(addStageBtn);
     }
 
     const submitBtn = el('button', 'wr-btn primary full', '방 계획 한 번에 제출');
@@ -543,20 +668,25 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
       const kindVal = isLead ? (snapshot.lead?.delegated_policy?.allowed_task_kinds?.[0] || 'build') : 'build';
-      const tasks = [{
-        ref: '#1', title: s1Title.value.trim(), kind: kindVal, assignee_id: a1Sel.value,
-        ...(r1Sel.value ? { reviewer_id: r1Sel.value } : { reviewer_id: null }),
-        ...(gateCheck?.checked ? { stage_approval_mode: 'owner_gate' } : {})
-      }];
-      if (s2Title.value.trim()) {
-        tasks.push({
-          ref: '#2', title: s2Title.value.trim(), kind: kindVal, assignee_id: a2Sel.value,
-          ...(r1Sel.value && r1Sel.value !== a2Sel.value ? { reviewer_id: r1Sel.value } : { reviewer_id: null }),
-          depends_on: ['#1']
-        });
-      }
-      const res = await mutate(`plan-${threadId}`, `/threads/${encodeURIComponent(threadId)}/plan`, { text: goalInput.value.trim(), tasks }, '방 일괄 계획을 제출했습니다.');
+      const activeStages = draft.stages.map((s, idx) => ({ ...s, origRef: `#${idx + 1}` })).filter(s => s.title.trim());
+      const refMap = new Map(activeStages.map((s, i) => [s.origRef, `#${i + 1}`]));
+      const tasks = activeStages.map((s, i) => {
+        const rev = s.reviewer_id && s.reviewer_id !== s.assignee_id ? s.reviewer_id : null;
+        const deps = (s.depends_on || []).map(d => refMap.get(d)).filter(Boolean);
+        return {
+          ref: `#${i + 1}`,
+          title: s.title.trim(),
+          kind: kindVal,
+          assignee_id: s.assignee_id,
+          reviewer_id: rev,
+          ...(deps.length ? { depends_on: deps } : {}),
+          ...(isOwner && s.owner_gate ? { stage_approval_mode: 'owner_gate' } : {})
+        };
+      });
+      if (!tasks.length) { toast('최소 1개 단계 제목을 입력하세요.'); return; }
+      const res = await mutate(`plan-${threadId}`, `/threads/${encodeURIComponent(threadId)}/plan`, { text: draft.text.trim(), tasks }, '방 일괄 계획을 제출했습니다.');
       if (res?.tasks?.[0]) {
+        planDrafts.delete(threadId);
         selectedTaskId = res.tasks[0].id;
         showPlanForm = false;
         render();
@@ -638,8 +768,23 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         recheck.type = 'button'; recheck.disabled = offline;
         recheck.addEventListener('click', () => void load(threadId, threadKind, { force: true }));
         actions.append(recheck);
+        const latestWake = (selected.wake_links || [])[0];
+        if (isOwner && latestWake?.wake_request_id) {
+          const cancelWake = el('button', 'wr-btn danger', '미확인 예약 취소');
+          cancelWake.type = 'button'; cancelWake.disabled = offline;
+          cancelWake.addEventListener('click', () => void mutate(`wake-cancel-${latestWake.wake_request_id}-${selected.id}`, `/wake-requests/${encodeURIComponent(latestWake.wake_request_id)}/cancel`, { task_id: selected.id }, '미확인 기상 예약을 취소했습니다.'));
+          actions.append(cancelWake);
+        }
+      } else if (st.key === 'runner_ready') {
+        card.append(el('p', '', '실행기가 깨어나 작업을 수령할 준비가 되었습니다. 수령 후 진행 상태가 자동으로 반영됩니다.'));
       } else if (st.key === 'limit_paused') {
-        card.append(el('p', '', `공급자 한도(${localizeAvailabilityReason(selected.assignee_availability?.reason)})로 중단되었습니다. 기상 만료 횟수에 포함되지 않으며 자동 재배정하지 않습니다.`));
+        card.append(el('p', '', `공급자 한도(${localizeAvailabilityReason(selected.assignee_availability?.reason)})로 중단되었습니다. 기존 실행권은 폐기되었으며 기상 만료 횟수에 포함되지 않고 자동 재배정하지 않습니다.`));
+        if (isOwner) {
+          const recoverBtn = el('button', 'wr-btn ok full', '사용 가능으로 복구');
+          recoverBtn.type = 'button'; recoverBtn.disabled = offline;
+          recoverBtn.addEventListener('click', () => void mutate(`avail-recover-${selected.assignee_id}`, `/agent-availability/${encodeURIComponent(selected.assignee_id)}`, { state: 'available', reason: '소유자 한도 복구' }, '담당자 가용 상태를 사용 가능으로 복구했습니다.', 'PUT'));
+          actions.append(recoverBtn);
+        }
         if (selected.assignee_availability?.reason) {
           const tech = el('div', 'wr-tech');
           const det = document.createElement('details');
@@ -664,25 +809,36 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
           }
         }
       } else if (st.key === 'needs_inspection') {
-        card.append(el('p', '', '외부 실행 결과가 불명확해 자동 재시도를 중단했습니다. 같은 방의 다른 독립 작업은 막히지 않고 계속 진행됩니다.'));
+        card.append(el('p', '', '외부 실행 결과가 불명확하거나 시작 후 보고가 중단되어 자동 재시도를 격리했습니다. 같은 방의 다른 독립 작업은 막히지 않고 계속 진행됩니다.'));
+        const activeLease = (selected.effect_leases || []).find(l => l.state === 'started' || l.state === 'unknown');
+        if (activeLease) {
+          card.append(el('span', 'wr-badge danger', `체크포인트 격리 · 보유자: ${nameOf(activeLease.holder_id)} (${activeLease.state === 'started' ? '시작 후 단절' : '결과 불명'})`));
+        }
         if (isOwner) {
+          const draft = inspectDrafts.get(selected.id) || { note: '', safe_to_retry: false };
+          inspectDrafts.set(selected.id, draft);
           const noteField = el('label', 'wr-field', '확인 근거 메모 (필수)');
           const noteInput = document.createElement('textarea'); noteInput.placeholder = '외부 시스템 확인 근거를 입력하세요.';
+          noteInput.value = draft.note;
+          noteInput.addEventListener('input', () => { draft.note = noteInput.value; });
           noteField.append(noteInput);
           const safeCheckLabel = el('label', 'wr-check');
           const safeCheck = document.createElement('input'); safeCheck.type = 'checkbox';
+          safeCheck.checked = draft.safe_to_retry;
+          safeCheck.addEventListener('change', () => { draft.safe_to_retry = safeCheck.checked; });
           safeCheckLabel.append(safeCheck, el('span', '', '이전 효과가 미적용이거나 재실행 안전 확인됨 (새 시도용)'));
           card.append(noteField, safeCheckLabel);
           for (const [dec, label, cls] of [['confirm_done', '완료 확정', 'ok'], ['new_attempt', '새 시도', 'warn'], ['stop_close', '중단 마감', 'danger']]) {
             const b = el('button', `wr-btn ${cls}`, label);
             b.type = 'button'; b.disabled = offline;
-            b.addEventListener('click', () => {
+            b.addEventListener('click', async () => {
               const note = noteInput.value.trim();
               if (!note) { toast('확인 근거 메모를 입력하세요.'); return; }
               if (dec === 'new_attempt' && !safeCheck.checked) { toast('새 시도는 안전 확인 체크가 필요합니다.'); return; }
-              void mutate(`inspect-${selected.id}-${dec}`, `/tasks/${encodeURIComponent(selected.id)}/inspection/resolve`, {
+              const res = await mutate(`inspect-${selected.id}-${dec}`, `/tasks/${encodeURIComponent(selected.id)}/inspection/resolve`, {
                 decision: dec, note, safe_to_retry: dec === 'new_attempt' ? true : undefined, expected_version: selected.version, expected_attempt: selected.attempt
               }, `외부 실행 점검을 처리했습니다(${label}).`);
+              if (res) inspectDrafts.delete(selected.id);
             });
             actions.append(b);
           }
@@ -713,26 +869,31 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
           card.append(el('p', '', `고정 검토 대상: v${selected.attempt} (${activeSub?.summary || selected.result_summary || ''})`));
           if (isReviewer) {
             card.append(el('span', 'wr-badge purple', '🔒 읽기 전용 검토자 (판정만 허용)'));
+            const rDraft = reviewDrafts.get(selected.id) || { note: '' };
+            reviewDrafts.set(selected.id, rDraft);
             const noteField = el('label', 'wr-field', '검토 의견 (반려 시 필수)');
             const noteInput = document.createElement('input'); noteInput.placeholder = '예: 운영 시간 근거 보강 필요';
+            noteInput.value = rDraft.note;
+            noteInput.addEventListener('input', () => { rDraft.note = noteInput.value; });
             noteField.append(noteInput);
             card.append(noteField);
             const appBtn = el('button', 'wr-btn ok', '통과 승인');
             const chgBtn = el('button', 'wr-btn warn', '보완 요청 (반려)');
             appBtn.type = 'button'; chgBtn.type = 'button'; appBtn.disabled = offline; chgBtn.disabled = offline;
-            const sendReview = decision => {
+            const sendReview = async decision => {
               const note = noteInput.value.trim();
               if (decision === 'changes' && !note) { toast('반려 사유를 입력하세요.'); return; }
-              void mutate(`rev-${selected.id}-${pinnedReview?.submissionId || selected.version}-${decision}`, `/tasks/${encodeURIComponent(selected.id)}/review`, {
+              const res = await mutate(`rev-${selected.id}-${pinnedReview?.submissionId || selected.version}-${decision}`, `/tasks/${encodeURIComponent(selected.id)}/review`, {
                 decision, note,
                 expected_attempt: pinnedReview?.attempt ?? selected.attempt,
                 expected_version: pinnedReview?.version ?? selected.version,
                 ...(pinnedReview?.submissionId ? { submission_id: pinnedReview.submissionId } : {}),
                 ...(pinnedReview?.evidenceHash ? { expected_evidence_hash: pinnedReview.evidenceHash } : {})
               }, decision === 'approve' ? '검토를 통과시켰습니다.' : '보완을 요청했습니다.');
+              if (res) { reviewDrafts.delete(selected.id); pinnedReview = null; }
             };
-            appBtn.addEventListener('click', () => sendReview('approve'));
-            chgBtn.addEventListener('click', () => sendReview('changes'));
+            appBtn.addEventListener('click', () => void sendReview('approve'));
+            chgBtn.addEventListener('click', () => void sendReview('changes'));
             actions.append(appBtn, chgBtn);
           } else {
             card.append(el('span', 'wr-muted', `검토자(${nameOf(selected.reviewer_id)})의 판정을 기다리고 있습니다.`));
@@ -752,13 +913,23 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         card.append(el('p', '', selected.description || '선택한 단계의 서버 확정 상태입니다.'));
       }
 
+      // Checkpoint recovery & confirmed incoming handoff summary
+      if (selected.handoffs?.length) {
+        const confirmedCount = selected.handoffs.filter(h => !h.stage_approval_required || h.stage_approved_at).length;
+        card.append(el('span', 'wr-badge ok', `체크포인트 인계 근거 ${confirmedCount}/${selected.handoffs.length}건 확인됨`));
+      }
+
       // A18: Unlinked proxy manual submission (owner-only; locked for Lead/members)
       if (isProxyTarget && ['assigned', 'in_progress'].includes(selected.status)) {
         const proxyBox = el('div', 'wr-card purple');
         proxyBox.append(el('h3', '', '비연동 수동 답변 등록 (소유자 전용)'));
         if (isOwner) {
+          const pDraft = proxyDrafts.get(selected.id) || { summary: '' };
+          proxyDrafts.set(selected.id, pDraft);
           const sumField = el('label', 'wr-field', '수동 결과 요약');
           const sumInput = document.createElement('textarea'); sumInput.placeholder = '비연동 에이전트의 회신 내용을 입력하세요.';
+          sumInput.value = pDraft.summary;
+          sumInput.addEventListener('input', () => { pDraft.summary = sumInput.value; });
           sumField.append(sumInput);
           const regBtn = el('button', 'wr-btn primary full', '소유자 대리 등록 (실제 등록자 기록)');
           regBtn.type = 'button'; regBtn.disabled = offline;
@@ -769,7 +940,8 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
               const started = await mutate(`proxy-start-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/start`, { on_behalf_of: selected.assignee_id });
               if (!started) return;
             }
-            await mutate(`proxy-sub-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/submit`, { summary, on_behalf_of: selected.assignee_id }, '소유자 대리 등록을 저장했습니다(실제 등록자: 소유자).');
+            const res = await mutate(`proxy-sub-${selected.id}`, `/tasks/${encodeURIComponent(selected.id)}/submit`, { summary, on_behalf_of: selected.assignee_id }, '소유자 대리 등록을 저장했습니다(실제 등록자: 소유자).');
+            if (res) proxyDrafts.delete(selected.id);
           });
           proxyBox.append(sumField, regBtn);
         } else {
@@ -897,6 +1069,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       conflictMessage = null;
       showPlanForm = false;
       latestCursor = 0;
+      latestSeqSeen = 0;
       maxVersionSeen = 0;
       activeTab = 'chat';
     } else if (kind) {
@@ -908,16 +1081,54 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     }
     const seq = ++loadSeq;
     try {
-      const data = await api(`/threads/${encodeURIComponent(id)}/workroom`);
+      const incremental = Boolean(snapshot && !opts.full && latestCursor > 0);
+      const query = incremental ? `?after=${encodeURIComponent(String(latestCursor))}` : '';
+      let data = await api(`/threads/${encodeURIComponent(id)}/workroom${query}`);
       if (seq !== loadSeq || id !== threadId) return;
+
+      // Drain remaining tasks pages (>200 tasks) without silent truncation.
+      let allTasks = [...(data.tasks || [])];
+      let tasksMore = Boolean(data.tasks_has_more);
+      let taskCursor = data.tasks_next_cursor || 0;
+      let pageGuard = 0;
+      while (tasksMore && taskCursor > 0 && pageGuard < 10) {
+        pageGuard++;
+        const nextPage = await api(`/threads/${encodeURIComponent(id)}/workroom?task_after=${encodeURIComponent(String(taskCursor))}&after=${encodeURIComponent(String(data.activity_cursor || 0))}`);
+        if (seq !== loadSeq || id !== threadId) return;
+        const byId = new Map(allTasks.map(t => [t.id, t]));
+        for (const t of nextPage.tasks || []) byId.set(t.id, t);
+        allTasks = [...byId.values()];
+        tasksMore = Boolean(nextPage.tasks_has_more);
+        taskCursor = nextPage.tasks_next_cursor || 0;
+      }
+
+      // Merge incremental activity & drain remaining activity pages (>200 events) without loss.
+      const actMap = new Map((incremental && !data.full_snapshot ? (snapshot?.activity || []) : []).map(e => [e.seq, e]));
+      for (const e of data.activity || []) actMap.set(e.seq, e);
+      let actMore = Boolean(data.activity_has_more);
+      let actCursor = data.activity_cursor || 0;
+      let actGuard = 0;
+      while (actMore && actCursor > 0 && actGuard < 20) {
+        actGuard++;
+        const nextAct = await api(`/threads/${encodeURIComponent(id)}/workroom?after=${encodeURIComponent(String(actCursor))}`);
+        if (seq !== loadSeq || id !== threadId) return;
+        for (const e of nextAct.activity || []) actMap.set(e.seq, e);
+        actMore = Boolean(nextAct.activity_has_more);
+        actCursor = nextAct.activity_cursor || actCursor;
+        data = { ...nextAct, tasks: allTasks };
+      }
+
+      const mergedActivity = [...actMap.values()].sort((a, b) => a.seq - b.seq);
+      const nextMaxVer = Math.max(0, ...allTasks.map(t => t.version || 0));
+      const nextLatestSeq = Math.max(data.latest_activity_seq ?? 0, actCursor);
       // Monotonic freshness guard: never regress UI state to an older cursor/version receipt.
-      const nextMaxVer = Math.max(0, ...(data.tasks || []).map(t => t.version || 0));
-      if (!opts.force && data.activity_cursor < latestCursor && nextMaxVer < maxVersionSeen) return;
-      latestCursor = Math.max(latestCursor, data.activity_cursor || 0);
+      if (!opts.force && !data.full_snapshot && nextLatestSeq < latestSeqSeen && nextMaxVer < maxVersionSeen) return;
+      latestCursor = Math.max(latestCursor, actCursor);
+      latestSeqSeen = Math.max(latestSeqSeen, nextLatestSeq);
       maxVersionSeen = Math.max(maxVersionSeen, nextMaxVer);
-      snapshot = data;
-      if (!selectedTaskId || !(data.tasks || []).some(t => t.id === selectedTaskId)) {
-        const active = (data.tasks || []).find(t => !['done', 'cancelled'].includes(t.status)) || (data.tasks || [])[0];
+      snapshot = { ...data, tasks: allTasks, activity: mergedActivity, activity_cursor: latestCursor };
+      if (!selectedTaskId || !allTasks.some(t => t.id === selectedTaskId)) {
+        const active = allTasks.find(t => !['done', 'cancelled'].includes(t.status)) || allTasks[0];
         selectedTaskId = active?.id || null;
         if (active && (!pinnedReview || pinnedReview.taskId !== active.id)) pinReviewFor(active);
       }

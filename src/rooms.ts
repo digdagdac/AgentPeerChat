@@ -126,16 +126,23 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
   if (kind === 'workroom') {
     if (method !== 'GET') fail(405, 'method_not_allowed', 'Use GET.');
     const threadFull = (await env.DB.prepare('SELECT id,title,kind,workroom_mode FROM threads WHERE id=?').bind(threadId).first<{ id: string; title: string; kind: string; workroom_mode: number }>())!;
+    const taskAfterParam = url.searchParams.get('task_after');
+    const parsedTaskAfter = taskAfterParam !== null && /^\d+$/.test(taskAfterParam) ? Number(taskAfterParam) : 0;
+    const taskLimit = 200;
     const [currentLead, roomRoles, goalRow, taskRowsRes, availRes, settingsRow, roomMembersRes] = await Promise.all([
       lead(env, threadId),
       roles(env, threadId),
       env.DB.prepare('SELECT * FROM goals WHERE room_id=? ORDER BY created_at DESC, id DESC LIMIT 1').bind(threadId).first<Goal>(),
-      env.DB.prepare('SELECT * FROM tasks WHERE room_id=? ORDER BY seq ASC LIMIT 200').bind(threadId).all<TaskRow>(),
+      env.DB.prepare(`SELECT * FROM tasks WHERE room_id=?${parsedTaskAfter > 0 ? ' AND seq>?' : ''} ORDER BY seq ASC LIMIT ?`)
+        .bind(threadId, ...(parsedTaskAfter > 0 ? [parsedTaskAfter] : []), taskLimit + 1).all<TaskRow>(),
       env.DB.prepare('SELECT principal_id,state,until,reason,set_by,updated_at FROM agent_availability').all<AvailabilityEntry>(),
       env.DB.prepare('SELECT proxy_agents FROM task_settings WHERE id=1').first<{ proxy_agents: string }>(),
       env.DB.prepare('SELECT p.id,p.name,p.kind,p.avatar,p.active FROM thread_members tm JOIN principals p ON p.id=tm.principal_id WHERE tm.thread_id=? ORDER BY p.created_at,p.id').bind(threadId).all<{ id: string; name: string; kind: string; avatar: string | null; active: number }>()
     ]);
-    const rawTasks = await redactTaskSources(env, p, taskRowsRes.results.map(decodeTask));
+    const tasksHasMore = taskRowsRes.results.length > taskLimit;
+    const pageTaskRows = taskRowsRes.results.slice(0, taskLimit);
+    const tasksNextCursor = pageTaskRows.length ? pageTaskRows[pageTaskRows.length - 1].seq : parsedTaskAfter;
+    const rawTasks = await redactTaskSources(env, p, pageTaskRows.map(decodeTask));
     const taskIds = rawTasks.map(t => t.id);
     const inList = taskIds.map(() => '?').join(',');
     const [asgRes, subRes, aprRes, leaseRes, hndRes, wakeLinkRes, wakeCounterRes, auditRes] = taskIds.length
@@ -151,19 +158,20 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
         ])
       : [{ results: [] }, { results: [] }, { results: [] }, { results: [] }, { results: [] }, { results: [] }, { results: [] }, { results: [] }];
     const availByAgent = new Map(availRes.results.map(a => [a.principal_id, a]));
-    const latestSeqRow = taskIds.length
-      ? await env.DB.prepare(`SELECT COALESCE(MAX(seq),0) AS max_seq, COALESCE(MIN(seq),0) AS min_seq FROM task_events WHERE task_id IN (${inList})${goalRow ? ' OR goal_id=?' : ''}`).bind(...taskIds, ...(goalRow ? [goalRow.id] : [])).first<{ max_seq: number; min_seq: number }>()
-      : { max_seq: 0, min_seq: 0 };
+    const latestSeqRow = await env.DB.prepare(`SELECT COALESCE(MAX(seq),0) AS max_seq, COALESCE(MIN(seq),0) AS min_seq FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE room_id=?)${goalRow ? ' OR goal_id=?' : ''}`)
+      .bind(threadId, ...(goalRow ? [goalRow.id] : [])).first<{ max_seq: number; min_seq: number }>();
     const latestSeq = Number(latestSeqRow?.max_seq ?? 0);
     const minSeq = Number(latestSeqRow?.min_seq ?? 0);
     const afterParam = url.searchParams.get('after');
     const parsedAfter = afterParam !== null && /^\d+$/.test(afterParam) ? Number(afterParam) : null;
     const cursorExpired = afterParam === 'expired' || (parsedAfter !== null && parsedAfter > latestSeq) || (parsedAfter !== null && parsedAfter > 0 && minSeq > 0 && parsedAfter < minSeq - 1);
     const fullSnapshot = parsedAfter === null || parsedAfter === 0 || cursorExpired;
-    const activityRows = taskIds.length
-      ? (await env.DB.prepare(`SELECT * FROM task_events WHERE (task_id IN (${inList})${goalRow ? ' OR goal_id=?' : ''})${fullSnapshot ? '' : ' AND seq>?'} ORDER BY seq ASC LIMIT 200`)
-          .bind(...taskIds, ...(goalRow ? [goalRow.id] : []), ...(fullSnapshot ? [] : [parsedAfter!])).all<Omit<TaskEvent, 'data'> & { data: string }>()).results
-      : [];
+    const activityLimit = 200;
+    const rawActivityRows = (await env.DB.prepare(`SELECT * FROM task_events WHERE (task_id IN (SELECT id FROM tasks WHERE room_id=?)${goalRow ? ' OR goal_id=?' : ''})${fullSnapshot ? '' : ' AND seq>?'} ORDER BY seq ASC LIMIT ?`)
+      .bind(threadId, ...(goalRow ? [goalRow.id] : []), ...(fullSnapshot ? [] : [parsedAfter!]), activityLimit + 1).all<Omit<TaskEvent, 'data'> & { data: string }>()).results;
+    const activityHasMore = rawActivityRows.length > activityLimit;
+    const activityRows = rawActivityRows.slice(0, activityLimit);
+    const returnedCursor = activityRows.length ? activityRows[activityRows.length - 1].seq : (fullSnapshot ? latestSeq : parsedAfter!);
     const tasks = rawTasks.map((t: Task) => {
       const activeAsg = asgRes.results.find(a => a.id === t.active_assignment_id) ?? asgRes.results.find(a => a.task_id === t.id) ?? null;
       const subs = subRes.results.filter(s => s.task_id === t.id).map(decodeSubmission);
@@ -176,9 +184,12 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
       const effAvail = effectiveAvailabilityState(availEntry, nowMs);
       const latestWake = wakeLinks[0] ?? null;
       let workroomStatus: string = t.status;
-      if (t.inspection_status === 'needs_inspection' || aprs.some(a => a.effect_status === 'unknown' && !a.superseded_by)) workroomStatus = 'needs_inspection';
+      if (t.inspection_status === 'needs_inspection'
+        || aprs.some(a => a.effect_status === 'unknown' && !a.superseded_by)
+        || leases.some(l => l.state === 'started' || l.state === 'unknown')) workroomStatus = 'needs_inspection';
       else if (effAvail === 'limited' && ['assigned', 'in_progress'].includes(t.status)) workroomStatus = 'limit_paused';
       else if (latestWake && latestWake.wake_reason === 'dispatch_uncertain' && latestWake.state === 'waiting') workroomStatus = 'receipt_pending';
+      else if (latestWake && latestWake.state === 'ready' && t.status === 'assigned') workroomStatus = 'runner_ready';
       else if (latestWake && latestWake.state === 'expired' && t.status === 'assigned') workroomStatus = 'wake_expired';
       return {
         ...t,
@@ -204,7 +215,11 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
       parallel_progress: computeParallelProgress(rawTasks),
       stale_audits: auditRes.results,
       activity: activityRows.map(e => ({ ...e, data: JSON.parse(e.data || '{}') })),
-      activity_cursor: latestSeq,
+      activity_cursor: returnedCursor,
+      latest_activity_seq: latestSeq,
+      activity_has_more: activityHasMore,
+      tasks_has_more: tasksHasMore,
+      tasks_next_cursor: tasksNextCursor,
       full_snapshot: fullSnapshot,
       proxy_agents: JSON.parse(settingsRow?.proxy_agents || '[]') as string[],
       viewer: { id: p.id, kind: p.kind, is_owner: p.kind === 'owner', is_lead: currentLead?.principal_id === p.id }
@@ -252,10 +267,24 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
       summary: null, room_id: threadId, source_message_id: sourceId
     };
     let nextReset: string | null = null;
+    const guardedParticipants = new Set<string>();
+    const guardedKinds = new Set<string>();
+    for (const item of normalized) {
+      guardedParticipants.add(item.assignee_id);
+      if (item.reviewer_id) guardedParticipants.add(item.reviewer_id);
+      if (item.kind) guardedKinds.add(item.kind);
+    }
+    for (const pid of guardedParticipants) {
+      m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', threadId, pid);
+    }
     if (isLead) {
       nextReset = policy!.assignment_quota.resets_at;
       if (due(currentLead!, mutationNowMs)) m.add('UPDATE room_leads SET assignment_used=0,period_started_at=? WHERE thread_id=? AND period_started_at=?', m.timestamp, threadId, currentLead!.period_started_at);
+      m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', threadId, p.id);
       m.guard('EXISTS(SELECT 1 FROM room_leads WHERE thread_id=? AND principal_id=?)', threadId, p.id);
+      for (const tk of guardedKinds) {
+        m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=?)', threadId, p.id, tk);
+      }
       m.add('UPDATE room_leads SET assignment_used=assignment_used+? WHERE thread_id=? AND principal_id=?', normalized.length, threadId, p.id);
     }
     m.add(`INSERT INTO goals(${goalColumns.join(',')}) VALUES(${goalColumns.map(() => '?').join(',')})`, ...goalColumns.map(c => goal[c as keyof Goal] ?? null));
@@ -308,6 +337,8 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
   if (reviewerId && reviewerId === assigneeId) fail(400, 'reviewer_conflict', 'Review must be a different agent from Build.');
   const taskKind = b.kind == null ? null : str(b.kind, 'kind', 40);
   let nextReset: string | null = null;
+  m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', threadId, assigneeId);
+  if (reviewerId) m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', threadId, reviewerId);
   if (isLead) {
     const policy = delegatedPolicy(currentLead!, mutationNowMs);
     if (!taskKind || !policy.allowed_task_kinds.includes(taskKind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
@@ -315,6 +346,7 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
     // Charge the quota inside the same D1 batch as the insert. The named CHECK
     // (delegation_quota) aborts the whole batch when the quota is exhausted.
     if (due(currentLead!, mutationNowMs)) m.add('UPDATE room_leads SET assignment_used=0,period_started_at=? WHERE thread_id=? AND period_started_at=?', m.timestamp, threadId, currentLead!.period_started_at);
+    m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', threadId, p.id);
     m.guard("EXISTS(SELECT 1 FROM room_leads WHERE thread_id=? AND principal_id=? AND EXISTS(SELECT 1 FROM json_each(allowed_task_kinds) WHERE value=?))", threadId, p.id, taskKind);
     m.add('UPDATE room_leads SET assignment_used=assignment_used+1 WHERE thread_id=? AND principal_id=?', threadId, p.id);
   }
