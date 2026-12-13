@@ -53,6 +53,10 @@ export interface Task {
 export interface Approval {
   id: string; task_id: string; requester_id: string; category: ApprovalCategory; reason: string; detail: string | null;
   status: 'pending' | 'approved' | 'rejected'; decided_by: string | null; decided_at: string | null; note: string | null; created_at: string;
+  // Approval card binding (migration 0023). Null on legacy approvals.
+  attempt?: number | null; target?: string | null; effect?: string | null; expires_at?: string | null; request_hash?: string | null;
+  superseded_by?: string | null; effect_status?: 'succeeded' | 'failed' | 'unknown' | null; effect_detail?: string | null;
+  effect_reported_at?: string | null; effect_reported_by?: string | null;
 }
 export type TaskEventKind = 'created' | 'assigned' | 'started' | 'progress' | 'submitted' | 'review_approved' | 'changes_requested' | 'done' | 'failed' | 'blocked' | 'approved' | 'rejected' | 'cancelled' | 'paused' | 'resumed' | 'reassigned' | 'goal_created' | 'goal_planned' | 'goal_done' | 'goal_cancelled' | 'reviewer_changed' | 'stalled' | 'availability_changed';
 export interface TaskEvent {

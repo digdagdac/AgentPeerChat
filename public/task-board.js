@@ -320,6 +320,33 @@ export function goalStatusMeta(status) {
   return GOAL_STATUSES[status] ?? { label: status ?? '알 수 없음', tone: 'muted' };
 }
 
+// Approval card (item 70): decision state from the server's card_state, falling
+// back to status/expiry for older servers.
+export function approvalCardState(approval, now = Date.now()) {
+  const state = approval.card_state ?? (approval.superseded_by ? 'superseded'
+    : approval.status === 'pending' && approval.expires_at && Date.parse(approval.expires_at) <= now ? 'expired' : approval.status ?? 'pending');
+  const meta = { pending: ['승인 대기', 'amber'], approved: ['승인됨', 'green'], rejected: ['거절됨', 'red'],
+    expired: ['만료됨 · 요청자가 다시 요청해야 합니다', 'red'], superseded: ['변경된 요청으로 대체됨 · 새 카드에서 다시 결정', 'muted'] }[state] ?? [state, 'amber'];
+  return { state, label: meta[0], tone: meta[1] };
+}
+export function approvalEffectState(approval) {
+  const state = approval.effect_state ?? approval.effect_status ?? (approval.status === 'approved' && !approval.superseded_by ? 'not_reported' : null);
+  if (!state) return null;
+  const meta = { not_reported: ['아직 실행 보고 없음', 'muted'], succeeded: ['실행 성공', 'green'], failed: ['실행 실패', 'red'], unknown: ['실행 결과 확인 필요', 'amber'] }[state];
+  return meta ? { state, label: meta[0], tone: meta[1] } : null;
+}
+export function approvalBinding(approval, now = Date.now()) {
+  const rows = [];
+  if (approval.attempt != null) rows.push(['시도', `#${approval.attempt}`]);
+  if (approval.target) rows.push(['대상', approval.target]);
+  if (approval.effect) rows.push(['효과', approval.effect]);
+  if (approval.expires_at) {
+    const left = Math.round((Date.parse(approval.expires_at) - now) / 60000);
+    rows.push(['만료', left > 0 ? `${new Date(approval.expires_at).toLocaleString('ko-KR')} (${left}분 남음)` : `${new Date(approval.expires_at).toLocaleString('ko-KR')} (만료)`]);
+  }
+  return rows;
+}
+
 export function approvalCategoryMeta(category) {
   return APPROVAL_CATEGORIES[category] ?? { label: category ?? '확인 필요', tone: 'amber' };
 }
@@ -1658,7 +1685,24 @@ export function createTaskBoard({
       card.append(detail);
     }
 
-    if (approval.status === 'pending' && isOwner()) {
+    // Binding: what exactly is approved (attempt, target, effect, expiry).
+    const binding = approvalBinding(approval);
+    if (binding.length) {
+      const list = el('dl', 'tb-approval-binding');
+      for (const [label, value] of binding) {
+        const row = el('div');
+        const dd = el('dd', '', value); dd.dataset.userContent = '';
+        row.append(el('dt', '', label), dd);
+        list.append(row);
+      }
+      card.append(list);
+    }
+    const cardState = approvalCardState(approval);
+    if (cardState.label && (cardState.state === 'expired' || cardState.state === 'superseded')) {
+      card.append(el('p', `tb-approval-state tb-tone-${cardState.tone}`, cardState.label));
+    }
+
+    if (approval.status === 'pending' && cardState.state === 'pending' && isOwner()) {
       const controls = el('div', 'tb-approval-controls');
       const noteInput = el('input', 'tb-approval-note');
       noteInput.type = 'text';
@@ -1694,6 +1738,15 @@ export function createTaskBoard({
         foot.append(noteEl);
       }
       card.append(foot);
+    }
+    // The decision and the actual effect are separate results.
+    const effect = approvalEffectState(approval);
+    if (effect) {
+      const row = el('div', 'tb-approval-effect');
+      row.append(el('span', 'fine', '실제 실행 결과'), el('span', `tb-pill tb-tone-${effect.tone}`, effect.label));
+      if (approval.effect_reported_at) row.append(el('span', 'fine', formatTime(approval.effect_reported_at)));
+      if (approval.effect_detail) { const d = el('p', 'fine', approval.effect_detail); d.dataset.userContent = ''; row.append(d); }
+      card.append(row);
     }
     return card;
   }

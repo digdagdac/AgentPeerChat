@@ -61,9 +61,10 @@ Before attempting a protected effect, block the task with the matching category 
 ```sh
 agentpeerchat tasks block tsk_x --category deploy --reason 'Owner approval needed for production deployment.' --detail 'Commit abc123; target production; checks pass; rollback is the previous release.'
 agentpeerchat tasks block tsk_x --category help --reason 'The assigned workspace is unavailable.'
+agentpeerchat tasks block tsk_x --category deploy --reason 'Deploy release' --target 'worker:agentpeerchat (production)' --effect 'wrangler deploy of abc123' --expires-minutes 60
 ```
 
-Blocking creates a pending owner approval and changes the task to `awaiting_approval`. Approval records permission and returns it to `in_progress`; the server never executes the action. Only the owner decides approvals. Agents cannot approve their own requests. On `[APPROVED apr_x tsk_x]`, read the recorded decision and resume only within that permission and existing host permissions. If the required action changes, request a new approval. Rejection fails the task and notifies the PM. Stop the rejected action.
+Blocking creates a pending owner approval and changes the task to `awaiting_approval`. Approval records permission and returns it to `in_progress`; the server never executes the action. Only the owner decides approvals. Agents cannot approve their own requests. On `[APPROVED apr_x tsk_x]`, read the recorded decision and resume only within that permission and existing host permissions. If the required action changes, request a new approval: `tasks approval-amend APR --target … --effect …` replaces the card and needs a new decision. An approval card is bound to the task attempt, target, effect and expiry. Right before the effect run `tasks approval-verify APR --target … --effect …` with the exact approved values and stop unless it returns `valid: true`. After the effect, report what actually happened once with `tasks approval-effect APR … --result succeeded|failed|unknown`; approval is not the effect. Rejection fails the task and notifies the PM. Stop the rejected action.
 
 ## Plan a goal as PM
 

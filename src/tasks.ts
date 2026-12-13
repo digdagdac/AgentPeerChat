@@ -19,7 +19,35 @@ const decodeEvent = (e: EventRow): TaskEvent => ({ ...e, data: JSON.parse(e.data
 const decodeSettings = (s: SettingsRow): TaskSettings => ({ ...s, fallbacks: JSON.parse(s.fallbacks || '{}'), proxy_agents: JSON.parse(s.proxy_agents || '[]') });
 const taskColumns = ['id', 'seq', 'goal_id', 'creator_id', 'assignee_id', 'reviewer_id', 'role', 'title', 'description', 'workspace', 'status', 'prev_status', 'depends_on', 'attempt', 'version', 'result_summary', 'result_urls', 'last_report', 'created_at', 'updated_at', 'started_at', 'finished_at'];
 const goalColumns = ['id', 'owner_id', 'text', 'status', 'pm_id', 'thread_id', 'created_at', 'updated_at', 'summary'];
-const approvalColumns = ['id', 'task_id', 'requester_id', 'category', 'reason', 'detail', 'status', 'decided_by', 'decided_at', 'note', 'created_at'];
+const approvalColumns = ['id', 'task_id', 'requester_id', 'category', 'reason', 'detail', 'status', 'decided_by', 'decided_at', 'note', 'created_at',
+  'attempt', 'target', 'effect', 'expires_at', 'request_hash', 'superseded_by', 'effect_status', 'effect_detail', 'effect_reported_at', 'effect_reported_by'];
+const effectResults = new Set(['succeeded', 'failed', 'unknown']);
+// Approval cards (item 70 batch 3): an approval is bound to task, attempt, target,
+// effect and expiry. The decision (approve/reject) and the actual effect result
+// are separate fields; a changed request needs a new approval.
+async function approvalHash(taskId: string, attempt: number, category: string, target: string | null, effect: string | null) {
+  return hash(canonical({ task_id: taskId, attempt, category, target, effect }));
+}
+export function approvalCard(a: Approval, nowMs = Date.now()) {
+  const expired = !!a.expires_at && Date.parse(a.expires_at) <= nowMs;
+  const decision = a.superseded_by ? 'superseded' : a.status === 'pending' ? (expired ? 'expired' : 'pending') : a.status;
+  return { ...a, card_state: decision, effect_state: a.effect_status ?? (a.status === 'approved' && !a.superseded_by ? 'not_reported' : null) };
+}
+// Why an approved effect may not run (or be reported) now. null = allowed.
+async function effectBlock(a: Approval, task: Task, target: string | null, effect: string | null, nowMs: number, reporting: boolean) {
+  if (a.superseded_by) return 'superseded';
+  if (a.status !== 'approved') return a.status === 'pending' ? 'not_approved' : 'rejected';
+  if (a.request_hash == null) return reporting || task.status === 'in_progress' ? null : 'task_not_running';   // legacy approval
+  if (!reporting && a.expires_at && Date.parse(a.expires_at) <= nowMs) return 'expired';
+  if (a.attempt !== task.attempt) return 'attempt_changed';
+  if (await approvalHash(task.id, task.attempt, a.category, target, effect) !== a.request_hash) return 'request_changed';
+  if (!reporting && task.status !== 'in_progress') return 'task_not_running';
+  return null;
+}
+function expiry(value: unknown, timestamp: string) {
+  const minutes = value === undefined ? 1440 : integer(value, 'expires_in_minutes', 1, 10080);
+  return new Date(Date.parse(timestamp) + minutes * 60_000).toISOString();
+}
 const scheduleColumns = ['id', 'text', 'every_hours', 'next_run_at', 'enabled', 'created_at'];
 const sqlJSON = (columns: string[], alias: string, arrays: string[] = []) => `json_object(${columns.map(c => `'${c}',${arrays.includes(c) ? `json(${alias}.${c})` : `${alias}.${c}`}`).join(',')})`;
 const taskJSON = sqlJSON(taskColumns, 't', ['depends_on', 'result_urls']);
@@ -357,7 +385,10 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       if (!categories.has(category)) fail(400, 'invalid_category', 'Unknown approval category.');
       text = str(b.reason, 'reason', 4000);
       const approvalId = id('apr');
-      m.add("INSERT INTO approvals(id,task_id,requester_id,category,reason,detail,status,created_at) VALUES(?,?,?,?,?,?,'pending',?)", approvalId, task.id, m.p.id, category, text, optionalText(b.detail, 'detail', 4000), m.timestamp);
+      const target = optionalText(b.target, 'target', 500) || null, effect = optionalText(b.effect, 'effect', 2000) || null;
+      m.add("INSERT INTO approvals(id,task_id,requester_id,category,reason,detail,status,created_at,attempt,target,effect,expires_at,request_hash) VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?)",
+        approvalId, task.id, m.p.id, category, text, optionalText(b.detail, 'detail', 4000), m.timestamp,
+        task.attempt, target, effect, expiry(b.expires_in_minutes, m.timestamp), await approvalHash(task.id, task.attempt, category, target, effect));
       task.status = 'awaiting_approval'; data = { approval_id: approvalId, category }; event = 'blocked'; break;
     }
     case 'review': {
@@ -478,7 +509,7 @@ function validateProxyAgents(value: unknown, activeAgents: Set<string>): string[
 export async function taskRoutes(request: Request, env: Env, path: string, p: Principal, ctx?: ExecutionContext): Promise<Response | null> {
   if (!/^\/(?:goals|tasks|approvals|task-events|task-settings|goal-schedules|agent-availability)(?:\/|$)/.test(path)) return null;
   const url = new URL(request.url), method = request.method;
-  if (path.startsWith('/approvals') || path.startsWith('/task-events') || path.startsWith('/goal-schedules') || path === '/task-settings' && method !== 'GET') ownerOnly(p);
+  if (path.startsWith('/approvals') && !/^\/approvals\/[^/]+\/(amend|verify|effect)$/.test(path) || path.startsWith('/task-events') || path.startsWith('/goal-schedules') || path === '/task-settings' && method !== 'GET') ownerOnly(p);
   if (method === 'GET') {
     if (path === '/task-settings') return json(await settings(env));
     if (path === '/agent-availability') {
@@ -515,7 +546,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     if (match) {
       const task = await taskAccess(env, p, identifier(match[1], 'tsk'));
       const events = (await env.DB.prepare('SELECT * FROM task_events WHERE task_id=? ORDER BY seq').bind(task.id).all<EventRow>()).results.map(decodeEvent);
-      const approvals = (await env.DB.prepare('SELECT * FROM approvals WHERE task_id=? ORDER BY created_at,id').bind(task.id).all<Approval>()).results;
+      const approvals = (await env.DB.prepare('SELECT * FROM approvals WHERE task_id=? ORDER BY created_at,id').bind(task.id).all<Approval>()).results.map(a => approvalCard(a));
       return json({ task, events, approvals });
     }
     if (path === '/goals') {
@@ -568,7 +599,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     if (path === '/approvals') {
       const status = url.searchParams.get('status') ?? 'pending';
       if (!['pending', 'approved', 'rejected'].includes(status)) fail(400, 'invalid_status', 'Unknown approval status.');
-      return json({ items: (await env.DB.prepare('SELECT * FROM approvals WHERE status=? ORDER BY created_at,id LIMIT 200').bind(status).all<Approval>()).results });
+      return json({ items: (await env.DB.prepare('SELECT * FROM approvals WHERE status=? ORDER BY created_at,id LIMIT 200').bind(status).all<Approval>()).results.map(a => approvalCard(a)) });
     }
     if (path === '/task-events/unread') return json({ items: (await env.DB.prepare('SELECT * FROM task_events WHERE owner_read_at IS NULL ORDER BY seq LIMIT 100').all<EventRow>()).results.map(decodeEvent) });
     if (path === '/goal-schedules') return json({ items: (await env.DB.prepare('SELECT * FROM goal_schedules ORDER BY created_at,id LIMIT 200').all<GoalSchedule>()).results });
@@ -681,9 +712,12 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     if (!approval) fail(404, 'not_found', 'Approval not found.');
     if (approval.status !== 'pending') fail(409, 'invalid_state', 'Approval is already decided.');
     if (!['approve', 'reject'].includes(String(b.decision))) fail(400, 'invalid_decision', 'decision must be approve or reject.');
+    // An expired card cannot be approved: the requester must ask again (amend).
+    if (b.decision === 'approve' && approval.expires_at && Date.parse(approval.expires_at) <= Date.parse(m.timestamp)) fail(409, 'approval_expired', 'This approval request expired. Ask the requester to send it again.');
     const task = await getTask(env, approval.task_id), note = optionalText(b.note, 'note', 4000) ?? '';
     version(task, b); requireState(task, 'awaiting_approval');
-    m.guard("EXISTS(SELECT 1 FROM approvals WHERE id=? AND status='pending')", approvalId);
+    // The card shown must still be the request on the task: same attempt, not superseded, not expired.
+    m.guard("EXISTS(SELECT 1 FROM approvals WHERE id=? AND status='pending' AND superseded_by IS NULL AND (attempt IS NULL OR attempt=?) AND (? = 'reject' OR expires_at IS NULL OR expires_at > ?))", approvalId, task.attempt, String(b.decision), m.timestamp);
     const approved = b.decision === 'approve';
     m.add('UPDATE approvals SET status=?,decided_by=?,decided_at=?,note=? WHERE id=?', approved ? 'approved' : 'rejected', p.id, m.timestamp, note, approvalId);
     const oldVersion = task.version;
@@ -693,6 +727,54 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     if (!approved) m.event('failed', task, task.goal_id, task.result_summary!);
     m.settle();
     return m.commit(`json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id='${task.id}')),'approval',json((SELECT ${approvalJSON} FROM approvals a WHERE a.id='${approvalId}')))`, 200, url.origin, ctx);
+  }
+  match = /^\/approvals\/([^/]+)\/(amend|verify|effect)$/.exec(path);
+  if (match && method === 'POST') {
+    const approval = await env.DB.prepare('SELECT * FROM approvals WHERE id=?').bind(identifier(match[1], 'apr')).first<Approval>();
+    if (!approval) fail(404, 'not_found', 'Approval not found.');
+    const task = await getTask(env, approval.task_id), nowMs = Date.parse(m.timestamp);
+    if (p.kind !== 'owner' && p.id !== task.assignee_id && p.id !== approval.requester_id) fail(404, 'not_found', 'Approval not found.');
+    const target = optionalText(b.target, 'target', 500) || null, effect = optionalText(b.effect, 'effect', 2000) || null;
+    const cardResult = (approvalId: string) => `json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id='${task.id}')),'approval',json((SELECT ${approvalJSON} FROM approvals a WHERE a.id='${approvalId}')))`;
+    if (match[2] === 'verify') {
+      // Read-only check right before executing the effect. Not stored.
+      const reason = await effectBlock(approval, task, target, effect, nowMs, false);
+      return json({ valid: reason === null, reason, approval: approvalCard(approval, nowMs) });
+    }
+    if (match[2] === 'effect') {
+      if (p.id !== task.assignee_id) fail(403, 'assignee_only', 'Only the assignee reports the effect result.');
+      const result = str(b.result, 'result', 20);
+      if (!effectResults.has(result)) fail(400, 'invalid_field', 'result must be succeeded, failed or unknown.');
+      const reason = await effectBlock(approval, task, target, effect, nowMs, true);
+      if (reason) fail(409, 'approval_mismatch', `The reported effect does not match this approval (${reason}). Request a new approval.`);
+      if (approval.effect_status) fail(409, 'effect_already_reported', 'The effect result was already reported.');
+      const detail = optionalText(b.detail, 'detail', 4000);
+      m.guard("EXISTS(SELECT 1 FROM approvals WHERE id=? AND effect_status IS NULL AND superseded_by IS NULL AND status='approved')", approval.id);
+      m.add('UPDATE approvals SET effect_status=?,effect_detail=?,effect_reported_at=?,effect_reported_by=? WHERE id=?', result, detail, m.timestamp, p.id, approval.id);
+      m.event('progress', task, task.goal_id, `effect ${result}: ${approval.target ?? approval.category}${detail ? ` — ${detail}` : ''}`, { approval_id: approval.id, effect_status: result, push: true });
+      return m.commit(cardResult(approval.id), 200, url.origin, ctx);
+    }
+    // amend: the request changed, so it needs a new decision.
+    if (p.kind !== 'owner' && p.id !== task.assignee_id) fail(403, 'assignee_only', 'Only the assignee can change an approval request.');
+    if (approval.superseded_by) fail(409, 'invalid_state', 'This approval was already replaced.');
+    if (approval.effect_status) fail(409, 'invalid_state', 'The effect already ran; open a new approval with block instead.');
+    if (approval.status === 'rejected') fail(409, 'invalid_state', 'A rejected approval cannot be amended.');
+    requireState(task, 'awaiting_approval', 'in_progress');
+    const category = (b.category === undefined ? approval.category : str(b.category, 'category', 30)) as ApprovalCategory;
+    if (!categories.has(category)) fail(400, 'invalid_category', 'Unknown approval category.');
+    const reasonText = b.reason === undefined ? approval.reason : str(b.reason, 'reason', 4000);
+    const newId = id('apr');
+    m.guard('EXISTS(SELECT 1 FROM approvals WHERE id=? AND superseded_by IS NULL AND effect_status IS NULL AND status=?)', approval.id, approval.status);
+    if (approval.status === 'pending') m.add("UPDATE approvals SET status='rejected',decided_at=?,note='superseded by a changed request',superseded_by=? WHERE id=?", m.timestamp, newId, approval.id);
+    else m.add('UPDATE approvals SET superseded_by=? WHERE id=?', newId, approval.id);
+    m.add("INSERT INTO approvals(id,task_id,requester_id,category,reason,detail,status,created_at,attempt,target,effect,expires_at,request_hash) VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?)",
+      newId, task.id, p.id, category, reasonText, b.detail === undefined ? approval.detail : optionalText(b.detail, 'detail', 4000), m.timestamp,
+      task.attempt, target, effect, expiry(b.expires_in_minutes, m.timestamp), await approvalHash(task.id, task.attempt, category, target, effect));
+    const oldVersion = task.version;
+    task.status = 'awaiting_approval'; task.updated_at = m.timestamp;
+    m.updateTask(task, oldVersion);
+    m.event('blocked', task, task.goal_id, reasonText, { approval_id: newId, category, supersedes: approval.id });
+    return m.commit(cardResult(newId), 200, url.origin, ctx);
   }
   if (path === '/task-events/read' && method === 'POST') {
     m.add('UPDATE task_events SET owner_read_at=COALESCE(owner_read_at,?) WHERE seq<=?', m.timestamp, integer(b.up_to_seq, 'up_to_seq'));
