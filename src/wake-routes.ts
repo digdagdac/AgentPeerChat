@@ -1,6 +1,6 @@
-import type { Env, Principal } from './types';
+﻿import type { Env, Principal } from './types';
 import { body, fail, owner } from './security';
-import { privateWebhookTarget } from './wake-webhook';
+import { privateWebhookTarget, invalidWebhookMessage } from './wake-webhook';
 
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 const unsupported = { supported: false, configured: false, source: null, wake_webhook: null, verification: null };
@@ -31,7 +31,7 @@ export async function wakeRoutes(request: Request, env: Env, path: string, p: Pr
       fail(400, 'https_required', 'Use HTTPS to save private webhook credentials.');
     const value = await body(request);
     try { input = privateWebhookTarget(value); }
-    catch { fail(400, 'invalid_webhook', 'Use the Grok Bot Routine POST URL and sender key from its desktop panel.'); }
+    catch { fail(400, 'invalid_webhook', invalidWebhookMessage); }
   }
   const headers: Record<string, string> = { 'X-Agent': agent.id };
   if (action === 'test') {

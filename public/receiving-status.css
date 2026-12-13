@@ -153,3 +153,20 @@
 .wake-feedback{border:1px solid #659c7d40;background:#4d9a7410;color:#a6d1bb}
 @media(max-width:640px){.wake-card{padding:21px 17px}.wake-header{gap:12px;align-items:flex-start}.wake-private-badge{font-size:10px;padding:5px 8px}.wake-header h2{font-size:21px}.wake-intro{font-size:13px;margin-bottom:22px}.wake-form,.wake-observations{grid-template-columns:minmax(0,1fr)}.wake-form{gap:16px}.wake-card-heading h3{font-size:16px}.wake-actions{gap:8px}.wake-actions button{flex-grow:1}.wake-evidence p{flex-direction:column;gap:3px}.wake-evidence time{text-align:left}.wake-saved{padding:15px}}
 .wake-setup :is(button,input){scroll-margin-block:calc(var(--topbar-height) + 16px) 20px}
+.wake-adapter-form{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;margin:6px 0 18px}
+.wake-adapter-form select{display:block;margin:10px 0 0;width:100%;background:var(--base);border-radius:8px;font-size:13px}
+.wake-adapter-form>.wake-actions{grid-column:1/-1}
+.wake-request-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.wake-request{padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--base)}
+.wake-request.is-closed{opacity:.78}
+.wake-stepper{list-style:none;margin:0 0 10px;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;counter-reset:wake}
+.wake-stepper li{font-size:11px;color:var(--muted);padding-top:8px;border-top:3px solid var(--line)}
+.wake-stepper li.done{color:#a6d1bb;border-top-color:#4d9a74}
+.wake-stepper li.current{color:var(--ink);font-weight:600;border-top-color:#8d98ff}
+.wake-request[data-state=expired] .wake-stepper li.current,.wake-request[data-state=manual_wake_needed] .wake-stepper li.current{border-top-color:#c0904a}
+.wake-request-meta{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;font-size:12px;line-height:1.6;color:#d0d3dc}
+.wake-request-meta code{font-size:11px;color:var(--muted)}
+.wake-outcome{color:#e2b878}
+.wake-notice-failed{color:#e59a8f}
+.wake-request-meta button{font-size:11px;padding:6px 10px;min-height:30px}
+@media (max-width:720px){.wake-adapter-form{grid-template-columns:1fr}.wake-stepper{grid-template-columns:repeat(2,minmax(0,1fr))}}

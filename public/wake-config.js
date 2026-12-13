@@ -1,4 +1,5 @@
 import { createChatSync } from './chat-sync.js';
+import { createWakeRequestsCard } from './wake-requests.js';
 
 export function privateWakeTransport(url) {
   try { const parsed = new URL(url); return parsed.protocol === 'https:' || parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname); } catch { return false; }
@@ -17,7 +18,7 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
   const button = (key, className, action) => { const n = text('button', className, key); n.type = 'button'; n.addEventListener('click', action); return n; };
   const path = () => '/agents/' + encodeURIComponent(agent.id) + '/wake';
   const clearSecrets = () => { if (nodes.url) nodes.url.value = ''; if (nodes.token) nodes.token.value = ''; };
-  function close() { generation++; clearSecrets(); sync.stop(); agent = null; data = null; testKey = null; busy = false; nodes = {}; translations = []; root.replaceChildren(); root.hidden = true; }
+  function close() { generation++; clearSecrets(); sync.stop(); nodes.wakeRequests?.stop(); agent = null; data = null; testKey = null; busy = false; nodes = {}; translations = []; root.replaceChildren(); root.hidden = true; }
   function formField(key, name, maxLength) {
     const label = el('label', 'wake-field', t(key)), input = el('input');
     input.type = 'password'; input.name = name; input.id = 'wake-' + name; input.required = true; input.maxLength = maxLength;
@@ -75,7 +76,8 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     nodes.open = button('Open test conversation', 'secondary', () => { const thread = data?.verification?.thread_id; if (thread) void openConversation({ ...agent, oldest_pending: { thread_id: thread } }); });
     const verifyActions = el('div', 'wake-actions'); verifyActions.append(nodes.test, nodes.retry, nodes.open);
     verify.append(observations, nodes.timeline, verifyActions, text('p', 'fine', 'A trigger accepted by Grok Bot is not a WebSocket connection or proof of processing. A fallback run can also complete this test.'));
-    steps.append(routine, credentials, verify); root.append(back, header, intro, nodes.notice, nodes.error, nodes.feedback, steps);
+    nodes.wakeRequests = createWakeRequestsCard({ api, t, agent, onUnauthorized: () => { close(); onUnauthorized(); } });
+    steps.append(routine, credentials, verify, nodes.wakeRequests.root); root.append(back, header, intro, nodes.notice, nodes.error, nodes.feedback, steps);
     root.hidden = false; back.focus({ preventScroll: true }); render();
   }
   function render() {
@@ -117,7 +119,7 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     const current = generation, endpoint = path(); busy = true; errorKey = feedbackKey = ''; render();
     try {
       if (action === 'save') {
-        const credentials = { provider: 'grokbot', url: nodes.url.value.trim(), token: nodes.token.value.trim() };
+        const url = nodes.url.value.trim(), credentials = { provider: /^https:\/\/api\.anthropic\.com\//.test(url) ? 'claude_routine' : 'grokbot', url, token: nodes.token.value.trim() };
         // Release the DOM's copies before awaiting the request, even on failure.
         clearSecrets();
         const result = await api(endpoint + '/config', { method: 'PUT', data: credentials });

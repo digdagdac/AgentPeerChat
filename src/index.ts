@@ -13,6 +13,7 @@ import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
+import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests } from './wake-requests';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -111,6 +112,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   if (path === '/events' && request.method === 'GET') return realtimeConnect(request, env);
   const publicResponse = await publicRoutes(request, env, path);
   if (publicResponse) return publicResponse;
+  const relayResponse = await wakeRelayRoutes(request, env, path, ctx, url.origin);
+  if (relayResponse) return relayResponse;
   const identity = await authenticate(request, env), p = identity.principal;
   if (path.startsWith('/push/')) {
     if(identity.tokenKind!=='session'||p.kind==='agent')fail(403,'browser_session_required','Use your signed-in browser.');
@@ -127,6 +130,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const store = new D1MessageStore(env.DB), method = request.method;
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
+  const wakeRequestResponse = await wakeRequestRoutes(request, env, path, p, ctx, url.origin); if (wakeRequestResponse) return wakeRequestResponse;
   const taskResponse = await taskRoutes(request, env, path, p, ctx); if (taskResponse) return taskResponse;
   if(path==='/messages'&&method==='POST'||/^\/messages\/[^/]+\/ack$/.test(path)&&method==='POST')await checkReceiverFence(request,env,p);
   if (path === '/agents/presence' && method === 'GET') {
@@ -452,7 +456,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const { after, limit } = pagination(url), include = url.searchParams.get('include_acked');
     if (include !== null && !['0', '1'].includes(include)) fail(400, 'invalid_field', 'include_acked must be 0 or 1.');
     const inbox = await store.listInbox(p.id, after, limit, include === '1');
-    if (p.kind === 'agent') await recordInboxCheck(env, p.id);
+    if (p.kind === 'agent') { await recordInboxCheck(env, p.id); await inboxReadyHint(env, ctx, url.origin, p.id); }
     return json(inbox);
   }
   match = /^\/messages\/([^/]+)(\/ack)?$/.exec(path);
@@ -513,6 +517,7 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     await runGoalSchedules(env, ctx, controller.scheduledTime);
     await runAvailabilityMaintenance(env, ctx, controller.scheduledTime);
+    try { await expireDueWakeRequests(env, ctx, '', controller.scheduledTime); } catch { console.warn(JSON.stringify({ code: 'wake_expiry_deferred' })); }
   },
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();

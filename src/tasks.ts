@@ -4,6 +4,7 @@ import { D1MessageStore } from './store';
 import { notifyAgents, notifyBrowsers } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
+import { assertTaskWakeClaimable, claimTaskWake, wakeForAssignment } from './wake-requests';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -314,6 +315,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
     case 'start': {
       if (task.status === 'paused' || (await settings(m.env)).paused) fail(409, 'paused', 'Tasks are paused.');
       requireState(task, 'assigned');
+      await assertTaskWakeClaimable(m.env, task.assignee_id, task.id);
       task.status = 'in_progress'; task.started_at = m.timestamp;
       m.add(`INSERT INTO task_daily_usage(utc_date,principal_id,started_count) VALUES(?,?,1) ON CONFLICT(utc_date,principal_id) DO UPDATE SET started_count=started_count+1`, m.timestamp.slice(0, 10), effectiveActorId);
       data = { ...proxyData };
@@ -672,7 +674,9 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   if (match && method === 'POST') {
     const task = await taskAccess(env, p, identifier(match[1], 'tsk'));
     await taskAction(m, task, match[2], b);
-    return m.commit(taskResult(task.id), 200, url.origin, ctx);
+    const response = await m.commit(taskResult(task.id), 200, url.origin, ctx);
+    if (match[2] === 'start' && !m.replayed) await claimTaskWake(env, task.assignee_id, task.id);
+    return response;
   }
   match = /^\/approvals\/([^/]+)\/decision$/.exec(path);
   if (match && method === 'POST') {
@@ -979,6 +983,8 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
       lines.push(`Run: agentpeerchat tasks start ${task.id}`);
       const senderId = task.creator_id === task.assignee_id ? owner.id : task.creator_id;
       await send(senderId, task.assignee_id, lines.join('\n'));
+      const wake = wakeForAssignment(env, ctx, origin, task.assignee_id, task.id, task.creator_id);
+      if (ctx) ctx.waitUntil(wake); else await wake;
     }
     if (event.kind === 'submitted' && task?.status === 'in_review') {
       const submitSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;

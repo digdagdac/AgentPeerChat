@@ -48,6 +48,12 @@ export class MailboxHub extends DurableObject<Env> {
       this.mutations = work.catch(() => {});
       try { return await work; } catch { return new Response(null, { status: 503 }); }
     }
+    if (path === '/wake/request' && request.method === 'POST') {
+      if (!principal) return new Response(null, { status: 400 });
+      const payload = await request.json<Record<string, unknown>>().catch(() => null);
+      if (!payload || !['machine_id', 'wake_attempt_id', 'deadline_at'].every(k => typeof payload[k] === 'string')) return new Response(null, { status: 400 });
+      return Response.json(await this.wake.fire(principal, { machine_id: payload.machine_id as string, wake_attempt_id: payload.wake_attempt_id as string, deadline_at: payload.deadline_at as string }));
+    }
     if (path === '/wake' && request.method === 'POST') {
       if (!principal) return new Response(null, { status: 400 });
       return Response.json({ queued: await this.wake.enqueue(principal) });

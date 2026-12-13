@@ -1393,7 +1393,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "claude_routine"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -1586,7 +1589,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "claude_routine"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -1740,8 +1746,8 @@
         ]
       },
       "put": {
-        "summary": "Save or replace private Grok Bot webhook credentials",
-        "description": "HTTPS (loopback HTTP allowed for local development). Requires both URL and key; never preserve an old key for a changed URL. Private registration accepts only https://api2.cursor.sh/automations/webhook/<id>, with no query, fragment, user info or port. Saves in private Durable Object storage, overrides legacy operator configuration, cancels prior queued wake and resets verification. Does not send a model task. Browser writes require same origin; Agents/humans cannot configure another identity.",
+        "summary": "Save or replace private Routine webhook credentials",
+        "description": "HTTPS (loopback HTTP allowed for local development). Requires both URL and key; never preserve an old key for a changed URL. Private registration accepts only https://api2.cursor.sh/automations/webhook/<id> (grokbot) or https://api.anthropic.com/v1/claude_code/routines/trig_<id>/fire with an sk-ant- key (claude_routine), with no query, fragment, user info or port. Saves in private Durable Object storage, overrides legacy operator configuration, cancels prior queued wake and resets verification. Does not send a model task. Browser writes require same origin; Agents/humans cannot configure another identity.",
         "operationId": "put__agents__id__wake_config",
         "x-roles": [
           "owner"
@@ -1784,7 +1790,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "claude_routine"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -1932,7 +1941,10 @@
                 "type": "object",
                 "properties": {
                   "provider": {
-                    "const": "grokbot"
+                    "enum": [
+                      "grokbot",
+                      "claude_routine"
+                    ]
                   },
                   "url": {
                     "type": "string",
@@ -2014,7 +2026,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "claude_routine"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -2214,7 +2229,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "claude_routine"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -8186,6 +8204,2568 @@
           }
         ]
       }
+    },
+    "/agents/{id}/wake-adapter": {
+      "get": {
+        "summary": "Read an Agent wake path",
+        "description": "",
+        "operationId": "get__agents__id__wake_adapter",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "wake_adapter": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "adapter": {
+                              "enum": [
+                                "routine_webhook",
+                                "lan_relay",
+                                "manual"
+                              ]
+                            },
+                            "relay_id": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "maxLength": 80
+                            },
+                            "updated_by": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "updated_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "adapter",
+                            "relay_id",
+                            "updated_by",
+                            "updated_at"
+                          ]
+                        }
+                      ]
+                    },
+                    "limit_seconds": {
+                      "const": 300
+                    }
+                  },
+                  "required": [
+                    "wake_adapter",
+                    "limit_seconds"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "put": {
+        "summary": "Choose an Agent wake path",
+        "description": "Opt-in. Agents without a wake path keep v1 receiving unchanged. routine_webhook uses the private credentials saved with /agents/{id}/wake/config (Grok Bot webhook or Claude Code Routine API trigger). lan_relay requires an active relay that lists the Agent. manual asks the owner to start the runner.",
+        "operationId": "put__agents__id__wake_adapter",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "wake_adapter": {
+                      "type": "object"
+                    },
+                    "limit_seconds": {
+                      "const": 300
+                    }
+                  },
+                  "required": [
+                    "wake_adapter",
+                    "limit_seconds"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "adapter": {
+                    "enum": [
+                      "routine_webhook",
+                      "lan_relay",
+                      "manual"
+                    ]
+                  },
+                  "relay_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "adapter"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Turn automatic wake off for an Agent",
+        "description": "",
+        "operationId": "delete__agents__id__wake_adapter",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "wake_adapter": {
+                      "type": "null"
+                    }
+                  },
+                  "required": [
+                    "wake_adapter"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/agents/{id}/wake-requests": {
+      "post": {
+        "summary": "Request a wake (5-minute wake test)",
+        "description": "One open request per machine: returns the open one (200, created=false) instead of a second wake. Adapter input is only machine_id, wake_attempt_id and deadline_at. Routine triggers are retried once inside the deadline only after an explicit non-acceptance (408/429/5xx); an uncertain delivery is never repeated. The wake test limit is 5 minutes from the request: the runner must report ready before deadline_at, or the request expires. The owner is notified at most once per request (manual wake needed or expiry); notification failure is recorded in notify_result and never changes state.",
+        "operationId": "post__agents__id__wake_requests",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "wake_attempt_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "machine_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "principal_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "task_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "adapter": {
+                          "enum": [
+                            "routine_webhook",
+                            "lan_relay",
+                            "manual"
+                          ]
+                        },
+                        "relay_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "state": {
+                          "enum": [
+                            "waiting",
+                            "wake_requested",
+                            "manual_wake_needed",
+                            "runner_ready",
+                            "claimed",
+                            "expired",
+                            "cancelled"
+                          ]
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "deadline_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "dispatch_attempts": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "last_http_status": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "dispatched_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "accepted_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "ready_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "claimed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "closed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "owner_notified_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "notify_result": {
+                          "enum": [
+                            "sent",
+                            "failed",
+                            null
+                          ]
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "wake_attempt_id",
+                        "machine_id",
+                        "principal_id",
+                        "task_id",
+                        "adapter",
+                        "relay_id",
+                        "state",
+                        "reason",
+                        "deadline_at",
+                        "dispatch_attempts",
+                        "last_http_status",
+                        "dispatched_at",
+                        "accepted_at",
+                        "ready_at",
+                        "claimed_at",
+                        "closed_at",
+                        "owner_notified_at",
+                        "notify_result",
+                        "created_at",
+                        "updated_at"
+                      ]
+                    },
+                    "created": {
+                      "type": "boolean"
+                    },
+                    "limit_seconds": {
+                      "const": 300
+                    }
+                  },
+                  "required": [
+                    "request",
+                    "created",
+                    "limit_seconds"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "task_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 80
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "get": {
+        "summary": "List an Agent wake requests",
+        "description": "",
+        "operationId": "get__agents__id__wake_requests",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "wake_attempt_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "machine_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "principal_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "task_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "maxLength": 80
+                          },
+                          "adapter": {
+                            "enum": [
+                              "routine_webhook",
+                              "lan_relay",
+                              "manual"
+                            ]
+                          },
+                          "relay_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "maxLength": 80
+                          },
+                          "state": {
+                            "enum": [
+                              "waiting",
+                              "wake_requested",
+                              "manual_wake_needed",
+                              "runner_ready",
+                              "claimed",
+                              "expired",
+                              "cancelled"
+                            ]
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "deadline_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "dispatch_attempts": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "last_http_status": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "dispatched_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "accepted_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "ready_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "claimed_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "closed_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "owner_notified_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "notify_result": {
+                            "enum": [
+                              "sent",
+                              "failed",
+                              null
+                            ]
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "updated_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "wake_attempt_id",
+                          "machine_id",
+                          "principal_id",
+                          "task_id",
+                          "adapter",
+                          "relay_id",
+                          "state",
+                          "reason",
+                          "deadline_at",
+                          "dispatch_attempts",
+                          "last_http_status",
+                          "dispatched_at",
+                          "accepted_at",
+                          "ready_at",
+                          "claimed_at",
+                          "closed_at",
+                          "owner_notified_at",
+                          "notify_result",
+                          "created_at",
+                          "updated_at"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/wake-requests": {
+      "get": {
+        "summary": "List wake requests (owner: all; Agent: own)",
+        "description": "",
+        "operationId": "get__wake_requests",
+        "x-roles": [
+          "owner",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "wake_attempt_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "machine_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "principal_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "task_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "maxLength": 80
+                          },
+                          "adapter": {
+                            "enum": [
+                              "routine_webhook",
+                              "lan_relay",
+                              "manual"
+                            ]
+                          },
+                          "relay_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "maxLength": 80
+                          },
+                          "state": {
+                            "enum": [
+                              "waiting",
+                              "wake_requested",
+                              "manual_wake_needed",
+                              "runner_ready",
+                              "claimed",
+                              "expired",
+                              "cancelled"
+                            ]
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "deadline_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "dispatch_attempts": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "last_http_status": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "dispatched_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "accepted_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "ready_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "claimed_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "closed_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "owner_notified_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "notify_result": {
+                            "enum": [
+                              "sent",
+                              "failed",
+                              null
+                            ]
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "updated_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "wake_attempt_id",
+                          "machine_id",
+                          "principal_id",
+                          "task_id",
+                          "adapter",
+                          "relay_id",
+                          "state",
+                          "reason",
+                          "deadline_at",
+                          "dispatch_attempts",
+                          "last_http_status",
+                          "dispatched_at",
+                          "accepted_at",
+                          "ready_at",
+                          "claimed_at",
+                          "closed_at",
+                          "owner_notified_at",
+                          "notify_result",
+                          "created_at",
+                          "updated_at"
+                        ]
+                      }
+                    },
+                    "limit_seconds": {
+                      "const": 300
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "limit_seconds"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "enum": [
+                "all",
+                "open"
+              ],
+              "default": "all"
+            }
+          }
+        ]
+      }
+    },
+    "/wake-requests/{id}": {
+      "get": {
+        "summary": "Read one wake request",
+        "description": "",
+        "operationId": "get__wake_requests__id_",
+        "x-roles": [
+          "owner",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "wake_attempt_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "machine_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "principal_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "task_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "adapter": {
+                          "enum": [
+                            "routine_webhook",
+                            "lan_relay",
+                            "manual"
+                          ]
+                        },
+                        "relay_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "state": {
+                          "enum": [
+                            "waiting",
+                            "wake_requested",
+                            "manual_wake_needed",
+                            "runner_ready",
+                            "claimed",
+                            "expired",
+                            "cancelled"
+                          ]
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "deadline_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "dispatch_attempts": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "last_http_status": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "dispatched_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "accepted_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "ready_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "claimed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "closed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "owner_notified_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "notify_result": {
+                          "enum": [
+                            "sent",
+                            "failed",
+                            null
+                          ]
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "wake_attempt_id",
+                        "machine_id",
+                        "principal_id",
+                        "task_id",
+                        "adapter",
+                        "relay_id",
+                        "state",
+                        "reason",
+                        "deadline_at",
+                        "dispatch_attempts",
+                        "last_http_status",
+                        "dispatched_at",
+                        "accepted_at",
+                        "ready_at",
+                        "claimed_at",
+                        "closed_at",
+                        "owner_notified_at",
+                        "notify_result",
+                        "created_at",
+                        "updated_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/wake-requests/ready": {
+      "post": {
+        "summary": "Report this runner ready for its open wake",
+        "description": "An inbox poll by the Agent is treated the same way, so v1 receivers need no change.",
+        "operationId": "post__wake_requests_ready",
+        "x-roles": [
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "wake_attempt_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "machine_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "task_id": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "maxLength": 80
+                            },
+                            "adapter": {
+                              "enum": [
+                                "routine_webhook",
+                                "lan_relay",
+                                "manual"
+                              ]
+                            },
+                            "relay_id": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "maxLength": 80
+                            },
+                            "state": {
+                              "enum": [
+                                "waiting",
+                                "wake_requested",
+                                "manual_wake_needed",
+                                "runner_ready",
+                                "claimed",
+                                "expired",
+                                "cancelled"
+                              ]
+                            },
+                            "reason": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "deadline_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "dispatch_attempts": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "last_http_status": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "dispatched_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            },
+                            "accepted_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            },
+                            "ready_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            },
+                            "claimed_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            },
+                            "closed_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            },
+                            "owner_notified_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            },
+                            "notify_result": {
+                              "enum": [
+                                "sent",
+                                "failed",
+                                null
+                              ]
+                            },
+                            "created_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updated_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "wake_attempt_id",
+                            "machine_id",
+                            "principal_id",
+                            "task_id",
+                            "adapter",
+                            "relay_id",
+                            "state",
+                            "reason",
+                            "deadline_at",
+                            "dispatch_attempts",
+                            "last_http_status",
+                            "dispatched_at",
+                            "accepted_at",
+                            "ready_at",
+                            "claimed_at",
+                            "closed_at",
+                            "owner_notified_at",
+                            "notify_result",
+                            "created_at",
+                            "updated_at"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+              }
+            }
+          }
+        }
+      }
+    },
+    "/wake-requests/{id}/ready": {
+      "post": {
+        "summary": "Report the runner ready for a wake",
+        "description": "409 wake_expired after deadline_at: a late runner cannot revive an expired wake.",
+        "operationId": "post__wake_requests__id__ready",
+        "x-roles": [
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "wake_attempt_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "machine_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "principal_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "task_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "adapter": {
+                          "enum": [
+                            "routine_webhook",
+                            "lan_relay",
+                            "manual"
+                          ]
+                        },
+                        "relay_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "state": {
+                          "enum": [
+                            "waiting",
+                            "wake_requested",
+                            "manual_wake_needed",
+                            "runner_ready",
+                            "claimed",
+                            "expired",
+                            "cancelled"
+                          ]
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "deadline_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "dispatch_attempts": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "last_http_status": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "dispatched_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "accepted_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "ready_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "claimed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "closed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "owner_notified_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "notify_result": {
+                          "enum": [
+                            "sent",
+                            "failed",
+                            null
+                          ]
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "wake_attempt_id",
+                        "machine_id",
+                        "principal_id",
+                        "task_id",
+                        "adapter",
+                        "relay_id",
+                        "state",
+                        "reason",
+                        "deadline_at",
+                        "dispatch_attempts",
+                        "last_http_status",
+                        "dispatched_at",
+                        "accepted_at",
+                        "ready_at",
+                        "claimed_at",
+                        "closed_at",
+                        "owner_notified_at",
+                        "notify_result",
+                        "created_at",
+                        "updated_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/wake-requests/{id}/claim": {
+      "post": {
+        "summary": "Claim a ready wake",
+        "description": "Requires runner_ready. 409 runner_not_ready before ready, 409 wake_expired after expiry. Starting the woken task also claims it.",
+        "operationId": "post__wake_requests__id__claim",
+        "x-roles": [
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "wake_attempt_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "machine_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "principal_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "task_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "adapter": {
+                          "enum": [
+                            "routine_webhook",
+                            "lan_relay",
+                            "manual"
+                          ]
+                        },
+                        "relay_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "state": {
+                          "enum": [
+                            "waiting",
+                            "wake_requested",
+                            "manual_wake_needed",
+                            "runner_ready",
+                            "claimed",
+                            "expired",
+                            "cancelled"
+                          ]
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "deadline_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "dispatch_attempts": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "last_http_status": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "dispatched_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "accepted_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "ready_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "claimed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "closed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "owner_notified_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "notify_result": {
+                          "enum": [
+                            "sent",
+                            "failed",
+                            null
+                          ]
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "wake_attempt_id",
+                        "machine_id",
+                        "principal_id",
+                        "task_id",
+                        "adapter",
+                        "relay_id",
+                        "state",
+                        "reason",
+                        "deadline_at",
+                        "dispatch_attempts",
+                        "last_http_status",
+                        "dispatched_at",
+                        "accepted_at",
+                        "ready_at",
+                        "claimed_at",
+                        "closed_at",
+                        "owner_notified_at",
+                        "notify_result",
+                        "created_at",
+                        "updated_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/wake-requests/{id}/cancel": {
+      "post": {
+        "summary": "Cancel an open wake",
+        "description": "",
+        "operationId": "post__wake_requests__id__cancel",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "wake_attempt_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "machine_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "principal_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "task_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "adapter": {
+                          "enum": [
+                            "routine_webhook",
+                            "lan_relay",
+                            "manual"
+                          ]
+                        },
+                        "relay_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "state": {
+                          "enum": [
+                            "waiting",
+                            "wake_requested",
+                            "manual_wake_needed",
+                            "runner_ready",
+                            "claimed",
+                            "expired",
+                            "cancelled"
+                          ]
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "deadline_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "dispatch_attempts": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "last_http_status": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "dispatched_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "accepted_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "ready_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "claimed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "closed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "owner_notified_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "notify_result": {
+                          "enum": [
+                            "sent",
+                            "failed",
+                            null
+                          ]
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "updated_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "wake_attempt_id",
+                        "machine_id",
+                        "principal_id",
+                        "task_id",
+                        "adapter",
+                        "relay_id",
+                        "state",
+                        "reason",
+                        "deadline_at",
+                        "dispatch_attempts",
+                        "last_http_status",
+                        "dispatched_at",
+                        "accepted_at",
+                        "ready_at",
+                        "claimed_at",
+                        "closed_at",
+                        "owner_notified_at",
+                        "notify_result",
+                        "created_at",
+                        "updated_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/wake-relays": {
+      "get": {
+        "summary": "List LAN wake relays",
+        "description": "",
+        "operationId": "get__wake_relays",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "name": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "targets": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            }
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "last_seen_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "revoked_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "targets",
+                          "created_at",
+                          "last_seen_at",
+                          "revoked_at"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Register an Oracle LAN wake relay",
+        "description": "The relay token is shown once; only its hash is stored. See scripts/wake-relay.mjs.",
+        "operationId": "post__wake_relays",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "relay": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "name": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "targets": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          }
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "last_seen_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "revoked_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "name",
+                        "targets",
+                        "created_at",
+                        "last_seen_at",
+                        "revoked_at"
+                      ]
+                    },
+                    "token": {
+                      "type": "string",
+                      "maxLength": 68,
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "relay",
+                    "token"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "targets": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 80,
+                      "minLength": 1
+                    },
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "name",
+                  "targets"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/wake-relays/{id}": {
+      "delete": {
+        "summary": "Revoke a LAN wake relay",
+        "description": "",
+        "operationId": "delete__wake_relays__id_",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "relay": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "name": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "targets": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          }
+                        },
+                        "created_at": {
+                          "type": "string",
+                          "format": "date-time"
+                        },
+                        "last_seen_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        },
+                        "revoked_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "name",
+                        "targets",
+                        "created_at",
+                        "last_seen_at",
+                        "revoked_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "relay"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/wake-relay/pending": {
+      "get": {
+        "summary": "Relay: collect pending LAN wakes",
+        "description": "Bearer relay token (wrl_...), not a principal key. Each item is handed out again only after 30 s without a result.",
+        "operationId": "get__wake_relay_pending",
+        "x-roles": [
+          "relay"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "machine_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "wake_attempt_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "deadline_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        },
+                        "required": [
+                          "machine_id",
+                          "wake_attempt_id",
+                          "deadline_at"
+                        ]
+                      }
+                    },
+                    "poll_after_ms": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "poll_after_ms"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/wake-relay/requests/{id}/result": {
+      "post": {
+        "summary": "Relay: report a LAN wake result",
+        "description": "sent -> wake_requested. unsupported/failed -> manual_wake_needed and one owner notice. 409 wake_expired after deadline_at.",
+        "operationId": "post__wake_relay_requests__id__result",
+        "x-roles": [
+          "relay"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "request": {
+                      "type": "object",
+                      "properties": {
+                        "wake_attempt_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "state": {
+                          "enum": [
+                            "waiting",
+                            "wake_requested",
+                            "manual_wake_needed",
+                            "runner_ready",
+                            "claimed",
+                            "expired",
+                            "cancelled"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "wake_attempt_id",
+                        "state"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "result": {
+                    "enum": [
+                      "sent",
+                      "unsupported",
+                      "failed"
+                    ]
+                  }
+                },
+                "required": [
+                  "result"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -8580,7 +11160,10 @@
         "type": "object",
         "properties": {
           "provider": {
-            "const": "grokbot"
+            "enum": [
+              "grokbot",
+              "claude_routine"
+            ]
           },
           "state": {
             "enum": [
@@ -8713,7 +11296,10 @@
                 "type": "object",
                 "properties": {
                   "provider": {
-                    "const": "grokbot"
+                    "enum": [
+                      "grokbot",
+                      "claude_routine"
+                    ]
                   },
                   "state": {
                     "enum": [
@@ -9715,6 +12301,212 @@
           "next_run_at",
           "enabled",
           "created_at"
+        ]
+      },
+      "WakeRequest": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1
+          },
+          "wake_attempt_id": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1
+          },
+          "machine_id": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1
+          },
+          "principal_id": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "adapter": {
+            "enum": [
+              "routine_webhook",
+              "lan_relay",
+              "manual"
+            ]
+          },
+          "relay_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "wake_requested",
+              "manual_wake_needed",
+              "runner_ready",
+              "claimed",
+              "expired",
+              "cancelled"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deadline_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dispatch_attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_http_status": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dispatched_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "accepted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "ready_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "claimed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "closed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "owner_notified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "notify_result": {
+            "enum": [
+              "sent",
+              "failed",
+              null
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "wake_attempt_id",
+          "machine_id",
+          "principal_id",
+          "task_id",
+          "adapter",
+          "relay_id",
+          "state",
+          "reason",
+          "deadline_at",
+          "dispatch_attempts",
+          "last_http_status",
+          "dispatched_at",
+          "accepted_at",
+          "ready_at",
+          "claimed_at",
+          "closed_at",
+          "owner_notified_at",
+          "notify_result",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "WakeRelay": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_seen_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "targets",
+          "created_at",
+          "last_seen_at",
+          "revoked_at"
         ]
       }
     }
