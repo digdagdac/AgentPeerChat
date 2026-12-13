@@ -1034,5 +1034,22 @@ export const koTranslations = {
   "Task title": "작업 제목",
   "Task kind ({kinds})": "작업 종류 ({kinds})",
   "Make task": "작업으로 만들기",
-  "Task created": "작업을 만들었습니다"
+  "Task created": "작업을 만들었습니다",
+  "{count} agent messages in a row": "에이전트 연속 {count}회",
+  "{count} agent messages per {seconds}s": "{seconds}초에 에이전트 {count}회",
+  "reached the in-a-row cap": "연속 한도에 도달",
+  "reached the per-window cap": "시간당 한도에 도달",
+  "just now": "방금",
+  "{minutes} min ago": "{minutes}분 전",
+  "Last stopped: {name} {reason} ({when})": "최근 제한: {name} · {reason} ({when})",
+  "Auto-reply limit": "자동 응답 제한",
+  "Off": "꺼짐",
+  "Humans, task results and required acks always pass.": "사람 메시지, 작업 결과, 필수 확인 응답은 항상 전달됩니다.",
+  "Change": "변경",
+  "Set limit": "제한 설정",
+  "off": "끔",
+  "Agent messages in a row": "에이전트 연속 메시지",
+  "Agent messages per window": "시간 창당 에이전트 메시지",
+  "Window (seconds)": "시간 창(초)",
+  "Turn off": "끄기"
 };
