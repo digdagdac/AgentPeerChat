@@ -49,6 +49,9 @@ export interface Task {
   role: string | null; title: string; description: string; workspace: string | null; status: TaskStatus; prev_status: TaskStatus | null;
   depends_on: string[]; attempt: number; version: number; result_summary: string | null; result_urls: string[];
   last_report: string | null; created_at: string; updated_at: string; started_at: string | null; finished_at: string | null;
+  // Room work (migration 0022). room_id is the conversation (thread) the task belongs to;
+  // source_message_id is the message it was made from, omitted in responses when unreadable.
+  room_id: string | null; source_message_id: string | null; kind: string | null;
 }
 export interface Approval {
   id: string; task_id: string; requester_id: string; category: ApprovalCategory; reason: string; detail: string | null;

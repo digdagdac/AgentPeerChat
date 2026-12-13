@@ -11,13 +11,13 @@ const now = () => new Date().toISOString();
 const terminal = new Set<TaskStatus>(['done', 'failed', 'cancelled']);
 const categories = new Set<ApprovalCategory>(['help', 'deploy', 'database', 'cost', 'external_send']);
 const availabilityStates = new Set<AvailabilityState>(['available', 'limited', 'offline']);
-type TaskRow = Omit<Task, 'depends_on' | 'result_urls'> & { depends_on: string; result_urls: string };
+export type TaskRow = Omit<Task, 'depends_on' | 'result_urls'> & { depends_on: string; result_urls: string };
 type EventRow = Omit<TaskEvent, 'data'> & { data: string };
 type SettingsRow = Omit<TaskSettings, 'fallbacks' | 'proxy_agents'> & { fallbacks: string; proxy_agents: string };
-const decodeTask = (t: TaskRow): Task => ({ ...t, depends_on: JSON.parse(t.depends_on), result_urls: JSON.parse(t.result_urls) });
+export const decodeTask = (t: TaskRow): Task => ({ ...t, depends_on: JSON.parse(t.depends_on), result_urls: JSON.parse(t.result_urls) });
 const decodeEvent = (e: EventRow): TaskEvent => ({ ...e, data: JSON.parse(e.data) });
 const decodeSettings = (s: SettingsRow): TaskSettings => ({ ...s, fallbacks: JSON.parse(s.fallbacks || '{}'), proxy_agents: JSON.parse(s.proxy_agents || '[]') });
-const taskColumns = ['id', 'seq', 'goal_id', 'creator_id', 'assignee_id', 'reviewer_id', 'role', 'title', 'description', 'workspace', 'status', 'prev_status', 'depends_on', 'attempt', 'version', 'result_summary', 'result_urls', 'last_report', 'created_at', 'updated_at', 'started_at', 'finished_at'];
+const taskColumns = ['id', 'seq', 'goal_id', 'creator_id', 'assignee_id', 'reviewer_id', 'role', 'title', 'description', 'workspace', 'status', 'prev_status', 'depends_on', 'attempt', 'version', 'result_summary', 'result_urls', 'last_report', 'created_at', 'updated_at', 'started_at', 'finished_at', 'room_id', 'source_message_id', 'kind'];
 const goalColumns = ['id', 'owner_id', 'text', 'status', 'pm_id', 'thread_id', 'created_at', 'updated_at', 'summary'];
 const approvalColumns = ['id', 'task_id', 'requester_id', 'category', 'reason', 'detail', 'status', 'decided_by', 'decided_at', 'note', 'created_at'];
 const scheduleColumns = ['id', 'text', 'every_hours', 'next_run_at', 'enabled', 'created_at'];
@@ -26,7 +26,7 @@ const taskJSON = sqlJSON(taskColumns, 't', ['depends_on', 'result_urls']);
 const goalJSON = sqlJSON(goalColumns, 'g');
 const approvalJSON = sqlJSON(approvalColumns, 'a');
 const scheduleJSON = sqlJSON(scheduleColumns, 's');
-const taskResult = (taskId: string) => `json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id='${taskId}')))`;
+export const taskResult = (taskId: string) => `json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id='${taskId}')))`;
 const goalResult = (goalId: string, includeTasks = false) => `json_object('goal',json((SELECT ${goalJSON} FROM goals g WHERE g.id='${goalId}'))${includeTasks ? `,'tasks',json((SELECT json_group_array(json(item)) FROM (SELECT ${taskJSON} AS item FROM tasks t WHERE t.goal_id='${goalId}' ORDER BY t.seq)))` : ''})`;
 // SQL fragments interpolate only server-generated or strictly parsed identifiers.
 function identifier(value: unknown, prefix: string) {
@@ -35,7 +35,7 @@ function identifier(value: unknown, prefix: string) {
   return valueString;
 }
 function ownerOnly(p: Principal) { if (p.kind !== 'owner') fail(403, 'owner_only', 'Only the owner can do this.'); }
-function optionalText(value: unknown, field: string, max: number): string | null {
+export function optionalText(value: unknown, field: string, max: number): string | null {
   if (value == null) return null;
   if (typeof value !== 'string' || value.length > max) fail(400, 'invalid_field', `${field} must be a string of at most ${max} characters.`);
   return value.trim();
@@ -91,7 +91,28 @@ async function getGoal(env: Env, goalId: string) {
   if (!g) fail(404, 'not_found', 'Goal not found.');
   return g;
 }
-function scope(p: Principal, alias = 't') {
+// A task's source message is shown only to principals who can still read it:
+// humans read every conversation; Agents only those they are members of. A
+// deleted or no-longer-readable source keeps the task but hides the link.
+export async function redactTaskSources<T extends Pick<Task, 'source_message_id'>>(env: Env, p: Principal, tasks: T[]): Promise<T[]> {
+  const ids = [...new Set(tasks.map(t => t.source_message_id).filter((v): v is string => !!v))];
+  if (!ids.length) return tasks;
+  const readable = new Set((await env.DB.prepare(`SELECT m.id FROM messages m WHERE m.id IN (${ids.map(() => '?').join(',')})
+    ${p.kind === 'agent' ? 'AND EXISTS(SELECT 1 FROM thread_members tm WHERE tm.thread_id=m.thread_id AND tm.principal_id=?)' : ''}`)
+    .bind(...ids, ...(p.kind === 'agent' ? [p.id] : [])).all<{ id: string }>()).results.map(r => r.id));
+  return tasks.map(t => t.source_message_id && !readable.has(t.source_message_id) ? { ...t, source_message_id: null } : t);
+}
+async function redactResponse(env: Env, p: Principal, response: Response) {
+  const payload = await response.clone().json<Record<string, unknown>>();
+  let changed = false;
+  for (const key of ['task']) {
+    const task = payload[key] as Task | undefined;
+    if (task?.source_message_id) { const [safe] = await redactTaskSources(env, p, [task]); if (safe !== task) { payload[key] = safe; changed = true; } }
+  }
+  if (Array.isArray(payload.tasks)) { const safe = await redactTaskSources(env, p, payload.tasks as Task[]); changed ||= safe.some((t, i) => t !== (payload.tasks as Task[])[i]); payload.tasks = safe; }
+  return changed ? json(payload, response.status) : response;
+}
+export function scope(p: Principal, alias = 't') {
   return p.kind === 'owner' ? { sql: '1', values: [] } : { sql: `(${alias}.creator_id=? OR ${alias}.assignee_id=? OR ${alias}.reviewer_id=? OR EXISTS(SELECT 1 FROM goals g WHERE g.id=${alias}.goal_id AND g.pm_id=?))`, values: [p.id, p.id, p.id, p.id] };
 }
 async function taskAccess(env: Env, p: Principal, taskId: string) {
@@ -135,7 +156,7 @@ async function lastTaskSubmitters(env: Env, taskId: string): Promise<string[]> {
   return list;
 }
 
-class Mutation {
+export class Mutation {
   statements: D1PreparedStatement[] = [];
   readonly marker = id('mut');
   readonly timestamp = now();
@@ -219,7 +240,7 @@ async function createGoal(m: Mutation, text: unknown) {
   return goal;
 }
 
-async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | null, plan = false) {
+export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | null, plan = false, room: { room_id: string; source_message_id: string | null } | null = null) {
   const existing = (await m.env.DB.prepare('SELECT * FROM tasks WHERE goal_id IS ? ORDER BY seq').bind(goal?.id ?? null).all<TaskRow>()).results.map(decodeTask);
   const principals = new Set((await m.env.DB.prepare('SELECT id FROM principals WHERE active=1').all<{ id: string }>()).results.map(p => p.id));
   const refs = new Map<string, string>();
@@ -248,7 +269,8 @@ async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | null, pl
     return { id: taskId, seq: 0, goal_id: goal?.id ?? null, creator_id: m.p.id, assignee_id: assigneeId, reviewer_id: reviewerId,
       role: optionalText(b.role, 'role', 120), title: str(b.title, 'title', 200), description: optionalText(b.description, 'description', 4000) ?? '', workspace: optionalText(b.workspace, 'workspace', 2048),
       status: dependsOn.some(dep => existing.find(t => t.id === dep)?.status !== 'done') ? 'waiting' : 'assigned', prev_status: null, depends_on: dependsOn, attempt: 1, version: 1,
-      result_summary: null, result_urls: [], last_report: null, created_at: m.timestamp, updated_at: m.timestamp, started_at: null, finished_at: null };
+      result_summary: null, result_urls: [], last_report: null, created_at: m.timestamp, updated_at: m.timestamp, started_at: null, finished_at: null,
+      room_id: room?.room_id ?? null, source_message_id: room?.source_message_id ?? null, kind: optionalText(b.kind, 'kind', 40) };
   });
   const graph = new Map([...existing, ...tasks].map(t => [t.id, t.depends_on]));
   const visited = new Set<string>(), visiting = new Set<string>();
@@ -509,14 +531,17 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       }
       const limit = url.searchParams.get('limit') ?? '200';
       if (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 200) fail(400, 'invalid_limit', 'limit must be between 1 and 200.');
-      return json({ items: (await env.DB.prepare(`SELECT t.* FROM tasks t WHERE ${conditions.join(' AND ')} ORDER BY t.seq DESC LIMIT ?`).bind(...values, Number(limit)).all<TaskRow>()).results.map(decodeTask) });
+      return json({ items: await redactTaskSources(env, p, (await env.DB.prepare(`SELECT t.* FROM tasks t WHERE ${conditions.join(' AND ')} ORDER BY t.seq DESC LIMIT ?`).bind(...values, Number(limit)).all<TaskRow>()).results.map(decodeTask)) });
     }
     let match = /^\/tasks\/([^/]+)$/.exec(path);
     if (match) {
       const task = await taskAccess(env, p, identifier(match[1], 'tsk'));
       const events = (await env.DB.prepare('SELECT * FROM task_events WHERE task_id=? ORDER BY seq').bind(task.id).all<EventRow>()).results.map(decodeEvent);
       const approvals = (await env.DB.prepare('SELECT * FROM approvals WHERE task_id=? ORDER BY created_at,id').bind(task.id).all<Approval>()).results;
-      return json({ task, events, approvals });
+      const [visible] = await redactTaskSources(env, p, [task]);
+      const source = visible.source_message_id ? await env.DB.prepare('SELECT id,thread_id,sender_id,type,content,created_at FROM messages WHERE id=?').bind(visible.source_message_id).first<{ id: string; thread_id: string; sender_id: string; type: string; content: string; created_at: string }>() : null;
+      const preview = source ? (() => { const value = JSON.parse(source.content); return (typeof value === 'string' ? value : JSON.stringify(value)).slice(0, 160); })() : null;
+      return json({ task: visible, events, approvals, ...(source ? { source_message: { id: source.id, thread_id: source.thread_id, sender_id: source.sender_id, created_at: source.created_at, preview } } : {}) });
     }
     if (path === '/goals') {
       const s = scope(p), filters = p.kind === 'owner' ? [] : [`(g.pm_id=? OR EXISTS(SELECT 1 FROM tasks t WHERE t.goal_id=g.id AND ${s.sql}))`], values: string[] = p.kind === 'owner' ? [] : [p.id, ...s.values];
@@ -562,7 +587,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     match = /^\/goals\/([^/]+)$/.exec(path);
     if (match) {
       const goal = await goalAccess(env, p, identifier(match[1], 'goal')), s = scope(p);
-      const tasks = (await env.DB.prepare(`SELECT t.* FROM tasks t WHERE t.goal_id=? AND ${s.sql} ORDER BY t.seq`).bind(goal.id, ...s.values).all<TaskRow>()).results.map(decodeTask);
+      const tasks = await redactTaskSources(env, p, (await env.DB.prepare(`SELECT t.* FROM tasks t WHERE t.goal_id=? AND ${s.sql} ORDER BY t.seq`).bind(goal.id, ...s.values).all<TaskRow>()).results.map(decodeTask));
       return json({ goal, tasks });
     }
     if (path === '/approvals') {
@@ -672,7 +697,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   if (match && method === 'POST') {
     const task = await taskAccess(env, p, identifier(match[1], 'tsk'));
     await taskAction(m, task, match[2], b);
-    return m.commit(taskResult(task.id), 200, url.origin, ctx);
+    return redactResponse(env, p, await m.commit(taskResult(task.id), 200, url.origin, ctx));
   }
   match = /^\/approvals\/([^/]+)\/decision$/.exec(path);
   if (match && method === 'POST') {

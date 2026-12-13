@@ -4971,7 +4971,7 @@
     "/messages/{id}": {
       "get": {
         "summary": "Read a message and all recipient receipts",
-        "description": "",
+        "description": "linked_tasks lists tasks made from this message (source_message_id) that the caller can see.",
         "operationId": "get__messages__id_",
         "x-roles": [
           "owner",
@@ -5001,6 +5001,54 @@
                       "type": "array",
                       "items": {
                         "$ref": "#/components/schemas/Receipt"
+                      }
+                    },
+                    "linked_tasks": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "title": {
+                            "type": "string",
+                            "maxLength": 200,
+                            "minLength": 1
+                          },
+                          "status": {
+                            "type": "string",
+                            "maxLength": 40,
+                            "minLength": 1
+                          },
+                          "assignee_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "reviewer_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "kind": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title",
+                          "status",
+                          "assignee_id",
+                          "reviewer_id",
+                          "kind"
+                        ]
                       }
                     }
                   },
@@ -6395,6 +6443,1043 @@
               "minimum": 1,
               "maximum": 200,
               "default": 200
+            }
+          }
+        ]
+      }
+    },
+    "/threads/{id}/lead": {
+      "get": {
+        "summary": "Read the room Lead delegation summary",
+        "description": "Owner and the Lead only; others receive 404.",
+        "operationId": "get__threads__id__lead",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "lead": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "delegated_policy": {
+                              "type": "object",
+                              "properties": {
+                                "allowed_task_kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "maxLength": 40,
+                                    "minLength": 1
+                                  }
+                                },
+                                "assignment_quota": {
+                                  "type": "object",
+                                  "properties": {
+                                    "limit": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "remaining": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "resets_at": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "format": "date-time"
+                                    }
+                                  },
+                                  "required": [
+                                    "limit",
+                                    "remaining",
+                                    "resets_at"
+                                  ]
+                                },
+                                "forbidden_actions": {
+                                  "type": "array",
+                                  "items": {
+                                    "enum": [
+                                      "change_roles",
+                                      "change_delegation",
+                                      "register_machine",
+                                      "change_subscription",
+                                      "approve_external_effect"
+                                    ]
+                                  }
+                                }
+                              },
+                              "required": [
+                                "allowed_task_kinds",
+                                "assignment_quota",
+                                "forbidden_actions"
+                              ]
+                            },
+                            "updated_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "delegated_policy",
+                            "updated_at"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "lead"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "put": {
+        "summary": "Delegate a limited room Lead",
+        "description": "Owner only. The Lead must be an active member of a group room. The Lead can only create room tasks of the allowed kinds within the quota; it cannot change roles, delegation, machines, subscriptions or approve external effects.",
+        "operationId": "put__threads__id__lead",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "lead": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "delegated_policy": {
+                              "type": "object",
+                              "properties": {
+                                "allowed_task_kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "maxLength": 40,
+                                    "minLength": 1
+                                  }
+                                },
+                                "assignment_quota": {
+                                  "type": "object",
+                                  "properties": {
+                                    "limit": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "remaining": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "resets_at": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "format": "date-time"
+                                    }
+                                  },
+                                  "required": [
+                                    "limit",
+                                    "remaining",
+                                    "resets_at"
+                                  ]
+                                },
+                                "forbidden_actions": {
+                                  "type": "array",
+                                  "items": {
+                                    "enum": [
+                                      "change_roles",
+                                      "change_delegation",
+                                      "register_machine",
+                                      "change_subscription",
+                                      "approve_external_effect"
+                                    ]
+                                  }
+                                }
+                              },
+                              "required": [
+                                "allowed_task_kinds",
+                                "assignment_quota",
+                                "forbidden_actions"
+                              ]
+                            },
+                            "updated_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "delegated_policy",
+                            "updated_at"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "lead"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "principal_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "allowed_task_kinds": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 40,
+                      "minLength": 1
+                    },
+                    "minItems": 1,
+                    "maxItems": 20
+                  },
+                  "assignment_limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000
+                  },
+                  "reset_period": {
+                    "enum": [
+                      "none",
+                      "day",
+                      "week"
+                    ],
+                    "default": "none"
+                  }
+                },
+                "required": [
+                  "principal_id",
+                  "allowed_task_kinds",
+                  "assignment_limit"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Remove the room Lead",
+        "description": "",
+        "operationId": "delete__threads__id__lead",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "lead": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "delegated_policy": {
+                              "type": "object",
+                              "properties": {
+                                "allowed_task_kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "maxLength": 40,
+                                    "minLength": 1
+                                  }
+                                },
+                                "assignment_quota": {
+                                  "type": "object",
+                                  "properties": {
+                                    "limit": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "remaining": {
+                                      "type": "integer",
+                                      "minimum": 0
+                                    },
+                                    "resets_at": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "format": "date-time"
+                                    }
+                                  },
+                                  "required": [
+                                    "limit",
+                                    "remaining",
+                                    "resets_at"
+                                  ]
+                                },
+                                "forbidden_actions": {
+                                  "type": "array",
+                                  "items": {
+                                    "enum": [
+                                      "change_roles",
+                                      "change_delegation",
+                                      "register_machine",
+                                      "change_subscription",
+                                      "approve_external_effect"
+                                    ]
+                                  }
+                                }
+                              },
+                              "required": [
+                                "allowed_task_kinds",
+                                "assignment_quota",
+                                "forbidden_actions"
+                              ]
+                            },
+                            "updated_at": {
+                              "type": "string",
+                              "format": "date-time"
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "delegated_policy",
+                            "updated_at"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "lead"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/threads/{id}/roles": {
+      "get": {
+        "summary": "Read the room Build and Review roles",
+        "description": "",
+        "operationId": "get__threads__id__roles",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "lead_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 80
+                    },
+                    "build": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "model"
+                          ]
+                        }
+                      ]
+                    },
+                    "review": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "model"
+                          ]
+                        }
+                      ]
+                    },
+                    "review_recommendation": {
+                      "type": "object",
+                      "properties": {
+                        "different_agent": {
+                          "const": true
+                        },
+                        "different_model": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "warning": {
+                          "enum": [
+                            "review_same_model",
+                            null
+                          ]
+                        }
+                      },
+                      "required": [
+                        "different_agent",
+                        "different_model",
+                        "warning"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "lead_id",
+                    "build",
+                    "review",
+                    "review_recommendation"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "put": {
+        "summary": "Set the room Build and Review roles",
+        "description": "Owner only. 400 reviewer_conflict when Review is the same agent as Build. A same-model pair is allowed but flagged with warning review_same_model.",
+        "operationId": "put__threads__id__roles",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "lead_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "maxLength": 80
+                    },
+                    "build": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "model"
+                          ]
+                        }
+                      ]
+                    },
+                    "review": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "principal_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "model": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "principal_id",
+                            "model"
+                          ]
+                        }
+                      ]
+                    },
+                    "review_recommendation": {
+                      "type": "object",
+                      "properties": {
+                        "different_agent": {
+                          "const": true
+                        },
+                        "different_model": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "warning": {
+                          "enum": [
+                            "review_same_model",
+                            null
+                          ]
+                        }
+                      },
+                      "required": [
+                        "different_agent",
+                        "different_model",
+                        "warning"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "lead_id",
+                    "build",
+                    "review",
+                    "review_recommendation"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "build": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "principal_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "model": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 0
+                          }
+                        },
+                        "required": [
+                          "principal_id"
+                        ]
+                      }
+                    ]
+                  },
+                  "review": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "principal_id": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "model": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 0
+                          }
+                        },
+                        "required": [
+                          "principal_id"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/threads/{id}/tasks": {
+      "get": {
+        "summary": "List tasks made in a room",
+        "description": "",
+        "operationId": "get__threads__id__tasks",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Task"
+                      }
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "post": {
+        "summary": "Make a room task, optionally from a message",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Owner or the room Lead. Assignee and reviewer default to the Build and Review roles. The Lead needs a delegated kind (403 kind_not_delegated) and remaining quota (429 delegation_quota_exhausted); the quota is charged atomically with the insert and once per idempotency key. source_message_id must be a message in the same room.",
+        "operationId": "post__threads__id__tasks",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    },
+                    "assignment_quota": {
+                      "type": "object",
+                      "properties": {
+                        "limit": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "remaining": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "resets_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "limit",
+                        "remaining",
+                        "resets_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "task"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "minLength": 1
+                  },
+                  "description": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "minLength": 0
+                  },
+                  "kind": {
+                    "type": "string",
+                    "maxLength": 40,
+                    "minLength": 1
+                  },
+                  "source_message_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "assignee_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "reviewer_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 80
+                  },
+                  "role": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 120
+                  },
+                  "workspace": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 2048
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "title"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
             }
           }
         ]
@@ -9098,6 +10183,29 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "room_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80,
+            "description": "Room (thread) the task was made in."
+          },
+          "source_message_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80,
+            "description": "Message the task was made from. Null for callers who cannot read that room."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 40
           }
         },
         "required": [
