@@ -771,8 +771,7 @@ var NativeRuntime = class {
     if (this.signal?.aborted) throw Error("Receiver stopped before starting native work.");
     const isReviewerReadOnly = Boolean(readOnly || role === "reviewer");
     const policy = resolveSessionPolicy(this.runner);
-    const roleTag = isReviewerReadOnly ? "reviewer" : role;
-    const key = createHash2("sha256").update(JSON.stringify([this.identity.url, this.identity.principal_id, message.thread_id, this.runner.result_protocol, this.runner.cwd, roleTag])).digest("hex");
+    const key = createHash2("sha256").update(JSON.stringify([this.identity.url, this.identity.principal_id, message.thread_id, this.runner.result_protocol, this.runner.cwd, ...isReviewerReadOnly ? ["reviewer"] : []])).digest("hex");
     const path = join3(this.root, "sessions", key + ".json");
     let binding = await readState(path);
     const attempt = Number.isInteger(checkpoint?.attempt) && checkpoint.attempt > 0 ? checkpoint.attempt : 0;
@@ -4639,7 +4638,7 @@ for (const name of ["agentpeerchat.mjs", ...!process.env.AGENTPEERCHAT_BUNDLED_D
     const sourceName = name === "agentpeerchat.mjs" ? process.env.AGENTPEERCHAT_BUNDLED_CLIENT || join12(process.env.AGENTPEERCHAT_BUNDLED_DIRECTORY, "client.mjs") : join12(process.env.AGENTPEERCHAT_BUNDLED_DIRECTORY, name);
     await writeFile8(join12(directory, name), await readFile9(sourceName), { mode: 384 });
     if (name === "agentpeerchat.mjs") {
-      for (const helper of ["client-transport.mjs", "doctor.mjs", "automation.mjs", "runtime-result.mjs", "native-runtime.mjs", "native-host-cli.mjs", "native-mailbox.mjs", "runtime-host.mjs", "native-wake.mjs", "direct-delivery.mjs", "cloudflare-tunnel.mjs", "dsh-onboarding.mjs", "session-wake.mjs", "realtime-client.mjs", "listener-process.mjs", "websocket-transport.mjs", "vendor-websocket.mjs", "connection-packet.mjs", "private-profile.mjs"]) {
+      for (const helper of ["client-transport.mjs", "doctor.mjs", "automation.mjs", "runtime-result.mjs", "native-runtime.mjs", "native-host-cli.mjs", "native-mailbox.mjs", "workroom-checkpoint.mjs", "runtime-host.mjs", "native-wake.mjs", "direct-delivery.mjs", "cloudflare-tunnel.mjs", "dsh-onboarding.mjs", "session-wake.mjs", "realtime-client.mjs", "listener-process.mjs", "websocket-transport.mjs", "vendor-websocket.mjs", "connection-packet.mjs", "private-profile.mjs"]) {
         try {
           await writeFile8(join12(directory, helper), await readFile9(join12(dirname5(sourceName), helper)), { mode: 384 });
         } catch (error) {

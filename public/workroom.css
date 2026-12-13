@@ -160,6 +160,11 @@
 .wr-badge.danger { background: var(--wr-danger-bg); color: var(--wr-danger); }
 .wr-badge.purple { background: var(--wr-purple-bg); color: var(--wr-purple); }
 .wr-badge.sky { background: var(--wr-sky-bg); color: var(--wr-sky); }
+.wr-badge[data-wr-exec-summary="true"] {
+  display: block; max-width: 100%; box-sizing: border-box;
+  white-space: normal; overflow-wrap: anywhere; word-break: keep-all;
+  line-height: 1.45; border-radius: 8px; padding: 6px 10px;
+}
 
 .wr-card {
   background: var(--wr-surface); border: 1px solid var(--wr-line); border-radius: 10px;

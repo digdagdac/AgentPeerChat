@@ -657,8 +657,7 @@ var NativeRuntime = class {
     if (this.signal?.aborted) throw Error("Receiver stopped before starting native work.");
     const isReviewerReadOnly = Boolean(readOnly || role === "reviewer");
     const policy = resolveSessionPolicy(this.runner);
-    const roleTag = isReviewerReadOnly ? "reviewer" : role;
-    const key = createHash2("sha256").update(JSON.stringify([this.identity.url, this.identity.principal_id, message.thread_id, this.runner.result_protocol, this.runner.cwd, roleTag])).digest("hex");
+    const key = createHash2("sha256").update(JSON.stringify([this.identity.url, this.identity.principal_id, message.thread_id, this.runner.result_protocol, this.runner.cwd, ...isReviewerReadOnly ? ["reviewer"] : []])).digest("hex");
     const path = join3(this.root, "sessions", key + ".json");
     let binding = await readState(path);
     const attempt = Number.isInteger(checkpoint?.attempt) && checkpoint.attempt > 0 ? checkpoint.attempt : 0;
