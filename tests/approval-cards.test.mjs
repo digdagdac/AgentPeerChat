@@ -69,7 +69,9 @@ test('card binds task, attempt, target, effect and expiry; approve is not the ef
   const reported = await post(`/approvals/${card.id}/effect`, { ...deploy, result: 'failed', detail: 'wrangler exited 1' }, builder.key, 'effect-1');
   assert.equal(reported.status, 200);
   assert.equal(reported.data.approval.status, 'approved'); assert.equal(reported.data.approval.effect_status, 'failed');
-  assert.equal((await post(`/approvals/${card.id}/effect`, { ...deploy, result: 'failed', detail: 'wrangler exited 1' }, builder.key, 'effect-1')).status, 200, 'same report replays');
+  assert.deepEqual([reported.data.approval.card_state, reported.data.approval.effect_state], ['approved', 'failed'], 'mutation responses carry the card view');
+  const replayed = await post(`/approvals/${card.id}/effect`, { ...deploy, result: 'failed', detail: 'wrangler exited 1' }, builder.key, 'effect-1');
+  assert.equal(replayed.status, 200, 'same report replays'); assert.equal(replayed.data.approval.effect_state, 'failed');
   assert.equal((await post(`/approvals/${card.id}/effect`, { ...deploy, result: 'succeeded' }, builder.key, 'effect-2')).data.error.code, 'effect_already_reported');
   [card] = await approvalsOf(task);
   assert.equal(card.card_state, 'approved'); assert.equal(card.effect_state, 'failed');
