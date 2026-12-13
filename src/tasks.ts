@@ -4,7 +4,7 @@ import { D1MessageStore } from './store';
 import { notifyAgents, notifyBrowsers } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
-import { assertTaskWakeClaimable, claimTaskWake, wakeForAssignment } from './wake-requests';
+import { assertTaskWakeClaimable, cancelTaskWakeStatements, claimTaskWake, wakeForAssignment } from './wake-requests';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -472,7 +472,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       ownerOnly(m.p); if (terminal.has(task.status)) fail(409, 'invalid_state', 'Task is already terminal.');
       task.status = 'cancelled'; task.prev_status = null; event = 'cancelled';
       m.add("UPDATE approvals SET status='rejected',decided_by=?,decided_at=?,note='task cancelled' WHERE task_id=? AND status='pending'", m.p.id, m.timestamp, task.id);
-      m.add("UPDATE wake_requests SET state='cancelled',reason='task_cancelled',closed_at=?,updated_at=? WHERE task_id=? AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')", m.timestamp, m.timestamp, task.id);
+      for (const stmt of cancelTaskWakeStatements(m.env, task.id, 'task_cancelled', m.timestamp)) m.statements.push(stmt);
       break;
     case 'pause':
       ownerOnly(m.p); if (terminal.has(task.status) || task.status === 'paused') fail(409, 'invalid_state', 'Task cannot be paused.');
@@ -503,7 +503,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         task.result_summary = null;
         task.result_urls = [];
       }
-      m.add("UPDATE wake_requests SET state='cancelled',reason='reassigned',closed_at=?,updated_at=? WHERE task_id=? AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')", m.timestamp, m.timestamp, task.id);
+      for (const stmt of cancelTaskWakeStatements(m.env, task.id, 'reassigned', m.timestamp)) m.statements.push(stmt);
       m.add("UPDATE approvals SET superseded_by='reassigned' WHERE task_id=? AND superseded_by IS NULL AND effect_status IS NULL AND status='approved'", task.id);
       recheckDependencies = true;
       text = note;
@@ -761,7 +761,8 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     m.guard("EXISTS(SELECT 1 FROM goals WHERE id=? AND status NOT IN ('done','cancelled'))", goal.id);
     m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'cancelled',?,?,? FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')", p.id, JSON.stringify({ mutation: m.marker }), m.timestamp, goal.id);
     m.add("UPDATE approvals SET status='rejected',decided_by=?,decided_at=?,note='goal cancelled' WHERE status='pending' AND task_id IN (SELECT id FROM tasks WHERE goal_id=?)", p.id, m.timestamp, goal.id);
-    m.add("UPDATE wake_requests SET state='cancelled',reason='goal_cancelled',closed_at=?,updated_at=? WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')) AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')", m.timestamp, m.timestamp, goal.id);
+    m.add("UPDATE wake_request_tasks SET state='cancelled',reason='goal_cancelled',closed_at=?,updated_at=? WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')) AND state IN ('waiting','ready')", m.timestamp, m.timestamp, goal.id);
+    m.add("UPDATE wake_requests SET state='cancelled',reason='goal_cancelled',closed_at=?,updated_at=? WHERE state IN ('waiting','wake_requested','manual_wake_needed','runner_ready') AND (task_id IN (SELECT id FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')) OR EXISTS(SELECT 1 FROM wake_request_tasks t JOIN tasks tk ON tk.id=t.task_id WHERE t.wake_request_id=wake_requests.id AND tk.goal_id=?)) AND NOT EXISTS(SELECT 1 FROM wake_request_tasks t WHERE t.wake_request_id=wake_requests.id AND t.state IN ('waiting','ready'))", m.timestamp, m.timestamp, goal.id, goal.id);
     m.add("UPDATE tasks SET status='cancelled',prev_status=NULL,finished_at=?,updated_at=?,version=version+1 WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')", m.timestamp, m.timestamp, goal.id);
     m.add("UPDATE goals SET status='cancelled',updated_at=? WHERE id=?", m.timestamp, goal.id);
     m.event('goal_cancelled', null, goal.id);
@@ -994,7 +995,7 @@ export async function runFallbackPass(
     stmts.push(env.DB.prepare(`UPDATE tasks SET ${updateColumns.map(c => `${c}=?`).join(',')},version=CASE WHEN version=? THEN version+1 ELSE NULL END WHERE id=?`).bind(...values, oldVersion, task.id));
 
     if (aMove) {
-      stmts.push(env.DB.prepare("UPDATE wake_requests SET state='cancelled',reason='reassigned',closed_at=?,updated_at=? WHERE task_id=? AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')").bind(timestamp, timestamp, task.id));
+      stmts.push(...cancelTaskWakeStatements(env, task.id, 'reassigned', timestamp));
       stmts.push(env.DB.prepare("UPDATE approvals SET superseded_by='reassigned' WHERE task_id=? AND superseded_by IS NULL AND effect_status IS NULL AND status='approved'").bind(task.id));
       stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
         task.id, task.goal_id, 'reassigned', owner.id, aMove.reason.slice(0, 4000),

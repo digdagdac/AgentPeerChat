@@ -5,25 +5,33 @@ import { notifyBrowsers, receiverConnected } from './realtime';
 import { notifyPush } from './push';
 import type { WakeFireResult } from './wake-webhook';
 
-// WakeRequest: one in-flight wake per machine (MVP: one machine per Agent, so
-// machine_id is the Agent principal ID). States, in order:
+// WakeRequest: one physical in-flight wake per machine, linked to 0..N tasks via
+// wake_request_tasks (migration 0025). Physical states:
 //   waiting -> wake_requested -> runner_ready -> claimed
 // with manual_wake_needed when no automatic path can deliver, and expired /
-// cancelled as closed outcomes. Adapter input is limited to machine_id,
-// wake_attempt_id and deadline_at: never message text, credentials or commands.
-// The owner is notified at most once per request (expiry or manual wake), and a
-// notification failure is recorded beside the request, never in its state.
+// cancelled as closed outcomes. Per-task links track waiting -> ready -> claimed
+// (or expired / cancelled) independently so cancelling or claiming one task never
+// disrupts another task sharing the same machine wake.
 
 export type WakeAdapter = 'routine_webhook' | 'lan_relay' | 'manual';
 export type WakeState = 'waiting' | 'wake_requested' | 'manual_wake_needed' | 'runner_ready' | 'claimed' | 'expired' | 'cancelled';
+export type WakeTaskState = 'waiting' | 'ready' | 'claimed' | 'expired' | 'cancelled';
 export const WAKE_TEST_LIMIT_MS = 5 * 60_000;
 const adapters = new Set<WakeAdapter>(['routine_webhook', 'lan_relay', 'manual']);
 const PRE_READY: WakeState[] = ['waiting', 'wake_requested', 'manual_wake_needed'];
 const OPEN: WakeState[] = [...PRE_READY, 'runner_ready'];
+const OPEN_TASK_STATES: WakeTaskState[] = ['waiting', 'ready'];
 const RELAY_REDISPATCH_MS = 30_000;
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 const iso = (ms: number) => new Date(ms).toISOString();
 const list = (values: readonly string[]) => values.map(() => '?').join(',');
+const canonical = (value: unknown): string => JSON.stringify(
+  value && typeof value === 'object'
+    ? Array.isArray(value)
+      ? value.map(v => JSON.parse(canonical(v)))
+      : Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, JSON.parse(canonical(v))]))
+    : value
+);
 
 export interface WakeRequestRow {
   id: string; principal_id: string; task_id: string | null; adapter: WakeAdapter; relay_id: string | null; state: WakeState;
@@ -31,24 +39,66 @@ export interface WakeRequestRow {
   dispatched_at: string | null; accepted_at: string | null; ready_at: string | null; claimed_at: string | null; closed_at: string | null;
   owner_notified_at: string | null; notify_result: 'sent' | 'failed' | null; created_at: string; updated_at: string;
 }
+export interface WakeRequestTaskRow {
+  wake_request_id: string; task_id: string; principal_id: string; assignment_id: string | null; attempt: number;
+  state: WakeTaskState; reason: string | null; deadline_at: string; ready_at: string | null; claimed_at: string | null;
+  closed_at: string | null; created_at: string; updated_at: string;
+}
+export interface TaskWakeCounterRow {
+  task_id: string; machine_id: string; machine_generation: number; consecutive_expired_count: number;
+  last_wake_id: string | null; last_event_at: string | null; last_ready_at: string | null; last_ready_wake_id: string | null; updated_at: string;
+}
+export interface AgentMachineRow {
+  principal_id: string; machine_id: string; generation: number; multi_task_wake: number; updated_at: string;
+}
 interface RelayRow { id: string; name: string; token_hash: string; targets: string; created_by: string; created_at: string; last_seen_at: string | null; revoked_at: string | null }
+interface DispatchClaimRow { wake_request_id: string; dispatch_id: string; holder: string; state: 'claimed' | 'accepted' | 'uncertain' | 'rejected'; http_status: number | null; claimed_at: string; updated_at: string }
 
-export function publicWakeRequest(r: WakeRequestRow) {
-  return { id: r.id, wake_attempt_id: r.id, machine_id: r.principal_id, principal_id: r.principal_id, task_id: r.task_id,
+export function publicWakeRequest(r: WakeRequestRow, links?: WakeRequestTaskRow[]) {
+  return {
+    id: r.id, wake_attempt_id: r.id, machine_id: r.principal_id, principal_id: r.principal_id, task_id: r.task_id,
     adapter: r.adapter, relay_id: r.relay_id, state: r.state, reason: r.reason, deadline_at: r.deadline_at,
     dispatch_attempts: r.dispatch_attempts, last_http_status: r.last_http_status, dispatched_at: r.dispatched_at,
     accepted_at: r.accepted_at, ready_at: r.ready_at, claimed_at: r.claimed_at, closed_at: r.closed_at,
-    owner_notified_at: r.owner_notified_at, notify_result: r.notify_result, created_at: r.created_at, updated_at: r.updated_at };
+    owner_notified_at: r.owner_notified_at, notify_result: r.notify_result, created_at: r.created_at, updated_at: r.updated_at,
+    ...(links ? { task_links: links } : {})
+  };
 }
 const publicRelay = (r: RelayRow) => ({ id: r.id, name: r.name, targets: JSON.parse(r.targets) as string[], created_at: r.created_at,
   last_seen_at: r.last_seen_at, revoked_at: r.revoked_at });
 
+export async function getAgentMachine(env: Env, principalId: string): Promise<AgentMachineRow> {
+  const row = await env.DB.prepare('SELECT * FROM agent_machines WHERE principal_id=?').bind(principalId).first<AgentMachineRow>();
+  if (row) return row;
+  return { principal_id: principalId, machine_id: principalId, generation: 1, multi_task_wake: 0, updated_at: '' };
+}
+
 async function getRequest(env: Env, requestId: string) {
   return env.DB.prepare('SELECT * FROM wake_requests WHERE id=?').bind(requestId).first<WakeRequestRow>();
 }
+export async function getWakeTaskLinks(env: Env, requestId: string) {
+  return (await env.DB.prepare('SELECT * FROM wake_request_tasks WHERE wake_request_id=? ORDER BY created_at,task_id').bind(requestId).all<WakeRequestTaskRow>()).results;
+}
 
-// Compare-and-set transition. Returns the updated row, or null when the request
-// was no longer in one of the expected states (a concurrent writer won).
+// Shared task_mutations idempotency for wake endpoints (Q3). Caller permissions are
+// always checked before calling wakeIdemBegin, so unauthorized callers never read old receipts.
+async function wakeIdemBegin(request: Request, env: Env, p: Principal, path: string, b: Record<string, unknown>) {
+  const rawKey = request.headers.get('Idempotency-Key');
+  if (rawKey === null) return { key: null as string | null, requestHash: null as string | null, replay: null as Response | null };
+  const key = str(rawKey, 'Idempotency-Key', 128);
+  const requestHash = await hash(`${request.method} ${path}\n${canonical(b)}`);
+  const row = await env.DB.prepare('SELECT request_hash,response FROM task_mutations WHERE actor_id=? AND idempotency_key=?').bind(p.id, key).first<{ request_hash: string; response: string }>();
+  if (!row) return { key, requestHash, replay: null };
+  if (row.request_hash !== requestHash) fail(409, 'idempotency_conflict', 'This key was used for a different request.');
+  return { key, requestHash, replay: json(JSON.parse(row.response).payload, 200) };
+}
+async function wakeIdemSave(env: Env, p: Principal, key: string | null, requestHash: string | null, payload: unknown, origin: string, nowIso: string) {
+  if (!key || !requestHash) return;
+  await env.DB.prepare('INSERT OR IGNORE INTO task_mutations(actor_id,idempotency_key,request_hash,response,created_at) VALUES(?,?,?,?,?)')
+    .bind(p.id, key, requestHash, JSON.stringify({ payload, origin }), nowIso).run();
+}
+
+// Compare-and-set transition on the physical wake request.
 async function transition(env: Env, requestId: string, from: WakeState[], to: WakeState, nowMs: number,
   fields: Record<string, string | number | null> = {}, extra = '', extraValues: (string | number)[] = []) {
   const closing = ['claimed', 'expired', 'cancelled'].includes(to);
@@ -58,8 +108,59 @@ async function transition(env: Env, requestId: string, from: WakeState[], to: Wa
     .bind(to, iso(nowMs), ...entries.map(([, v]) => v), requestId, ...from, ...extraValues).first<WakeRequestRow>();
 }
 
-// Owner notice. Sent from the Agent's own identity into its direct chat with the
-// owner, so it appears where the owner already talks to that Agent.
+// Statements to cancel a single task's wake link inside an existing D1 batch (reassign/cancel).
+// Closes the parent physical wake ONLY when no other open task links remain on it.
+export function cancelTaskWakeStatements(env: Env, taskId: string, reason: string, timestamp: string): D1PreparedStatement[] {
+  return [
+    env.DB.prepare(`UPDATE wake_request_tasks SET state='cancelled',reason=?,closed_at=?,updated_at=?
+      WHERE task_id=? AND state IN (${list(OPEN_TASK_STATES)})`).bind(reason, timestamp, timestamp, taskId, ...OPEN_TASK_STATES),
+    env.DB.prepare(`UPDATE wake_requests SET state='cancelled',reason=?,closed_at=?,updated_at=?
+      WHERE state IN (${list(OPEN)})
+        AND (task_id=? OR EXISTS(SELECT 1 FROM wake_request_tasks t WHERE t.wake_request_id=wake_requests.id AND t.task_id=?))
+        AND NOT EXISTS(SELECT 1 FROM wake_request_tasks t WHERE t.wake_request_id=wake_requests.id AND t.state IN (${list(OPEN_TASK_STATES)}))`)
+      .bind(reason, timestamp, timestamp, ...OPEN, taskId, taskId, ...OPEN_TASK_STATES)
+  ];
+}
+
+// Record one consecutive expiry for (task_id, machine_id) per distinct wake_request_id.
+// Skips internal retries, user cancellations, limit stops, and out-of-order expiries older
+// than the latest valid ready observation on the current machine generation.
+async function recordTaskWakeExpiry(env: Env, wakeId: string, wakeCreatedAt: string, principalId: string, taskId: string, nowIso: string) {
+  const machine = await getAgentMachine(env, principalId);
+  const counted = await env.DB.prepare('INSERT OR IGNORE INTO task_wake_expiry_counted(wake_request_id,task_id,machine_id,counted_at) VALUES(?,?,?,?) RETURNING wake_request_id')
+    .bind(wakeId, taskId, machine.machine_id, nowIso).first<{ wake_request_id: string }>();
+  if (!counted) return;
+  const existing = await env.DB.prepare('SELECT * FROM task_wake_counters WHERE task_id=? AND machine_id=?').bind(taskId, machine.machine_id).first<TaskWakeCounterRow>();
+  if (existing) {
+    if (existing.machine_generation > machine.generation) return;
+    if (existing.machine_generation === machine.generation && existing.last_ready_at && existing.last_ready_at >= wakeCreatedAt) return;
+    const nextCount = existing.machine_generation === machine.generation ? existing.consecutive_expired_count + 1 : 1;
+    await env.DB.prepare(`UPDATE task_wake_counters SET machine_generation=?,consecutive_expired_count=?,last_wake_id=?,last_event_at=?,updated_at=?
+      WHERE task_id=? AND machine_id=? AND (last_ready_at IS NULL OR last_ready_at < ?)`)
+      .bind(machine.generation, nextCount, wakeId, nowIso, nowIso, taskId, machine.machine_id, wakeCreatedAt).run();
+  } else {
+    await env.DB.prepare(`INSERT OR IGNORE INTO task_wake_counters(task_id,machine_id,machine_generation,consecutive_expired_count,last_wake_id,last_event_at,updated_at)
+      VALUES(?,?,?,1,?,?,?)`).bind(taskId, machine.machine_id, machine.generation, wakeId, nowIso, nowIso).run();
+  }
+}
+
+async function resetTaskWakeCounterOnReady(env: Env, wakeId: string, principalId: string, taskId: string, nowIso: string) {
+  const machine = await getAgentMachine(env, principalId);
+  await env.DB.prepare(`INSERT INTO task_wake_counters(task_id,machine_id,machine_generation,consecutive_expired_count,last_wake_id,last_event_at,last_ready_at,last_ready_wake_id,updated_at)
+    VALUES(?,?,?,0,?,?,?,?,?)
+    ON CONFLICT(task_id,machine_id) DO UPDATE SET
+      machine_generation=excluded.machine_generation,
+      consecutive_expired_count=0,
+      last_wake_id=excluded.last_wake_id,
+      last_event_at=excluded.last_event_at,
+      last_ready_at=excluded.last_ready_at,
+      last_ready_wake_id=excluded.last_ready_wake_id,
+      updated_at=excluded.updated_at
+    WHERE task_wake_counters.machine_generation <= excluded.machine_generation
+      AND (task_wake_counters.last_ready_at IS NULL OR task_wake_counters.last_ready_at <= excluded.last_ready_at)`)
+    .bind(taskId, machine.machine_id, machine.generation, wakeId, nowIso, nowIso, wakeId, nowIso).run();
+}
+
 async function sendOwnerNotice(env: Env, ctx: ExecutionContext | undefined, origin: string, row: WakeRequestRow, kind: 'expired' | 'manual') {
   const owner = await env.DB.prepare("SELECT id,name FROM principals WHERE kind='owner'").first<{ id: string; name: string }>();
   const agent = await env.DB.prepare('SELECT id,name FROM principals WHERE id=?').bind(row.principal_id).first<{ id: string; name: string }>();
@@ -81,9 +182,6 @@ async function sendOwnerNotice(env: Env, ctx: ExecutionContext | undefined, orig
   }
 }
 
-// At most once per request: the claim is written before sending, so a crash or a
-// concurrent expiry sweep cannot produce a second notice. Failures are recorded
-// in notify_result only; the request state is never touched here.
 export async function notifyOwnerOnce(env: Env, ctx: ExecutionContext | undefined, origin: string, row: WakeRequestRow, kind: 'expired' | 'manual', nowMs = Date.now()) {
   let claimed: { id: string } | null = null;
   try {
@@ -97,14 +195,35 @@ export async function notifyOwnerOnce(env: Env, ctx: ExecutionContext | undefine
   catch { console.warn(JSON.stringify({ code: 'wake_notice_record_failed' })); }
 }
 
-// Close every pre-ready request past its deadline, then notify. Safe to call
-// from any read path and from the cron sweep; each row expires exactly once.
+// Close every pre-ready task link and physical wake request past its deadline,
+// updating per-(task, machine) consecutive expiry counters exactly once per wake.
 export async function expireDueWakeRequests(env: Env, ctx: ExecutionContext | undefined, origin: string, nowMs = Date.now(), principalId?: string) {
+  const nowIso = iso(nowMs);
+  const expiredLinks = (await env.DB.prepare(`UPDATE wake_request_tasks SET state='expired',updated_at=?,closed_at=?,
+      reason=CASE WHEN reason IS NULL THEN 'deadline_passed' ELSE reason || '; deadline_passed' END
+    WHERE state='waiting' AND deadline_at<=?${principalId ? ' AND principal_id=?' : ''} RETURNING *`)
+    .bind(nowIso, nowIso, nowIso, ...(principalId ? [principalId] : [])).all<WakeRequestTaskRow>()).results;
+  for (const link of expiredLinks) {
+    const parent = await getRequest(env, link.wake_request_id);
+    await recordTaskWakeExpiry(env, link.wake_request_id, parent?.created_at ?? link.created_at, link.principal_id, link.task_id, nowIso);
+  }
   const rows = (await env.DB.prepare(`UPDATE wake_requests SET state='expired',updated_at=?,closed_at=?,
       reason=CASE WHEN reason IS NULL THEN 'deadline_passed' ELSE reason || '; deadline_passed' END
     WHERE state IN (${list(PRE_READY)}) AND deadline_at<=?${principalId ? ' AND principal_id=?' : ''} RETURNING *`)
-    .bind(iso(nowMs), iso(nowMs), ...PRE_READY, iso(nowMs), ...(principalId ? [principalId] : [])).all<WakeRequestRow>()).results;
-  for (const row of rows) await notifyOwnerOnce(env, ctx, origin, row, 'expired', nowMs);
+    .bind(nowIso, nowIso, ...PRE_READY, nowIso, ...(principalId ? [principalId] : [])).all<WakeRequestRow>()).results;
+  for (const row of rows) {
+    // Also expire any remaining waiting links whose parent physical deadline passed.
+    const cascadeLinks = (await env.DB.prepare(`UPDATE wake_request_tasks SET state='expired',updated_at=?,closed_at=?,
+        reason=CASE WHEN reason IS NULL THEN 'deadline_passed' ELSE reason || '; deadline_passed' END
+      WHERE wake_request_id=? AND state='waiting' RETURNING *`).bind(nowIso, nowIso, row.id).all<WakeRequestTaskRow>()).results;
+    for (const link of cascadeLinks) {
+      await recordTaskWakeExpiry(env, row.id, row.created_at, link.principal_id, link.task_id, nowIso);
+    }
+    if (row.task_id && !expiredLinks.some(l => l.wake_request_id === row.id && l.task_id === row.task_id) && !cascadeLinks.some(l => l.task_id === row.task_id)) {
+      await recordTaskWakeExpiry(env, row.id, row.created_at, row.principal_id, row.task_id, nowIso);
+    }
+    await notifyOwnerOnce(env, ctx, origin, row, 'expired', nowMs);
+  }
   return rows;
 }
 
@@ -122,35 +241,55 @@ async function fireRoutine(env: Env, row: WakeRequestRow): Promise<WakeFireResul
   return response.json<WakeFireResult>();
 }
 
-async function dispatch(env: Env, ctx: ExecutionContext | undefined, origin: string, row: WakeRequestRow, nowMs: number, sleep: (ms: number) => Promise<void>) {
+// Persistent dispatch claim prevents concurrent Worker/Cron callers from firing a
+// non-idempotent external wake twice. Uncertain delivery stays pending confirmation.
+async function dispatch(env: Env, ctx: ExecutionContext | undefined, origin: string, row: WakeRequestRow, nowMs: number, sleep: (ms: number) => Promise<void>, holder = 'realtime') {
   if (row.adapter === 'manual') return manual(env, ctx, origin, row, 'manual_adapter', nowMs);
   if (row.adapter === 'lan_relay') {
     const relay = row.relay_id ? await env.DB.prepare('SELECT * FROM wake_relays WHERE id=? AND revoked_at IS NULL').bind(row.relay_id).first<RelayRow>() : null;
     if (!relay || !(JSON.parse(relay.targets) as string[]).includes(row.principal_id)) return manual(env, ctx, origin, row, 'relay_unavailable', nowMs);
-    return row; // The relay collects it on its next poll.
+    return row;
   }
   if (!env.NOTIFICATIONS) return manual(env, ctx, origin, row, 'adapter_unavailable', nowMs);
   let current = row;
+  const dispatchId = id('wdisp');
   for (let attempt = 1; attempt <= 2; attempt++) {
+    const claimNow = iso(Date.now());
+    let claim: DispatchClaimRow | null;
+    if (attempt === 1) {
+      claim = await env.DB.prepare(`INSERT OR IGNORE INTO wake_dispatch_claims(wake_request_id,dispatch_id,holder,state,claimed_at,updated_at)
+        VALUES(?,?,?,'claimed',?,?) RETURNING *`).bind(current.id, dispatchId, holder, claimNow, claimNow).first<DispatchClaimRow>();
+    } else {
+      claim = await env.DB.prepare(`UPDATE wake_dispatch_claims SET state='claimed',holder=?,updated_at=?
+        WHERE wake_request_id=? AND state='rejected' RETURNING *`).bind(holder, claimNow, current.id).first<DispatchClaimRow>();
+    }
+    if (!claim) return await getRequest(env, current.id) ?? current;
     const marked = await env.DB.prepare(`UPDATE wake_requests SET dispatch_attempts=dispatch_attempts+1,dispatched_at=?,updated_at=? WHERE id=? AND state='waiting' RETURNING *`)
       .bind(iso(Date.now()), iso(Date.now()), current.id).first<WakeRequestRow>();
     if (!marked) return await getRequest(env, current.id) ?? current;
     current = marked;
     let result: WakeFireResult;
     try { result = await fireRoutine(env, current); }
-    catch { return manual(env, ctx, origin, current, 'adapter_unavailable', Date.now()); }
-    if (!result.configured) return manual(env, ctx, origin, current, 'adapter_unconfigured', Date.now());
+    catch {
+      await env.DB.prepare("UPDATE wake_dispatch_claims SET state='uncertain',updated_at=? WHERE wake_request_id=?").bind(iso(Date.now()), current.id).run();
+      return manual(env, ctx, origin, current, 'adapter_unavailable', Date.now());
+    }
+    if (!result.configured) {
+      await env.DB.prepare("UPDATE wake_dispatch_claims SET state='rejected',updated_at=? WHERE wake_request_id=?").bind(iso(Date.now()), current.id).run();
+      return manual(env, ctx, origin, current, 'adapter_unconfigured', Date.now());
+    }
     if (result.accepted) {
+      await env.DB.prepare("UPDATE wake_dispatch_claims SET state='accepted',http_status=?,updated_at=? WHERE wake_request_id=?").bind(result.status, iso(Date.now()), current.id).run();
       return await transition(env, current.id, ['waiting'], 'wake_requested', Date.now(), { accepted_at: iso(Date.now()), last_http_status: result.status, reason: null })
         ?? await getRequest(env, current.id) ?? current;
     }
     if (result.status === null) {
-      // Delivery uncertain: the provider may have started a run. Never repeat a
-      // non-idempotent trigger; let the deadline decide and notify then.
+      // Delivery uncertain: provider may have started a run. Never repeat; hold for confirmation.
+      await env.DB.prepare("UPDATE wake_dispatch_claims SET state='uncertain',updated_at=? WHERE wake_request_id=?").bind(iso(Date.now()), current.id).run();
       await env.DB.prepare("UPDATE wake_requests SET reason='dispatch_uncertain',updated_at=? WHERE id=? AND state='waiting'").bind(iso(Date.now()), current.id).run();
       return await getRequest(env, current.id) ?? current;
     }
-    // Explicit non-acceptance. One retry inside the deadline for transient codes.
+    await env.DB.prepare("UPDATE wake_dispatch_claims SET state='rejected',http_status=?,updated_at=? WHERE wake_request_id=?").bind(result.status, iso(Date.now()), current.id).run();
     const retryable = result.status === 408 || result.status === 429 || result.status >= 500;
     const delay = Math.min(result.retry_after_ms ?? 1000, 3000);
     if (attempt === 1 && retryable && Date.now() + delay < Date.parse(current.deadline_at)) {
@@ -163,35 +302,96 @@ async function dispatch(env: Env, ctx: ExecutionContext | undefined, origin: str
   return await getRequest(env, current.id) ?? current;
 }
 
-export interface WakeOptions { taskId?: string | null; requestedBy: string; nowMs?: number; sleep?: (ms: number) => Promise<void> }
+// Cron recovery for wakes that crashed between INSERT(state='waiting') and dispatch().
+// Only picks up wakes with NO dispatch claim (proven never sent). Never re-fires uncertain deliveries.
+export async function recoverUndispatchedWakes(env: Env, ctx: ExecutionContext | undefined, origin: string, nowMs = Date.now()) {
+  const nowIso = iso(nowMs);
+  const rows = (await env.DB.prepare(`SELECT w.* FROM wake_requests w
+    WHERE w.state='waiting' AND w.adapter='routine_webhook' AND w.deadline_at>?
+      AND w.dispatch_attempts=0
+      AND NOT EXISTS(SELECT 1 FROM wake_dispatch_claims c WHERE c.wake_request_id=w.id)
+    ORDER BY w.created_at ASC LIMIT 20`).bind(nowIso).all<WakeRequestRow>()).results;
+  let recovered = 0;
+  for (const row of rows) {
+    await dispatch(env, ctx, origin, row, nowMs, ms => new Promise(r => setTimeout(r, ms)), 'cron');
+    recovered++;
+  }
+  return recovered;
+}
+
+async function attachTaskLink(env: Env, open: WakeRequestRow, taskId: string, nowMs: number): Promise<WakeRequestTaskRow | null> {
+  const task = await env.DB.prepare('SELECT id,attempt,active_assignment_id,room_id FROM tasks WHERE id=?').bind(taskId).first<{
+    id: string; attempt: number; active_assignment_id: string | null; room_id: string | null;
+  }>();
+  if (!task) return null;
+  const existing = await env.DB.prepare('SELECT * FROM wake_request_tasks WHERE wake_request_id=? AND task_id=?').bind(open.id, taskId).first<WakeRequestTaskRow>();
+  if (existing) return existing;
+  const deadlineMs = Math.min(Date.parse(open.deadline_at), nowMs + WAKE_TEST_LIMIT_MS);
+  const nowIso = iso(nowMs);
+  const state: WakeTaskState = open.state === 'runner_ready' ? 'ready' : 'waiting';
+  await env.DB.prepare(`INSERT OR IGNORE INTO wake_request_tasks(
+      wake_request_id,task_id,principal_id,assignment_id,attempt,state,deadline_at,ready_at,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+    .bind(open.id, taskId, open.principal_id, task.active_assignment_id ?? null, task.attempt, state, iso(deadlineMs), state === 'ready' ? (open.ready_at ?? nowIso) : null, nowIso, nowIso).run();
+  return env.DB.prepare('SELECT * FROM wake_request_tasks WHERE wake_request_id=? AND task_id=?').bind(open.id, taskId).first<WakeRequestTaskRow>();
+}
+
+export interface WakeOptions { taskId?: string | null; requestedBy: string; nowMs?: number; sleep?: (ms: number) => Promise<void>; allowMultiTask?: boolean }
 export async function createWakeRequest(env: Env, ctx: ExecutionContext | undefined, origin: string, principalId: string, options: WakeOptions) {
   const nowMs = options.nowMs ?? Date.now(), sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   const agent = await env.DB.prepare("SELECT id,active FROM principals WHERE id=? AND kind='agent'").bind(principalId).first<{ id: string; active: number }>();
   if (!agent) fail(404, 'not_found', 'Agent not found.');
   if (!agent.active) fail(400, 'invalid_agent', 'Choose an enabled Agent.');
-  if (options.taskId && !await env.DB.prepare('SELECT 1 FROM tasks WHERE id=?').bind(options.taskId).first()) fail(404, 'not_found', 'Task not found.');
+  let taskRow: { id: string; attempt: number; active_assignment_id: string | null; room_id: string | null } | null = null;
+  if (options.taskId) {
+    taskRow = await env.DB.prepare('SELECT id,attempt,active_assignment_id,room_id FROM tasks WHERE id=?').bind(options.taskId).first();
+    if (!taskRow) fail(404, 'not_found', 'Task not found.');
+  }
   await expireDueWakeRequests(env, ctx, origin, nowMs, principalId);
+  const machine = await getAgentMachine(env, principalId);
+  const roomWorkroom = taskRow?.room_id
+    ? await env.DB.prepare('SELECT workroom_mode FROM threads WHERE id=?').bind(taskRow.room_id).first<{ workroom_mode: number }>()
+    : null;
+  const multiEnabled = options.allowMultiTask || machine.multi_task_wake === 1 || roomWorkroom?.workroom_mode === 1;
   const open = await env.DB.prepare(`SELECT * FROM wake_requests WHERE principal_id=? AND state IN (${list(OPEN)})`).bind(principalId, ...OPEN).first<WakeRequestRow>();
-  if (open) return { request: open, created: false };
+  if (open) {
+    let taskLink: WakeRequestTaskRow | null = null;
+    if (options.taskId) {
+      if (open.task_id === options.taskId || multiEnabled) {
+        taskLink = await attachTaskLink(env, open, options.taskId, nowMs);
+      }
+    }
+    return { request: open, task_link: taskLink, created: false };
+  }
   const config = await env.DB.prepare('SELECT adapter,relay_id FROM wake_adapters WHERE principal_id=?').bind(principalId).first<{ adapter: WakeAdapter; relay_id: string | null }>();
   const row: WakeRequestRow = { id: id('wake'), principal_id: principalId, task_id: options.taskId ?? null, adapter: config?.adapter ?? 'manual',
     relay_id: config?.relay_id ?? null, state: 'waiting', reason: null, requested_by: options.requestedBy, deadline_at: iso(nowMs + WAKE_TEST_LIMIT_MS),
     dispatch_attempts: 0, last_http_status: null, dispatched_at: null, accepted_at: null, ready_at: null, claimed_at: null, closed_at: null,
     owner_notified_at: null, notify_result: null, created_at: iso(nowMs), updated_at: iso(nowMs) };
   try {
-    await env.DB.prepare(`INSERT INTO wake_requests(id,principal_id,task_id,adapter,relay_id,state,requested_by,deadline_at,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(row.id, row.principal_id, row.task_id, row.adapter, row.relay_id, row.state, row.requested_by, row.deadline_at, row.created_at, row.updated_at).run();
+    const stmts: D1PreparedStatement[] = [
+      env.DB.prepare(`INSERT INTO wake_requests(id,principal_id,task_id,adapter,relay_id,state,requested_by,deadline_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(row.id, row.principal_id, row.task_id, row.adapter, row.relay_id, row.state, row.requested_by, row.deadline_at, row.created_at, row.updated_at)
+    ];
+    if (taskRow) {
+      stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO wake_request_tasks(
+          wake_request_id,task_id,principal_id,assignment_id,attempt,state,deadline_at,created_at,updated_at
+        ) VALUES(?,?,?,?,?,'waiting',?,?,?)`).bind(row.id, taskRow.id, row.principal_id, taskRow.active_assignment_id ?? null, taskRow.attempt, row.deadline_at, row.created_at, row.updated_at));
+    }
+    await env.DB.batch(stmts);
   } catch (error) {
-    // Lost the race for the machine's single open request: share the winner's.
     const winner = await env.DB.prepare(`SELECT * FROM wake_requests WHERE principal_id=? AND state IN (${list(OPEN)})`).bind(principalId, ...OPEN).first<WakeRequestRow>();
-    if (winner) return { request: winner, created: false };
+    if (winner) {
+      const taskLink = options.taskId && (winner.task_id === options.taskId || multiEnabled) ? await attachTaskLink(env, winner, options.taskId, nowMs) : null;
+      return { request: winner, task_link: taskLink, created: false };
+    }
     throw error;
   }
-  return { request: await dispatch(env, ctx, origin, row, nowMs, sleep), created: true };
+  const dispatched = await dispatch(env, ctx, origin, row, nowMs, sleep);
+  const taskLink = options.taskId ? await env.DB.prepare('SELECT * FROM wake_request_tasks WHERE wake_request_id=? AND task_id=?').bind(row.id, options.taskId).first<WakeRequestTaskRow>() : null;
+  return { request: dispatched, task_link: taskLink, created: true };
 }
 
-// Opt-in automatic wake after a task assignment: only Agents with a configured
-// wake adapter, and only while no receiver is connected. Never throws.
 export async function wakeForAssignment(env: Env, ctx: ExecutionContext | undefined, origin: string, principalId: string, taskId: string, requestedBy: string) {
   try {
     if (!await env.DB.prepare('SELECT 1 FROM wake_adapters WHERE principal_id=?').bind(principalId).first()) return null;
@@ -202,44 +402,86 @@ export async function wakeForAssignment(env: Env, ctx: ExecutionContext | undefi
 
 export async function markRunnerReady(env: Env, ctx: ExecutionContext | undefined, origin: string, principalId: string, requestId: string | null, nowMs = Date.now()) {
   await expireDueWakeRequests(env, ctx, origin, nowMs, principalId);
+  const nowIso = iso(nowMs);
   const row = await env.DB.prepare(`UPDATE wake_requests SET state='runner_ready',ready_at=?,updated_at=?
     WHERE principal_id=? AND state IN (${list(PRE_READY)}) AND deadline_at>?${requestId ? ' AND id=?' : ''} RETURNING *`)
-    .bind(iso(nowMs), iso(nowMs), principalId, ...PRE_READY, iso(nowMs), ...(requestId ? [requestId] : [])).first<WakeRequestRow>();
-  if (row) return row;
+    .bind(nowIso, nowIso, principalId, ...PRE_READY, nowIso, ...(requestId ? [requestId] : [])).first<WakeRequestRow>();
+  if (row) {
+    const readyLinks = (await env.DB.prepare(`UPDATE wake_request_tasks SET state='ready',ready_at=COALESCE(ready_at,?),updated_at=?
+      WHERE wake_request_id=? AND state='waiting' AND deadline_at>? RETURNING *`).bind(nowIso, nowIso, row.id, nowIso).all<WakeRequestTaskRow>()).results;
+    const taskIds = new Set<string>(readyLinks.map(l => l.task_id));
+    if (row.task_id) taskIds.add(row.task_id);
+    for (const taskId of taskIds) {
+      await resetTaskWakeCounterOnReady(env, row.id, principalId, taskId, nowIso);
+    }
+    return row;
+  }
   const existing = requestId
     ? await env.DB.prepare('SELECT * FROM wake_requests WHERE id=? AND principal_id=?').bind(requestId, principalId).first<WakeRequestRow>()
     : await env.DB.prepare('SELECT * FROM wake_requests WHERE principal_id=? ORDER BY created_at DESC,id DESC LIMIT 1').bind(principalId).first<WakeRequestRow>();
+  if (existing && existing.state === 'runner_ready') {
+    const readyLinks = (await env.DB.prepare(`UPDATE wake_request_tasks SET state='ready',ready_at=COALESCE(ready_at,?),updated_at=?
+      WHERE wake_request_id=? AND state='waiting' AND deadline_at>? RETURNING *`).bind(nowIso, nowIso, existing.id, nowIso).all<WakeRequestTaskRow>()).results;
+    for (const link of readyLinks) {
+      await resetTaskWakeCounterOnReady(env, existing.id, principalId, link.task_id, nowIso);
+    }
+  }
   return existing;
 }
 
-// A v1 receiver that polls its inbox is, for wake purposes, a ready runner.
 export async function inboxReadyHint(env: Env, ctx: ExecutionContext | undefined, origin: string, principalId: string) {
   try { await markRunnerReady(env, ctx, origin, principalId, null); }
   catch { console.warn(JSON.stringify({ code: 'wake_ready_hint_deferred' })); }
 }
 
-// Starting a task is the v1 claim. A task whose latest wake request for this
-// Agent expired cannot be started from that stale wake: the owner requests a
-// new wake or reassigns. Only applies to Agents that opted into wake adapters.
 export async function assertTaskWakeClaimable(env: Env, principalId: string, taskId: string, nowMs = Date.now()) {
   if (!await env.DB.prepare('SELECT 1 FROM wake_adapters WHERE principal_id=?').bind(principalId).first()) return;
+  const latestLink = await env.DB.prepare(`SELECT t.*, w.state AS parent_state, w.deadline_at AS parent_deadline_at
+    FROM wake_request_tasks t JOIN wake_requests w ON w.id=t.wake_request_id
+    WHERE t.principal_id=? AND t.task_id=? ORDER BY t.created_at DESC,t.wake_request_id DESC LIMIT 1`)
+    .bind(principalId, taskId).first<WakeRequestTaskRow & { parent_state: WakeState; parent_deadline_at: string }>();
+  if (latestLink) {
+    const expired = latestLink.state === 'expired'
+      || latestLink.parent_state === 'expired'
+      || latestLink.state === 'waiting' && (Date.parse(latestLink.deadline_at) <= nowMs || Date.parse(latestLink.parent_deadline_at) <= nowMs);
+    if (expired) fail(409, 'wake_expired', 'This wake expired. Ask the owner for a new wake or a reassignment.');
+    return;
+  }
   const latest = await env.DB.prepare('SELECT * FROM wake_requests WHERE principal_id=? AND task_id=? ORDER BY created_at DESC,id DESC LIMIT 1').bind(principalId, taskId).first<WakeRequestRow>();
   if (!latest) return;
   const expired = latest.state === 'expired' || PRE_READY.includes(latest.state) && Date.parse(latest.deadline_at) <= nowMs;
   if (expired) fail(409, 'wake_expired', 'This wake expired. Ask the owner for a new wake or a reassignment.');
 }
+
 export async function claimTaskWake(env: Env, principalId: string, taskId: string, nowMs = Date.now()) {
+  const nowIso = iso(nowMs);
   try {
-    await env.DB.prepare(`UPDATE wake_requests SET state='claimed',ready_at=COALESCE(ready_at,?),claimed_at=?,closed_at=?,updated_at=?
-      WHERE principal_id=? AND (task_id=? OR task_id IS NULL) AND (state='runner_ready' OR state IN (${list(PRE_READY)}) AND deadline_at>?)`)
-      .bind(iso(nowMs), iso(nowMs), iso(nowMs), iso(nowMs), principalId, taskId, ...PRE_READY, iso(nowMs)).run();
+    const claimedLinks = (await env.DB.prepare(`UPDATE wake_request_tasks SET state='claimed',ready_at=COALESCE(ready_at,?),claimed_at=?,closed_at=?,updated_at=?
+      WHERE principal_id=? AND task_id=? AND (state='ready' OR state='waiting' AND deadline_at>?) RETURNING *`)
+      .bind(nowIso, nowIso, nowIso, nowIso, principalId, taskId, nowIso).all<WakeRequestTaskRow>()).results;
+    for (const link of claimedLinks) {
+      await resetTaskWakeCounterOnReady(env, link.wake_request_id, principalId, taskId, nowIso);
+      await env.DB.prepare(`UPDATE wake_requests SET state='claimed',ready_at=COALESCE(ready_at,?),claimed_at=?,closed_at=?,updated_at=?
+        WHERE id=? AND (state='runner_ready' OR state IN (${list(PRE_READY)}) AND deadline_at>?)
+          AND NOT EXISTS(SELECT 1 FROM wake_request_tasks t WHERE t.wake_request_id=wake_requests.id AND t.state IN (${list(OPEN_TASK_STATES)}))`)
+        .bind(nowIso, nowIso, nowIso, nowIso, link.wake_request_id, ...PRE_READY, nowIso, ...OPEN_TASK_STATES).run();
+    }
+    // Legacy wake rows without wake_request_tasks entries.
+    if (!claimedLinks.length) {
+      const legacy = await env.DB.prepare(`UPDATE wake_requests SET state='claimed',ready_at=COALESCE(ready_at,?),claimed_at=?,closed_at=?,updated_at=?
+        WHERE principal_id=? AND (task_id=? OR task_id IS NULL)
+          AND (state='runner_ready' OR state IN (${list(PRE_READY)}) AND deadline_at>?)
+          AND NOT EXISTS(SELECT 1 FROM wake_request_tasks t WHERE t.wake_request_id=wake_requests.id AND t.state IN (${list(OPEN_TASK_STATES)})) RETURNING *`)
+        .bind(nowIso, nowIso, nowIso, nowIso, principalId, taskId, ...PRE_READY, nowIso, ...OPEN_TASK_STATES).first<WakeRequestRow>();
+      if (legacy) await resetTaskWakeCounterOnReady(env, legacy.id, principalId, taskId, nowIso);
+    }
   } catch { console.warn(JSON.stringify({ code: 'wake_claim_deferred', task_id: taskId })); }
 }
 
-function agentPath(path: string) { return /^\/agents\/([^/]+)\/(wake-adapter|wake-requests)$/.exec(path); }
+function agentPath(path: string) { return /^\/agents\/([^/]+)\/(wake-adapter|wake-requests|machine)$/.exec(path); }
 
 export async function wakeRequestRoutes(request: Request, env: Env, path: string, p: Principal, ctx: ExecutionContext | undefined, origin: string): Promise<Response | null> {
-  const method = request.method, nowMs = Date.now();
+  const method = request.method, nowMs = Date.now(), nowIso = iso(nowMs);
   const ownerOnly = () => { if (p.kind !== 'owner') fail(403, 'forbidden', 'Only the instance owner can do this.'); };
   if (path === '/wake-relays') {
     ownerOnly();
@@ -252,16 +494,15 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
     if (found.length !== targets.length) fail(400, 'invalid_targets', 'targets must be Agents.');
     const relayId = id('wrly'), token = secret('wrl');
     await env.DB.prepare('INSERT INTO wake_relays(id,name,token_hash,targets,created_by,created_at) VALUES(?,?,?,?,?,?)')
-      .bind(relayId, name, await hash(token), JSON.stringify(targets), p.id, iso(nowMs)).run();
+      .bind(relayId, name, await hash(token), JSON.stringify(targets), p.id, nowIso).run();
     const relay = (await env.DB.prepare('SELECT * FROM wake_relays WHERE id=?').bind(relayId).first<RelayRow>())!;
-    // The token is shown once. Only its hash is stored.
     return json({ relay: publicRelay(relay), token }, 201);
   }
   let match = /^\/wake-relays\/([^/]+)$/.exec(path);
   if (match) {
     ownerOnly();
     if (method !== 'DELETE') fail(405, 'method_not_allowed', 'Use DELETE to revoke a relay.');
-    const relay = await env.DB.prepare('UPDATE wake_relays SET revoked_at=COALESCE(revoked_at,?) WHERE id=? RETURNING *').bind(iso(nowMs), match[1]).first<RelayRow>();
+    const relay = await env.DB.prepare('UPDATE wake_relays SET revoked_at=COALESCE(revoked_at,?) WHERE id=? RETURNING *').bind(nowIso, match[1]).first<RelayRow>();
     if (!relay) fail(404, 'not_found', 'Relay not found.');
     return json({ relay: publicRelay(relay) });
   }
@@ -270,6 +511,20 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
     ownerOnly();
     const agent = await env.DB.prepare("SELECT id,active FROM principals WHERE id=? AND kind='agent'").bind(match[1]).first<{ id: string; active: number }>();
     if (!agent) fail(404, 'not_found', 'Agent not found.');
+    if (match[2] === 'machine') {
+      if (method === 'GET') return json({ machine: await getAgentMachine(env, agent.id) });
+      if (method !== 'PUT') fail(405, 'method_not_allowed', 'Use GET or PUT.');
+      const b = await body(request);
+      const current = await getAgentMachine(env, agent.id);
+      const machineId = b.machine_id === undefined ? current.machine_id : str(b.machine_id, 'machine_id', 120);
+      const multiTask = b.multi_task_wake === undefined ? current.multi_task_wake : (typeof b.multi_task_wake === 'boolean' ? (b.multi_task_wake ? 1 : 0) : fail(400, 'invalid_field', 'multi_task_wake must be a boolean.'));
+      const replace = b.replace === true || machineId !== current.machine_id;
+      const nextGen = replace ? current.generation + 1 : current.generation;
+      await env.DB.prepare(`INSERT INTO agent_machines(principal_id,machine_id,generation,multi_task_wake,updated_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(principal_id) DO UPDATE SET machine_id=excluded.machine_id,generation=excluded.generation,multi_task_wake=excluded.multi_task_wake,updated_at=excluded.updated_at`)
+        .bind(agent.id, machineId, nextGen, multiTask, nowIso).run();
+      return json({ machine: await getAgentMachine(env, agent.id) });
+    }
     if (match[2] === 'wake-adapter') {
       if (method === 'GET') return json({ wake_adapter: await env.DB.prepare('SELECT * FROM wake_adapters WHERE principal_id=?').bind(agent.id).first() ?? null, limit_seconds: WAKE_TEST_LIMIT_MS / 1000 });
       if (method === 'DELETE') { await env.DB.prepare('DELETE FROM wake_adapters WHERE principal_id=?').bind(agent.id).run(); return json({ wake_adapter: null }); }
@@ -284,18 +539,26 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
       }
       await env.DB.prepare(`INSERT INTO wake_adapters(principal_id,adapter,relay_id,updated_by,updated_at) VALUES(?,?,?,?,?)
         ON CONFLICT(principal_id) DO UPDATE SET adapter=excluded.adapter,relay_id=excluded.relay_id,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
-        .bind(agent.id, adapter, relayId, p.id, iso(nowMs)).run();
+        .bind(agent.id, adapter, relayId, p.id, nowIso).run();
       return json({ wake_adapter: await env.DB.prepare('SELECT * FROM wake_adapters WHERE principal_id=?').bind(agent.id).first(), limit_seconds: WAKE_TEST_LIMIT_MS / 1000 });
     }
     if (method === 'GET') {
       await expireDueWakeRequests(env, ctx, origin, nowMs, agent.id);
-      return json({ items: (await env.DB.prepare('SELECT * FROM wake_requests WHERE principal_id=? ORDER BY created_at DESC,id DESC LIMIT 50').bind(agent.id).all<WakeRequestRow>()).results.map(publicWakeRequest) });
+      const rows = (await env.DB.prepare('SELECT * FROM wake_requests WHERE principal_id=? ORDER BY created_at DESC,id DESC LIMIT 50').bind(agent.id).all<WakeRequestRow>()).results;
+      const machine = await getAgentMachine(env, agent.id);
+      const counters = (await env.DB.prepare('SELECT * FROM task_wake_counters WHERE machine_id=? AND machine_generation=?').bind(machine.machine_id, machine.generation).all<TaskWakeCounterRow>()).results;
+      return json({ items: rows.map(r => publicWakeRequest(r)), counters });
     }
     if (method !== 'POST') fail(405, 'method_not_allowed', 'Use GET or POST.');
     const b = request.body ? await body(request) : {};
+    const idem = await wakeIdemBegin(request, env, p, path, b);
+    if (idem.replay) return idem.replay;
     const taskId = b.task_id == null ? null : str(b.task_id, 'task_id', 80);
     const result = await createWakeRequest(env, ctx, origin, agent.id, { taskId, requestedBy: p.id, nowMs });
-    return json({ request: publicWakeRequest(result.request), created: result.created, limit_seconds: WAKE_TEST_LIMIT_MS / 1000 }, result.created ? 201 : 200);
+    const links = await getWakeTaskLinks(env, result.request.id);
+    const payload = { request: publicWakeRequest(result.request, links.length ? links : undefined), ...(result.task_link ? { task_link: result.task_link } : {}), created: result.created, limit_seconds: WAKE_TEST_LIMIT_MS / 1000 };
+    await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+    return json(payload, result.created ? 201 : 200);
   }
   if (path === '/wake-requests' && method === 'GET') {
     const url = new URL(request.url), state = url.searchParams.get('state') ?? 'all';
@@ -305,13 +568,14 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
     const where = [...(p.kind === 'agent' ? ['principal_id=?'] : []), ...(state === 'open' ? [`state IN (${list(OPEN)})`] : [])];
     const values = [...(p.kind === 'agent' ? [p.id] : []), ...(state === 'open' ? OPEN : [])];
     const items = (await env.DB.prepare(`SELECT * FROM wake_requests ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC,id DESC LIMIT 100`).bind(...values).all<WakeRequestRow>()).results;
-    return json({ items: items.map(publicWakeRequest), limit_seconds: WAKE_TEST_LIMIT_MS / 1000 });
+    return json({ items: items.map(r => publicWakeRequest(r)), limit_seconds: WAKE_TEST_LIMIT_MS / 1000 });
   }
   if (path === '/wake-requests/ready' && method === 'POST') {
     if (p.kind !== 'agent') fail(403, 'agent_required', 'Use an Agent identity.');
     const row = await markRunnerReady(env, ctx, origin, p.id, null, nowMs);
     if (!row) return json({ request: null });
-    return json({ request: publicWakeRequest(row) });
+    const links = await getWakeTaskLinks(env, row.id);
+    return json({ request: publicWakeRequest(row, links.length ? links : undefined) });
   }
   match = /^\/wake-requests\/([^/]+)(?:\/(ready|claim|cancel))?$/.exec(path);
   if (!match) return null;
@@ -321,30 +585,107 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
   if (!action) {
     if (method !== 'GET') fail(405, 'method_not_allowed', 'Use GET.');
     await expireDueWakeRequests(env, ctx, origin, nowMs, existing.principal_id);
-    return json({ request: publicWakeRequest((await getRequest(env, existing.id))!) });
+    const latest = (await getRequest(env, existing.id))!;
+    const links = await getWakeTaskLinks(env, latest.id);
+    return json({ request: publicWakeRequest(latest, links.length ? links : undefined) });
   }
   if (method !== 'POST') fail(405, 'method_not_allowed', 'Use POST.');
+  const b = request.body ? await body(request) : {};
   if (action === 'cancel') {
     ownerOnly();
+    const idem = await wakeIdemBegin(request, env, p, path, b);
+    if (idem.replay) return idem.replay;
+    const requestedTaskId = b.task_id == null ? null : str(b.task_id, 'task_id', 80);
+    const links = await getWakeTaskLinks(env, existing.id);
+    const openLinks = links.filter(l => OPEN_TASK_STATES.includes(l.state));
+    if (requestedTaskId) {
+      const target = links.find(l => l.task_id === requestedTaskId);
+      if (!target) fail(409, 'task_mismatch', 'This wake request is not linked to the specified task.');
+      if (!OPEN_TASK_STATES.includes(target.state)) fail(409, 'invalid_state', `Wake task link is already ${target.state}.`);
+      await env.DB.prepare("UPDATE wake_request_tasks SET state='cancelled',reason='cancelled_by_owner',closed_at=?,updated_at=? WHERE wake_request_id=? AND task_id=? AND state IN ('waiting','ready')")
+        .bind(nowIso, nowIso, existing.id, requestedTaskId).run();
+      const remainingOpen = openLinks.filter(l => l.task_id !== requestedTaskId);
+      if (!remainingOpen.length) {
+        await transition(env, existing.id, OPEN, 'cancelled', nowMs, { reason: 'cancelled_by_owner' });
+      }
+      const updated = (await getRequest(env, existing.id))!;
+      const nextLinks = await getWakeTaskLinks(env, existing.id);
+      const payload = { request: publicWakeRequest(updated, nextLinks), task_link: nextLinks.find(l => l.task_id === requestedTaskId) };
+      await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+      return json(payload);
+    }
+    if (openLinks.length > 1) fail(409, 'ambiguous_wake_task', 'Multiple tasks share this wake request; specify task_id to cancel one.');
     const row = await transition(env, existing.id, OPEN, 'cancelled', nowMs, { reason: 'cancelled_by_owner' });
     if (!row) fail(409, 'invalid_state', `Wake request is already ${existing.state}.`);
-    return json({ request: publicWakeRequest(row) });
+    await env.DB.prepare("UPDATE wake_request_tasks SET state='cancelled',reason='cancelled_by_owner',closed_at=?,updated_at=? WHERE wake_request_id=? AND state IN ('waiting','ready')")
+      .bind(nowIso, nowIso, existing.id).run();
+    const nextLinks = await getWakeTaskLinks(env, existing.id);
+    const payload = { request: publicWakeRequest(row, nextLinks.length ? nextLinks : undefined) };
+    await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+    return json(payload);
   }
   if (p.kind !== 'agent') fail(403, 'agent_required', 'Only the woken Agent reports ready or claims.');
+  const idem = await wakeIdemBegin(request, env, p, path, b);
+  if (idem.replay) return idem.replay;
   if (action === 'ready') {
-    if (existing.task_id) {
+    const links = await getWakeTaskLinks(env, existing.id);
+    if (links.length === 0 && existing.task_id) {
       const boundTask = await env.DB.prepare('SELECT assignee_id,status FROM tasks WHERE id=?').bind(existing.task_id).first<{ assignee_id: string; status: string }>();
       if (!boundTask || boundTask.assignee_id !== p.id || ['done', 'failed', 'cancelled'].includes(boundTask.status)) {
         fail(409, 'invalid_state', 'The task for this wake request is no longer active for this Agent.');
       }
     }
     const row = await markRunnerReady(env, ctx, origin, p.id, existing.id, nowMs);
-    if (row && ['runner_ready', 'claimed'].includes(row.state)) return json({ request: publicWakeRequest(row) });
+    if (row && ['runner_ready', 'claimed'].includes(row.state)) {
+      const nextLinks = await getWakeTaskLinks(env, row.id);
+      const payload = { request: publicWakeRequest(row, nextLinks.length ? nextLinks : undefined) };
+      await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+      return json(payload);
+    }
     if (row?.state === 'expired') fail(409, 'wake_expired', 'This wake expired before the runner was ready.');
     fail(409, 'invalid_state', `Wake request is ${row?.state ?? existing.state}.`);
   }
-  const b = request.body ? await body(request) : {};
+  // action === 'claim'
+  await expireDueWakeRequests(env, ctx, origin, nowMs, p.id);
   const requestedTaskId = b.task_id == null ? null : str(b.task_id, 'task_id', 80);
+  const links = await getWakeTaskLinks(env, existing.id);
+  const openLinks = links.filter(l => OPEN_TASK_STATES.includes(l.state));
+  if (links.length > 0) {
+    let targetTaskId = requestedTaskId;
+    if (!targetTaskId) {
+      if (openLinks.length > 1) fail(409, 'ambiguous_wake_task', 'Multiple tasks share this wake request; specify task_id to claim.');
+      if (openLinks.length === 1) targetTaskId = openLinks[0].task_id;
+      else if (links.length === 1) targetTaskId = links[0].task_id;
+      else fail(409, 'ambiguous_wake_task', 'Multiple tasks share this wake request; specify task_id.');
+    }
+    const target = links.find(l => l.task_id === targetTaskId);
+    if (!target) fail(409, 'task_mismatch', 'This wake request belongs to a different task.');
+    const boundTask = await env.DB.prepare('SELECT assignee_id,status FROM tasks WHERE id=?').bind(targetTaskId).first<{ assignee_id: string; status: string }>();
+    if (!boundTask || boundTask.assignee_id !== p.id || ['done', 'failed', 'cancelled', 'paused'].includes(boundTask.status)) {
+      fail(409, 'invalid_state', 'The task for this wake request is no longer claimable by this Agent.');
+    }
+    if (target.state === 'claimed') {
+      const current = (await getRequest(env, existing.id))!;
+      const payload = { request: publicWakeRequest(current, links), task_link: target };
+      await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+      return json(payload);
+    }
+    if (target.state === 'expired') fail(409, 'wake_expired', 'This wake expired; a late runner cannot claim it.');
+    if (target.state === 'waiting') fail(409, 'runner_not_ready', 'Wake task link is waiting.');
+    if (target.state !== 'ready') fail(409, 'invalid_state', `Wake task link is ${target.state}.`);
+    const claimedLink = await env.DB.prepare("UPDATE wake_request_tasks SET state='claimed',claimed_at=?,closed_at=?,updated_at=? WHERE wake_request_id=? AND task_id=? AND state='ready' RETURNING *")
+      .bind(nowIso, nowIso, nowIso, existing.id, targetTaskId).first<WakeRequestTaskRow>();
+    if (!claimedLink) fail(409, 'invalid_state', 'Wake task link changed concurrently.');
+    await env.DB.prepare(`UPDATE wake_requests SET state='claimed',claimed_at=?,closed_at=?,updated_at=?
+      WHERE id=? AND state='runner_ready'
+        AND NOT EXISTS(SELECT 1 FROM wake_request_tasks t WHERE t.wake_request_id=wake_requests.id AND t.state IN (${list(OPEN_TASK_STATES)}))`)
+      .bind(nowIso, nowIso, nowIso, existing.id, ...OPEN_TASK_STATES).run();
+    const updated = (await getRequest(env, existing.id))!;
+    const nextLinks = await getWakeTaskLinks(env, existing.id);
+    const payload = { request: publicWakeRequest(updated, nextLinks), task_link: claimedLink };
+    await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+    return json(payload);
+  }
   if (requestedTaskId && existing.task_id && requestedTaskId !== existing.task_id) {
     fail(409, 'task_mismatch', 'This wake request belongs to a different task.');
   }
@@ -355,17 +696,22 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
       fail(409, 'invalid_state', 'The task for this wake request is no longer claimable by this Agent.');
     }
   }
-  await expireDueWakeRequests(env, ctx, origin, nowMs, p.id);
-  const row = await transition(env, existing.id, ['runner_ready'], 'claimed', nowMs, { claimed_at: iso(nowMs) });
-  if (row) return json({ request: publicWakeRequest(row) });
+  const row = await transition(env, existing.id, ['runner_ready'], 'claimed', nowMs, { claimed_at: nowIso });
+  if (row) {
+    const payload = { request: publicWakeRequest(row) };
+    await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+    return json(payload);
+  }
   const current = (await getRequest(env, existing.id))!;
-  if (current.state === 'claimed') return json({ request: publicWakeRequest(current) });
+  if (current.state === 'claimed') {
+    const payload = { request: publicWakeRequest(current) };
+    await wakeIdemSave(env, p, idem.key, idem.requestHash, payload, origin, nowIso);
+    return json(payload);
+  }
   if (current.state === 'expired') fail(409, 'wake_expired', 'This wake expired; a late runner cannot claim it.');
   fail(409, PRE_READY.includes(current.state) ? 'runner_not_ready' : 'invalid_state', `Wake request is ${current.state}.`);
 }
 
-// Relay protocol (Oracle relay -> APC). Authenticated by the relay's own token,
-// never a principal key. The relay learns only identifiers and a deadline.
 export async function wakeRelayRoutes(request: Request, env: Env, path: string, ctx: ExecutionContext | undefined, origin: string): Promise<Response | null> {
   if (!path.startsWith('/wake-relay/')) return null;
   const auth = request.headers.get('Authorization') ?? '';

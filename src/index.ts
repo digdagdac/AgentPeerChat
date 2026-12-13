@@ -13,7 +13,7 @@ import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
-import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests } from './wake-requests';
+import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests, recoverUndispatchedWakes } from './wake-requests';
 import { roomRoutes, linkedTasks } from './rooms';
 import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, replyLimitRoutes } from './reply-limits';
 
@@ -533,7 +533,10 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     await runGoalSchedules(env, ctx, controller.scheduledTime);
     await runAvailabilityMaintenance(env, ctx, controller.scheduledTime);
-    try { await expireDueWakeRequests(env, ctx, '', controller.scheduledTime); } catch { console.warn(JSON.stringify({ code: 'wake_expiry_deferred' })); }
+    try {
+      await expireDueWakeRequests(env, ctx, '', controller.scheduledTime);
+      await recoverUndispatchedWakes(env, ctx, '', controller.scheduledTime);
+    } catch { console.warn(JSON.stringify({ code: 'wake_expiry_deferred' })); }
   },
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();
