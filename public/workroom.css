@@ -219,7 +219,9 @@
 .wr-tech summary { cursor: pointer; min-height: 28px; display: inline-flex; align-items: center; }
 .wr-tech pre {
   margin: 4px 0 0; padding: 8px; border-radius: 6px; background: #13161f;
-  border: 1px solid var(--wr-line-soft); overflow-x: auto; font-size: 11px; color: #c4ccdd;
+  border: 1px solid var(--wr-line-soft); max-width: 100%; overflow-x: hidden;
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+  font-size: 11px; color: #c4ccdd;
 }
 .wr-evidence-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .wr-evidence-chip {

@@ -83,6 +83,52 @@ export function localizeAvailabilityReason(reason) {
   return map[reason] || '사용량 한도';
 }
 
+export function localizeWakeState(state) {
+  if (!state) return '확인 대기';
+  const map = {
+    waiting: '기상 대기',
+    wake_requested: '기상 요청됨',
+    manual_wake_needed: '수동 기상 필요',
+    runner_ready: '실행기 준비됨',
+    ready: '준비됨',
+    claimed: '작업 수령됨',
+    expired: '기한 만료',
+    cancelled: '취소됨'
+  };
+  return map[state] || '확인 대기';
+}
+
+export function localizeWakeReason(reason) {
+  if (!reason) return '수령 확인 대기';
+  const map = {
+    manual_adapter: '수동 기상 방식',
+    dispatch_uncertain: '기상 전달 확인 불명',
+    adapter_unconfigured: '기상 연동 미설정',
+    adapter_unavailable: '기상 연동 일시 불가',
+    relay_unavailable: '릴레이 연결 불가',
+    provider_rejected: '기상 요청 거절됨',
+    deadline_passed: '5분 기한 만료',
+    cancelled_by_owner: '소유자 취소',
+    agent_limited: '공급자 한도 중단',
+    task_cancelled: '작업 중단',
+    reassigned: '담당자 재배정'
+  };
+  const parts = String(reason).split(';').map(s => s.trim()).filter(Boolean);
+  if (parts.length > 1) return parts.map(p => map[p] || '추가 확인 필요').join(' · ');
+  return map[parts[0]] || '추가 확인 필요';
+}
+
+export function localizeHoldReason(reason) {
+  const map = {
+    evidence_access_lost: '인계 근거 열람 권한 상실',
+    evidence_access_unknown: '인계 근거 확인 불가',
+    evidence_mismatch: '인계 근거 해시 불일치',
+    evidence_held: '인계 근거 확인 보류',
+    needs_inspection: '외부 실행 확인 필요'
+  };
+  return map[reason] || '인계 근거 확인 보류';
+}
+
 export function localizeEventBody(kind, body) {
   if (!body || typeof body !== 'string') return '';
   const trimmed = body.trim();
@@ -773,7 +819,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       const isProxyTarget = (snapshot.proxy_agents || []).includes(selected.assignee_id);
 
       if (st.key === 'evidence_held') {
-        card.append(el('p', '', `필수 선행 인계 근거의 열람 권한이 상실되었거나 해시가 일치하지 않아 실행을 보류했습니다(${selected.handoff_hold_reason || 'evidence_held'}). 근거 권한 복구 전까지 시작·재개할 수 없습니다.`));
+        card.append(el('p', '', `필수 선행 인계 근거의 열람 권한이 상실되었거나 해시가 일치하지 않아 실행을 보류했습니다(${localizeHoldReason(selected.handoff_hold_reason)}). 근거 권한 복구 전까지 시작·재개할 수 없습니다.`));
         const recheckEv = el('button', 'wr-btn primary full', '근거·체크포인트 다시 대조');
         recheckEv.type = 'button'; recheckEv.disabled = offline;
         recheckEv.addEventListener('click', () => void verifyCheckpointFromServer(selected));
@@ -796,7 +842,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       } else if (st.key === 'receipt_pending') {
         const rec = selected.execution_record || {};
         card.append(el('p', '', '기상·예약 또는 본문 조회 이후 실제 수령·시작 여부가 확인되지 않았습니다. 중복 시작 없이 실행 기록과 기상 영수증을 대조해 확인 대기를 유지합니다.'));
-        card.append(el('span', 'wr-muted', `기상 상태: ${rec.latest_wake_state || '-'} · 사유: ${rec.latest_wake_reason || '-'} · 본문 조회: ${rec.payload_fetched_at ? '기록됨' : '미기록'} · 시작 수령: ${rec.receipt_confirmed_at ? '확인됨' : '미확인'}`));
+        card.append(el('span', 'wr-muted', `기상 상태: ${localizeWakeState(rec.latest_wake_state)} · 사유: ${localizeWakeReason(rec.latest_wake_reason)} · 본문 조회: ${rec.payload_fetched_at ? '기록됨' : '미기록'} · 시작 수령: ${rec.receipt_confirmed_at ? '확인됨' : '미확인'}`));
         const recheck = el('button', 'wr-btn primary full', '실행 기록 조회·대조');
         recheck.type = 'button'; recheck.disabled = offline;
         recheck.addEventListener('click', () => void inspectExecutionRecord(selected));
@@ -946,14 +992,18 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         card.append(el('p', '', selected.description || '선택한 단계의 서버 확정 상태입니다.'));
       }
 
-      // Inline verified execution record check result (A11/A12)
+      // Inline verified execution record check result (A11/A12): natural-Korean summary visible by default, raw IDs/logs collapsed
       const execCheck = executionRecordChecks.get(selected.id);
       if (execCheck) {
+        const summaryBadge = el('span', `wr-badge ${execCheck.tone || 'sky'}`, execCheck.humanSummary || '실행 기록을 대조했습니다.');
+        summaryBadge.dataset.wrExecSummary = 'true';
+        card.append(summaryBadge);
         const box = el('div', 'wr-tech');
         const det = document.createElement('details');
-        det.open = true;
+        det.open = false;
+        det.dataset.wrExecDetails = 'true';
         det.append(
-          el('summary', '', `실행 기록 대조 결과 (${new Date(execCheck.checkedAt).toLocaleTimeString('ko-KR')})`),
+          el('summary', '', `상세 기록 보기 (${new Date(execCheck.checkedAt).toLocaleTimeString('ko-KR')})`),
           el('pre', '', execCheck.summaryText)
         );
         box.append(det);
@@ -1233,11 +1283,33 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         ...(latestWake ? [`wake=${latestWake.id} state=${latestWake.state} reason=${latestWake.reason ?? '-'} attempts=${latestWake.dispatch_attempts ?? 0} http=${latestWake.last_http_status ?? '-'} deadline=${latestWake.deadline_at}`] : []),
         `verdict=${asg?.receipt_confirmed_at || startedEv ? '수령·시작 기록 확인됨' : '시작 영수증 미확인 (중복 시작 보류)'}`
       ];
-      executionRecordChecks.set(task.id, { checkedAt: new Date().toISOString(), detail, wakes: wakeData, summaryText: lines.join('\n') });
+      const confirmed = Boolean(asg?.receipt_confirmed_at || startedEv);
+      const checkedTime = new Date().toLocaleTimeString('ko-KR');
+      const wakeStateKo = latestWake ? localizeWakeState(latestWake.state) : localizeWakeState(task.execution_record?.latest_wake_state);
+      const wakeReasonKo = latestWake?.reason ? localizeWakeReason(latestWake.reason) : localizeWakeReason(task.execution_record?.latest_wake_reason);
+      const humanSummary = confirmed
+        ? `대조 결과 (${checkedTime}): 수령·시작 기록이 확인되었습니다 (${wakeStateKo}).`
+        : `대조 결과 (${checkedTime}): 시작 영수증 미확인 · ${wakeStateKo}(${wakeReasonKo}) · 중복 시작 없이 확인 대기 유지`;
+      executionRecordChecks.set(task.id, {
+        checkedAt: new Date().toISOString(),
+        detail,
+        wakes: wakeData,
+        tone: confirmed ? 'ok' : 'sky',
+        humanSummary,
+        summaryText: lines.join('\n')
+      });
       await load(threadId, threadKind, { force: true });
       toast('실행 기록과 기상 영수증을 대조했습니다.');
     } catch (err) {
-      executionRecordChecks.set(task.id, { checkedAt: new Date().toISOString(), detail: null, wakes: null, summaryText: `실행 기록 대조 실패: ${err?.message || '알 수 없는 오류'}` });
+      const checkedTime = new Date().toLocaleTimeString('ko-KR');
+      executionRecordChecks.set(task.id, {
+        checkedAt: new Date().toISOString(),
+        detail: null,
+        wakes: null,
+        tone: 'warn',
+        humanSummary: `대조 결과 (${checkedTime}): 실행 기록 대조에 실패해 중복 시작 없이 보류를 유지합니다.`,
+        summaryText: `실행 기록 대조 실패: ${err?.message || '알 수 없는 오류'}`
+      });
       render();
       toast('실행 기록 대조에 실패했습니다. 중복 시작 없이 보류를 유지합니다.');
     }

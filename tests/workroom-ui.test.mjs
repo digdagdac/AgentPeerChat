@@ -7,6 +7,9 @@ import {
   localizeEventBody,
   localizeAuditCommand,
   localizeTaskKind,
+  localizeWakeState,
+  localizeWakeReason,
+  localizeHoldReason,
   formatThreadPreview
 } from '../public/workroom.js';
 
@@ -69,4 +72,19 @@ test('formatThreadPreview replaces system protocol tags and raw IDs while preser
   // User-authored text must remain completely untouched
   assert.equal(formatThreadPreview('TASK 회의 일정과 REVIEW 의견을 공유합니다.', 'ko'), 'TASK 회의 일정과 REVIEW 의견을 공유합니다.');
   assert.equal(formatThreadPreview('기존 DM 직접 링크 이력 확인 메시지', 'ko'), '기존 DM 직접 링크 이력 확인 메시지');
+});
+
+test('receipt-pending wake states, reasons, and hold reasons localize to natural Korean without raw tokens', () => {
+  assert.equal(localizeWakeState('manual_wake_needed'), '수동 기상 필요');
+  assert.equal(localizeWakeState('waiting'), '기상 대기');
+  assert.equal(localizeWakeState('wake_requested'), '기상 요청됨');
+  assert.equal(localizeWakeState('runner_ready'), '실행기 준비됨');
+  assert.equal(localizeWakeState('claimed'), '작업 수령됨');
+  assert.equal(localizeWakeState('expired'), '기한 만료');
+  assert.equal(localizeWakeState('cancelled'), '취소됨');
+  assert.equal(localizeWakeReason('manual_adapter'), '수동 기상 방식');
+  assert.equal(localizeWakeReason('dispatch_uncertain'), '기상 전달 확인 불명');
+  assert.equal(localizeWakeReason('manual_adapter; deadline_passed'), '수동 기상 방식 · 5분 기한 만료');
+  assert.equal(localizeHoldReason('evidence_access_lost'), '인계 근거 열람 권한 상실');
+  assert.equal(localizeHoldReason('evidence_mismatch'), '인계 근거 해시 불일치');
 });
