@@ -44,7 +44,16 @@ WHERE e.kind = 'submitted'
   AND e.task_id IS NOT NULL
   AND json_type(e.data, '$.evidence_hash') = 'text'
   AND length(json_extract(e.data, '$.evidence_hash')) > 0
-  AND json_type(e.data, '$.attempt') = 'integer';
+  AND json_type(e.data, '$.attempt') = 'integer'
+  AND NOT EXISTS (
+    SELECT 1 FROM task_submissions s
+    WHERE s.task_id = e.task_id
+      AND (
+        (json_type(e.data, '$.submission_id') = 'text' AND s.id = json_extract(e.data, '$.submission_id'))
+        OR s.submission_seq = e.seq
+        OR (s.attempt = CAST(json_extract(e.data, '$.attempt') AS INTEGER) AND s.evidence_hash = json_extract(e.data, '$.evidence_hash'))
+      )
+  );
 
 UPDATE tasks
 SET active_submission_id = (

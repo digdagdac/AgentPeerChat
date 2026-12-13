@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS wake_request_tasks (
   wake_request_id TEXT NOT NULL REFERENCES wake_requests(id),
   task_id TEXT NOT NULL REFERENCES tasks(id),
   principal_id TEXT NOT NULL REFERENCES principals(id),
+  machine_id TEXT,
+  machine_generation INTEGER,
   assignment_id TEXT,
   attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1),
   state TEXT NOT NULL CHECK(state IN ('waiting','ready','claimed','expired','cancelled')),
@@ -148,4 +150,6 @@ ALTER TABLE tasks ADD COLUMN active_assignment_id TEXT;
 ALTER TABLE tasks ADD COLUMN active_submission_id TEXT;
 ALTER TABLE tasks ADD COLUMN inspection_status TEXT CHECK(inspection_status IS NULL OR inspection_status IN ('needs_inspection','resolved_done','resolved_retry','resolved_stopped'));
 ALTER TABLE threads ADD COLUMN workroom_mode INTEGER NOT NULL DEFAULT 0 CHECK(workroom_mode IN (0,1));
+ALTER TABLE wake_requests ADD COLUMN machine_id TEXT;
+ALTER TABLE wake_requests ADD COLUMN machine_generation INTEGER;
 CREATE INDEX IF NOT EXISTS goals_room ON goals(room_id);

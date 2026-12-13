@@ -118,51 +118,90 @@ export async function drainNative({identity,root,engine,signal=engine.signal,req
      const reviewMatch=/^\[REVIEW (tsk_[A-Za-z0-9_]+)\]/m.exec(contentStr);
      const targetTaskId=reviewMatch?.[1]||taskMatch?.[1]||null;
      if(targetTaskId){
-      try{
-       const detail=await call('/tasks/'+targetTaskId);
-       const t=detail?.task;
-       if(t&&t.reviewer_id===identity.principal_id&&t.assignee_id!==identity.principal_id){
-        if(t.status!=='in_review'){
-         receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:t.status,completed_at:new Date().toISOString()};
-         await writeState(path,receipt);
-        }else{
-         const activeSub=(detail?.submissions||[]).find(s=>s.id===t.active_submission_id)||null;
-         runMeta={role:'reviewer',readOnly:true,workroomCheckpoint:null,reviewTarget:{task_id:t.id,attempt:t.attempt,version:t.version,submission_id:t.active_submission_id||null,evidence_hash:activeSub?.evidence_hash||null}};
-        }
-       }else if(t){
-        let heldDecision=null;
-        let skipStatus=null;
-        if(t.room_id){
-         try{
-          const snap=await call('/threads/'+t.room_id+'/workroom');
-          const rec=reconcileWorkroomCheckpoint({snapshot:snap,principalId:identity.principal_id});
-          const dec=rec.decisions.find(d=>d.task_id===t.id);
-          runMeta.workroomCheckpoint=rec;
-          if(dec&&(dec.action==='hold_inspection'||dec.action==='hold_mismatch')) heldDecision=dec;
-          else if(dec&&(dec.action==='keep_stopped'||dec.action==='skip_passed')) skipStatus=dec.status||dec.action;
-         }catch{}
-        }
-        if(!heldDecision&&!skipStatus&&(['cancelled','paused','done'].includes(t.status)||t.inspection_status==='needs_inspection'||(detail?.effect_leases||[]).some(l=>l.state==='started'||l.state==='unknown'))){
-         if(t.inspection_status==='needs_inspection'||(detail?.effect_leases||[]).some(l=>l.state==='started'||l.state==='unknown')){
-          heldDecision={action:'hold_inspection',task_id:t.id,reason:'external_effect_unknown'};
-         }else{
-          skipStatus=t.status;
-         }
-        }
-        if(heldDecision){
+      let detail=null;
+      let detailErr=null;
+      try{detail=await call('/tasks/'+targetTaskId);}catch(err){detailErr=err;}
+      if(detailErr||!detail?.task){
+       const detectedAt=new Date().toISOString();
+       const parkedEntry={message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,runtime:'workroom-checkpoint',native_id:targetTaskId,native_turn_id:null,turn_status:'hold_checkpoint_error',reason:detailErr?.message||'checkpoint_task_read_failed',detected_at:detectedAt};
+       receipt={...(receipt||{}),...parkedEntry,phase:'needs_inspection'};
+       await writeState(path,receipt);
+       await writeState(join(root,'needs-inspection',message.id+'.json'),parkedEntry);
+       parked++;continue;
+      }
+      const t=detail.task;
+      if(t.reviewer_id===identity.principal_id&&t.assignee_id!==identity.principal_id){
+       if(t.status!=='in_review'){
+        receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:t.status,completed_at:new Date().toISOString()};
+        await writeState(path,receipt);
+       }else{
+        const activeSub=(detail?.submissions||[]).find(s=>s.id===t.active_submission_id)||null;
+        if(t.room_id&&(!t.active_submission_id||!activeSub?.evidence_hash)){
          const detectedAt=new Date().toISOString();
-         const parkedEntry={message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,runtime:'workroom-checkpoint',native_id:t.id,native_turn_id:null,turn_status:heldDecision.action,reason:heldDecision.reason||'Workroom checkpoint held task for inspection.',detected_at:detectedAt};
+         const parkedEntry={message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,runtime:'workroom-checkpoint',native_id:t.id,native_turn_id:null,turn_status:'hold_mismatch',reason:'missing_review_submission_binding',detected_at:detectedAt};
          receipt={...(receipt||{}),...parkedEntry,phase:'needs_inspection'};
          await writeState(path,receipt);
          await writeState(join(root,'needs-inspection',message.id+'.json'),parkedEntry);
          parked++;continue;
         }
-        if(skipStatus){
-         receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:skipStatus,completed_at:new Date().toISOString()};
-         await writeState(path,receipt);
+        runMeta={role:'reviewer',readOnly:true,workroomCheckpoint:null,reviewTarget:{task_id:t.id,attempt:t.attempt,version:t.version,submission_id:t.active_submission_id||null,evidence_hash:activeSub?.evidence_hash||null}};
+       }
+      }else{
+       let heldDecision=null;
+       let skipStatus=null;
+       if(detail.handoff_held){
+        heldDecision={action:'hold_mismatch',task_id:t.id,reason:detail.handoff_hold_reason||'evidence_held'};
+       }
+       if(!heldDecision&&t.room_id){
+        let snap=null;
+        try{
+         snap=await call('/threads/'+t.room_id+'/workroom');
+        }catch(err){
+         heldDecision={action:'hold_checkpoint_error',task_id:t.id,reason:err?.message||'checkpoint_snapshot_read_failed'};
+        }
+        if(!heldDecision){
+         try{
+          const rec=reconcileWorkroomCheckpoint({snapshot:snap,principalId:identity.principal_id});
+          const dec=rec.decisions.find(d=>d.task_id===t.id);
+          runMeta.workroomCheckpoint=rec;
+          if(!dec) heldDecision={action:'hold_checkpoint_error',task_id:t.id,reason:'checkpoint_task_missing_from_snapshot'};
+          else if(dec.action==='hold_inspection'||dec.action==='hold_mismatch') heldDecision=dec;
+          else if(dec.action==='keep_stopped'||dec.action==='skip_passed') skipStatus=dec.status||dec.action;
+         }catch(err){
+          heldDecision={action:'hold_checkpoint_error',task_id:t.id,reason:err?.message||'checkpoint_reconcile_failed'};
+         }
+        }
+        if(!heldDecision&&!skipStatus&&t.assignee_id===identity.principal_id&&['assigned','in_progress'].includes(t.status)){
+         try{
+          const asgCheck=await call('/tasks/'+t.id+'/assignment');
+          if(asgCheck?.held){
+           heldDecision={action:'hold_mismatch',task_id:t.id,reason:asgCheck.hold_reason||'assignment_held'};
+          }
+         }catch(err){
+          heldDecision={action:'hold_mismatch',task_id:t.id,reason:err?.message||'assignment_verification_failed'};
+         }
         }
        }
-      }catch{}
+       if(!heldDecision&&!skipStatus&&(['cancelled','paused','done'].includes(t.status)||t.inspection_status==='needs_inspection'||(detail?.effect_leases||[]).some(l=>l.state==='started'||l.state==='unknown'))){
+        if(t.inspection_status==='needs_inspection'||(detail?.effect_leases||[]).some(l=>l.state==='started'||l.state==='unknown')){
+         heldDecision={action:'hold_inspection',task_id:t.id,reason:'external_effect_unknown'};
+        }else{
+         skipStatus=t.status;
+        }
+       }
+       if(heldDecision){
+        const detectedAt=new Date().toISOString();
+        const parkedEntry={message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,runtime:'workroom-checkpoint',native_id:t.id,native_turn_id:null,turn_status:heldDecision.action,reason:heldDecision.reason||'Workroom checkpoint held task for inspection.',detected_at:detectedAt};
+        receipt={...(receipt||{}),...parkedEntry,phase:'needs_inspection'};
+        await writeState(path,receipt);
+        await writeState(join(root,'needs-inspection',message.id+'.json'),parkedEntry);
+        parked++;continue;
+       }
+       if(skipStatus){
+        receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:skipStatus,completed_at:new Date().toISOString()};
+        await writeState(path,receipt);
+       }
+      }
      }
     }
     if(receipt?.phase!=='completed'&&receipt?.phase!=='acked'){

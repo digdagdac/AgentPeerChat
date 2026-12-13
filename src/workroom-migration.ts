@@ -39,6 +39,36 @@ export async function backfillWorkroomData(env: Env, nowIso = new Date().toISOSt
   for (const ev of subEvents) {
     const data = JSON.parse(ev.data || '{}') as Record<string, unknown>;
     if (typeof data.evidence_hash !== 'string' || !data.evidence_hash || typeof data.attempt !== 'number') continue;
+    const eventSubId = typeof data.submission_id === 'string' && data.submission_id ? data.submission_id : null;
+    const existingSub = await env.DB.prepare(`SELECT id, submission_seq FROM task_submissions
+      WHERE task_id = ?
+        AND (
+          (? IS NOT NULL AND id = ?)
+          OR submission_seq = ?
+          OR (attempt = ? AND evidence_hash = ?)
+        )
+      ORDER BY created_at ASC, id ASC LIMIT 1`).bind(
+      ev.task_id, eventSubId, eventSubId, ev.seq, data.attempt, data.evidence_hash
+    ).first<{ id: string; submission_seq: number | null }>();
+    if (existingSub) {
+      const repairStmts: D1PreparedStatement[] = [];
+      if (existingSub.submission_seq === null) {
+        repairStmts.push(env.DB.prepare(`UPDATE task_submissions SET submission_seq = ?
+          WHERE id = ? AND submission_seq IS NULL
+            AND NOT EXISTS (SELECT 1 FROM task_submissions o WHERE o.task_id = ? AND o.submission_seq = ?)`).bind(ev.seq, existingSub.id, ev.task_id, ev.seq));
+      }
+      if (ev.status === 'in_review' && data.attempt === ev.current_attempt) {
+        repairStmts.push(env.DB.prepare('UPDATE tasks SET active_submission_id = COALESCE(active_submission_id, ?) WHERE id = ? AND active_submission_id IS NULL').bind(existingSub.id, ev.task_id));
+      }
+      if (repairStmts.length) {
+        const res = await env.DB.batch(repairStmts);
+        const ptrIdx = existingSub.submission_seq === null ? 1 : 0;
+        if (res[ptrIdx]?.meta.changes && ev.status === 'in_review' && data.attempt === ev.current_attempt) {
+          pointersRepaired += Number(res[ptrIdx].meta.changes);
+        }
+      }
+      continue;
+    }
     const urls = Array.isArray(data.urls) ? data.urls.filter((u): u is string => typeof u === 'string') : [];
     const taskVersion = typeof data.version === 'number' && Number.isSafeInteger(data.version) && data.version >= 1 ? data.version : 1;
     const authorId = typeof data.author === 'string' ? data.author : ev.assignee_id;

@@ -53,6 +53,13 @@ export function reconcileWorkroomCheckpoint({ snapshot, principalId, localHints 
       continue;
     }
 
+    if (task.handoff_held || task.held) {
+      const item = { action: 'hold_mismatch', task_id: task.id, reason: task.handoff_hold_reason || task.hold_reason || 'evidence_held' };
+      decisions.push(item);
+      held.push(item);
+      continue;
+    }
+
     // Check upstream dependencies and confirmed handoff evidence hashes.
     let blockedByDep = false;
     let hashMismatch = null;
@@ -64,16 +71,26 @@ export function reconcileWorkroomCheckpoint({ snapshot, principalId, localHints 
         blockedByDep = true;
         break;
       }
+      if (!handoff && ((dep.submissions || []).length > 0 || dep.active_submission_id)) {
+        hashMismatch = { from_task_id: depId, handoff_id: null, reason: 'missing_confirmed_handoff' };
+        break;
+      }
       if (handoff) {
         const depSub = (dep.submissions || []).find(s => s.id === handoff.from_submission_id);
-        if (depSub && depSub.evidence_hash !== handoff.evidence_hash) {
+        if (!depSub) {
+          hashMismatch = { from_task_id: depId, handoff_id: handoff.id, reason: 'missing_upstream_submission' };
+          break;
+        }
+        if (depSub.review_status && depSub.review_status !== 'approved') {
+          hashMismatch = { from_task_id: depId, handoff_id: handoff.id, reason: 'unapproved_upstream_submission' };
+          break;
+        }
+        if (depSub.evidence_hash !== handoff.evidence_hash) {
           hashMismatch = { from_task_id: depId, handoff_id: handoff.id, reason: 'handoff_hash_mismatch' };
           break;
         }
-        const expected = depSub
-          ? computeSubmissionEvidenceHash({ task_id: dep.id, attempt: depSub.attempt, summary: depSub.summary, urls: depSub.urls })
-          : null;
-        if (expected && expected !== handoff.evidence_hash) {
+        const expected = computeSubmissionEvidenceHash({ task_id: dep.id, attempt: depSub.attempt, summary: depSub.summary, urls: depSub.urls });
+        if (expected !== handoff.evidence_hash) {
           hashMismatch = { from_task_id: depId, handoff_id: handoff.id, reason: 'submission_digest_mismatch' };
           break;
         }

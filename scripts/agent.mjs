@@ -238,6 +238,16 @@ async function taskCommand() {
   const approvalBinding = v => ({...(v.target !== undefined ? {target: v.target} : {}), ...(v.effect !== undefined ? {effect: v.effect} : {}),
     ...(v['expires-minutes'] !== undefined ? {expires_in_minutes: Number(v['expires-minutes'])} : {})});
   const path = `/tasks/${encodeURIComponent(id)}`;
+  const reviewerReadOnly = process.env.AGENTPEERCHAT_REVIEWER_READONLY === '1';
+  let pinnedReviewTarget = null;
+  if (process.env.AGENTPEERCHAT_REVIEW_TARGET) {
+    try { pinnedReviewTarget = JSON.parse(process.env.AGENTPEERCHAT_REVIEW_TARGET); } catch { pinnedReviewTarget = null; }
+  }
+  if (reviewerReadOnly && !['list', 'show', 'assignment', 'review'].includes(action)) {
+    const err = new Error(`Reviewer read-only boundary blocked tasks ${action}.`);
+    err.code = 'REVIEWER_READONLY';
+    throw err;
+  }
   const post = (target, body = {}) => request(target, 'POST', body, true);
   switch (action) {
     case 'list': {
@@ -269,11 +279,41 @@ async function taskCommand() {
       const approve = values.approve === true, changes = values.changes !== undefined;
       if (approve === changes || changes && (!values.changes.trim() || values.note !== undefined))
         throw new Error('Use tasks review ID --approve [--note TEXT] or tasks review ID --changes NOTE.');
-      return post(path + '/review', {decision: approve ? 'approve' : 'changes',
+      const reviewPayload = {decision: approve ? 'approve' : 'changes',
         ...(changes ? {note: values.changes} : values.note !== undefined ? {note: values.note} : {}),
         ...(values['expected-evidence-hash'] !== undefined ? {expected_evidence_hash: values['expected-evidence-hash']} : {}),
         ...(values['submission-id'] !== undefined ? {submission_id: values['submission-id']} : {}),
-        ...guardBody});
+        ...guardBody};
+      if (reviewerReadOnly && pinnedReviewTarget) {
+        if (pinnedReviewTarget.task_id && id !== pinnedReviewTarget.task_id) {
+          throw new Error(`Reviewer target mismatch: pinned to ${pinnedReviewTarget.task_id}, got ${id}.`);
+        }
+        if (pinnedReviewTarget.submission_id) {
+          if (reviewPayload.submission_id && reviewPayload.submission_id !== pinnedReviewTarget.submission_id) {
+            throw new Error(`Reviewer submission mismatch: pinned to ${pinnedReviewTarget.submission_id}.`);
+          }
+          reviewPayload.submission_id = pinnedReviewTarget.submission_id;
+        }
+        if (pinnedReviewTarget.attempt != null) {
+          if (reviewPayload.expected_attempt !== undefined && reviewPayload.expected_attempt !== pinnedReviewTarget.attempt) {
+            throw new Error(`Reviewer attempt mismatch: pinned to ${pinnedReviewTarget.attempt}.`);
+          }
+          reviewPayload.expected_attempt = pinnedReviewTarget.attempt;
+        }
+        if (pinnedReviewTarget.version != null) {
+          if (reviewPayload.expected_version !== undefined && reviewPayload.expected_version !== pinnedReviewTarget.version) {
+            throw new Error(`Reviewer version mismatch: pinned to ${pinnedReviewTarget.version}.`);
+          }
+          reviewPayload.expected_version = pinnedReviewTarget.version;
+        }
+        if (pinnedReviewTarget.evidence_hash) {
+          if (reviewPayload.expected_evidence_hash && reviewPayload.expected_evidence_hash !== pinnedReviewTarget.evidence_hash) {
+            throw new Error('Reviewer evidence hash mismatch against pinned submission.');
+          }
+          reviewPayload.expected_evidence_hash = pinnedReviewTarget.evidence_hash;
+        }
+      }
+      return post(path + '/review', reviewPayload);
     }
     case 'plan': {
       const plan = await fileContent('json', positionals, 65536);

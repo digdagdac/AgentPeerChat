@@ -6,7 +6,7 @@ import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTaskWakeStatements, claimTaskWakeStatements, wakeForAssignment } from './wake-requests';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
-import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit } from './workroom-domain';
+import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, evaluateTaskHandoffsAccess, filterAccessibleUrls, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit } from './workroom-domain';
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 const now = () => new Date().toISOString();
@@ -322,6 +322,7 @@ export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | n
     }))];
     const stageMode = b.stage_approval_mode === undefined || b.stage_approval_mode === null ? 'auto' : str(b.stage_approval_mode, 'stage_approval_mode', 20) as StageApprovalMode;
     if (!['auto', 'owner_gate'].includes(stageMode)) fail(400, 'invalid_field', 'stage_approval_mode must be auto or owner_gate.');
+    if (stageMode === 'owner_gate' && m.p.kind !== 'owner') fail(403, 'owner_only', 'Only the owner can enable optional internal stage approval.');
     const initialAssignmentId = id('asg');
     return { id: taskId, seq: 0, goal_id: goal?.id ?? null, creator_id: m.p.id, assignee_id: assigneeId, reviewer_id: reviewerId,
       role: optionalText(b.role, 'role', 120), title: str(b.title, 'title', 200), description: optionalText(b.description, 'description', 4000) ?? '', workspace: optionalText(b.workspace, 'workspace', 2048),
@@ -829,30 +830,38 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
           fail(409, 'lease_expired', 'This execution lease expired.');
         }
       }
-      // Only expose confirmed/approved handoffs and revalidate upstream submission evidence hashes before delivery.
-      const rawHandoffs = (await env.DB.prepare('SELECT * FROM task_handoffs WHERE to_task_id=? AND (stage_approval_required=0 OR stage_approved_at IS NOT NULL) ORDER BY created_at ASC').bind(task.id).all<Omit<import('./types').TaskHandoff, 'urls'> & { urls: string }>()).results;
-      const handoffs = rawHandoffs.map(decodeHandoff);
-      for (const h of handoffs) {
-        const sub = await env.DB.prepare('SELECT id,task_id,attempt,summary,urls,evidence_hash,review_status FROM task_submissions WHERE id=? AND task_id=?').bind(h.from_submission_id, h.from_task_id).first<{
-          id: string; task_id: string; attempt: number; summary: string; urls: string; evidence_hash: string; review_status: string;
-        }>();
-        if (!sub || sub.review_status !== 'approved' || sub.evidence_hash !== h.evidence_hash) {
-          fail(409, 'evidence_mismatch', 'Upstream handoff evidence failed verification; execution is held.');
-        }
-        const computed = await hash(canonical({ task_id: sub.task_id, attempt: sub.attempt, summary: sub.summary, urls: JSON.parse(sub.urls || '[]') }));
-        if (computed !== h.evidence_hash) {
-          fail(409, 'evidence_mismatch', 'Upstream handoff evidence digest mismatch; execution is held.');
-        }
+      // Only expose confirmed/approved handoffs for the active assignment and enforce submission digest + evidence ACL.
+      const effectiveAsgId = assignmentRow?.id ?? task.active_assignment_id ?? null;
+      const rawHandoffs = (await env.DB.prepare(`SELECT * FROM task_handoffs
+        WHERE to_task_id=?
+          AND (stage_approval_required=0 OR stage_approved_at IS NOT NULL)
+          AND (? IS NULL OR to_assignment_id IS NULL OR to_assignment_id=?)
+        ORDER BY created_at ASC`).bind(task.id, effectiveAsgId, effectiveAsgId).all<Omit<import('./types').TaskHandoff, 'urls'> & { urls: string }>()).results;
+      const evalHandoffs = await evaluateTaskHandoffsAccess(env, p, task, effectiveAsgId, rawHandoffs.map(decodeHandoff));
+      if (evalHandoffs.hold_reason === 'evidence_mismatch') {
+        fail(409, 'evidence_mismatch', 'Upstream handoff evidence failed verification; execution is held.');
       }
+      const handoffs = evalHandoffs.handoffs;
       const unresolvedLease = await env.DB.prepare("SELECT 1 FROM approval_effect_leases WHERE task_id=? AND state IN ('started','unknown') LIMIT 1").bind(task.id).first();
-      const held = task.inspection_status === 'needs_inspection' || Boolean(unresolvedLease);
+      const inspectionHeld = task.inspection_status === 'needs_inspection' || Boolean(unresolvedLease);
+      const held = inspectionHeld || evalHandoffs.held;
+      const holdReason = inspectionHeld ? 'needs_inspection' : (evalHandoffs.hold_reason ?? null);
       if (assignmentRow && p.id === task.assignee_id && !assignmentRow.payload_fetched_at && !held) {
         const fetchedAt = now();
         await env.DB.prepare('UPDATE task_assignments SET payload_fetched_at=COALESCE(payload_fetched_at,?),updated_at=? WHERE id=?').bind(fetchedAt, fetchedAt, assignmentRow.id).run();
         assignmentRow.payload_fetched_at = fetchedAt;
       }
       const [visible] = await redactTaskSources(env, p, [task]);
-      return json({ task: visible, assignment: assignmentRow ? decodeAssignment(assignmentRow) : null, handoffs, held, ...(held ? { hold_reason: 'needs_inspection' } : {}) });
+      const filteredTaskUrls = await filterAccessibleUrls(env, p, visible.result_urls);
+      const safeTask = filteredTaskUrls.hiddenCount > 0 ? { ...visible, result_urls: filteredTaskUrls.urls } : visible;
+      return json({
+        task: safeTask,
+        assignment: assignmentRow ? decodeAssignment(assignmentRow) : null,
+        handoffs,
+        held,
+        ...(holdReason ? { hold_reason: holdReason } : {}),
+        ...(evalHandoffs.hidden_count > 0 ? { hidden_handoff_count: evalHandoffs.hidden_count } : {})
+      });
     }
     match = /^\/tasks\/([^/]+)$/.exec(path);
     if (match) {
@@ -860,14 +869,16 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       const [eventsRes, approvalsRes, recovery] = await Promise.all([
         env.DB.prepare('SELECT * FROM task_events WHERE task_id=? ORDER BY seq').bind(task.id).all<EventRow>(),
         env.DB.prepare('SELECT * FROM approvals WHERE task_id=? ORDER BY created_at,id').bind(task.id).all<Approval>(),
-        readTaskRecoveryDetails(env, task.id)
+        readTaskRecoveryDetails(env, task, p)
       ]);
       const events = eventsRes.results.map(decodeEvent);
       const approvals = approvalsRes.results.map(a => approvalCard(a));
       const [visible] = await redactTaskSources(env, p, [task]);
-      const source = visible.source_message_id ? await env.DB.prepare('SELECT id,thread_id,sender_id,type,content,created_at FROM messages WHERE id=?').bind(visible.source_message_id).first<{ id: string; thread_id: string; sender_id: string; type: string; content: string; created_at: string }>() : null;
+      const filteredTaskUrls = await filterAccessibleUrls(env, p, visible.result_urls);
+      const safeTask = filteredTaskUrls.hiddenCount > 0 ? { ...visible, result_urls: filteredTaskUrls.urls } : visible;
+      const source = safeTask.source_message_id ? await env.DB.prepare('SELECT id,thread_id,sender_id,type,content,created_at FROM messages WHERE id=?').bind(safeTask.source_message_id).first<{ id: string; thread_id: string; sender_id: string; type: string; content: string; created_at: string }>() : null;
       const preview = source ? (() => { const value = JSON.parse(source.content); return (typeof value === 'string' ? value : JSON.stringify(value)).slice(0, 160); })() : null;
-      return json({ task: visible, events, approvals, ...recovery, ...(source ? { source_message: { id: source.id, thread_id: source.thread_id, sender_id: source.sender_id, created_at: source.created_at, preview } } : {}) });
+      return json({ task: safeTask, events, approvals, ...recovery, ...(source ? { source_message: { id: source.id, thread_id: source.thread_id, sender_id: source.sender_id, created_at: source.created_at, preview } } : {}) });
     }
     if (path === '/goals') {
       const s = scope(p), filters = p.kind === 'owner' ? [] : [`(g.pm_id=? OR EXISTS(SELECT 1 FROM tasks t WHERE t.goal_id=g.id AND ${s.sql}))`], values: string[] = p.kind === 'owner' ? [] : [p.id, ...s.values];

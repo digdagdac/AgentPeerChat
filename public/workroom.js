@@ -183,8 +183,12 @@ export function deriveWorkroomState(task, pinnedReview) {
   if (task.workroom_status === 'needs_inspection' || task.inspection_status === 'needs_inspection') {
     return { key: 'needs_inspection', tone: 'danger', icon: '🛡', label: '확인 필요' };
   }
+  if (task.workroom_status === 'evidence_held' || task.handoff_held) {
+    return { key: 'evidence_held', tone: 'danger', icon: '🔒', label: '근거 확인 보류' };
+  }
   if (task.workroom_status === 'limit_paused') return { key: 'limit_paused', tone: 'purple', icon: '⊘', label: '한도 중단' };
   if (task.workroom_status === 'receipt_pending') return { key: 'receipt_pending', tone: 'sky', icon: '?', label: '수령 확인 대기' };
+  if (task.workroom_status === 'wake_waiting') return { key: 'wake_waiting', tone: 'sky', icon: '⏳', label: '기상 대기 (5분 기한)' };
   if (task.workroom_status === 'runner_ready') return { key: 'runner_ready', tone: 'ok', icon: '●', label: '실행기 준비됨' };
   if (task.workroom_status === 'wake_expired') {
     const maxExp = Math.max(0, ...(task.wake_counters || []).map(c => c.consecutive_expired_count || 0));
@@ -243,10 +247,14 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   let latestCursor = 0;
   let latestSeqSeen = 0;
   let maxVersionSeen = 0;
+  const taskVersionsSeen = new Map(); // taskId -> highest version seen in this room
   let loadSeq = 0;
   let pinnedReview = null; // { taskId, submissionId, attempt, version, evidenceHash }
   let conflictMessage = null;
   let showPlanForm = false;
+  let showCheckpointSheet = false;
+  const executionRecordChecks = new Map(); // taskId -> { checkedAt, detail, wakes, error }
+  const checkpointVerification = new Map(); // taskId -> { checkedAt, ok, held, reason }
   const PENDING_KEY_STORAGE = 'agentpeerchat.workroom.pendingKeys';
   const loadStoredKeys = () => {
     try {
@@ -327,7 +335,9 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     const st = deriveWorkroomState(selected, pinnedReview);
     if (st.key === 'review_changed') return { tone: 'warn', text: `검토 대상 변경됨 (${selected.title}) · 최신 버전 불러오기 필요`, btn: '최신 불러오기', onClick: () => { pinReviewFor(selected); render(); } };
     if (st.key === 'needs_inspection') return { tone: 'danger', text: `외부 실행 확인 필요 (${selected.title}) · 타 작업은 계속 진행`, btn: '점검 열기', onClick: () => setTab('manage') };
-    if (st.key === 'receipt_pending') return { tone: 'sky', text: `수령 확인 대기 (${selected.title}) · 실행 기록 확인 필요`, btn: '기록 확인', onClick: () => void load(threadId, threadKind, { force: true }) };
+    if (st.key === 'evidence_held') return { tone: 'danger', text: `인계 근거 확인 보류 (${selected.title}) · 접근권 또는 해시 점검 필요`, btn: '관리 열기', onClick: () => setTab('manage') };
+    if (st.key === 'receipt_pending') return { tone: 'sky', text: `수령 확인 대기 (${selected.title}) · 실행 기록 대조 필요`, btn: '기록 확인', onClick: () => { setTab('manage'); void inspectExecutionRecord(selected); } };
+    if (st.key === 'wake_waiting') return { tone: 'sky', text: `기상 대기 (${selected.title}) · 5분 준비 기한 진행 중`, btn: '상태 보기', onClick: () => setTab('manage') };
     if (st.key === 'limit_paused') return { tone: 'purple', text: `한도 중단 (${selected.title}) · 자동 재배정 없음`, btn: '관리 열기', onClick: () => setTab('manage') };
     if (st.key === 'wake_expired') return { tone: 'danger', text: `${st.label} (${selected.title})`, btn: '관리 열기', onClick: () => setTab('manage') };
     return null;
@@ -762,11 +772,34 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       const isReviewer = me && selected.reviewer_id === me.id;
       const isProxyTarget = (snapshot.proxy_agents || []).includes(selected.assignee_id);
 
-      if (st.key === 'receipt_pending') {
-        card.append(el('p', '', '기상·예약은 되었으나 본문 전달 또는 시작 여부가 확인되지 않았습니다. 중복 시작 없이 실행 기록을 먼저 확인하세요.'));
-        const recheck = el('button', 'wr-btn primary full', '실행 기록 다시 확인');
+      if (st.key === 'evidence_held') {
+        card.append(el('p', '', `필수 선행 인계 근거의 열람 권한이 상실되었거나 해시가 일치하지 않아 실행을 보류했습니다(${selected.handoff_hold_reason || 'evidence_held'}). 근거 권한 복구 전까지 시작·재개할 수 없습니다.`));
+        const recheckEv = el('button', 'wr-btn primary full', '근거·체크포인트 다시 대조');
+        recheckEv.type = 'button'; recheckEv.disabled = offline;
+        recheckEv.addEventListener('click', () => void verifyCheckpointFromServer(selected));
+        actions.append(recheckEv);
+      } else if (st.key === 'wake_waiting') {
+        const rec = selected.execution_record || {};
+        card.append(el('p', '', `실행기 기상 요청 후 5분 준비 기한 내에서 준비 신호를 기다리고 있습니다. 기한 만료 전 중복 기상이나 기한 연장을 수행하지 않습니다.`));
+        card.append(el('span', 'wr-muted', `기상 기한: ${rec.deadline_at ? new Date(rec.deadline_at).toLocaleTimeString('ko-KR') : '-'} · 배정: ${rec.assignment_id ? '발급됨' : '대기'} · 수령 확인: ${rec.receipt_confirmed_at ? '완료' : '미확인'}`));
+        const checkBtn = el('button', 'wr-btn primary full', '실행 기록 조회·대조');
+        checkBtn.type = 'button'; checkBtn.disabled = offline;
+        checkBtn.addEventListener('click', () => void inspectExecutionRecord(selected));
+        actions.append(checkBtn);
+        const latestWake = (selected.wake_links || [])[0];
+        if (isOwner && latestWake?.wake_request_id) {
+          const cancelWake = el('button', 'wr-btn danger', '진행 중 기상 예약 취소');
+          cancelWake.type = 'button'; cancelWake.disabled = offline;
+          cancelWake.addEventListener('click', () => void mutate(`wake-cancel-${latestWake.wake_request_id}-${selected.id}`, `/wake-requests/${encodeURIComponent(latestWake.wake_request_id)}/cancel`, { task_id: selected.id }, '진행 중인 기상 예약을 취소했습니다.'));
+          actions.append(cancelWake);
+        }
+      } else if (st.key === 'receipt_pending') {
+        const rec = selected.execution_record || {};
+        card.append(el('p', '', '기상·예약 또는 본문 조회 이후 실제 수령·시작 여부가 확인되지 않았습니다. 중복 시작 없이 실행 기록과 기상 영수증을 대조해 확인 대기를 유지합니다.'));
+        card.append(el('span', 'wr-muted', `기상 상태: ${rec.latest_wake_state || '-'} · 사유: ${rec.latest_wake_reason || '-'} · 본문 조회: ${rec.payload_fetched_at ? '기록됨' : '미기록'} · 시작 수령: ${rec.receipt_confirmed_at ? '확인됨' : '미확인'}`));
+        const recheck = el('button', 'wr-btn primary full', '실행 기록 조회·대조');
         recheck.type = 'button'; recheck.disabled = offline;
-        recheck.addEventListener('click', () => void load(threadId, threadKind, { force: true }));
+        recheck.addEventListener('click', () => void inspectExecutionRecord(selected));
         actions.append(recheck);
         const latestWake = (selected.wake_links || [])[0];
         if (isOwner && latestWake?.wake_request_id) {
@@ -913,10 +946,92 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         card.append(el('p', '', selected.description || '선택한 단계의 서버 확정 상태입니다.'));
       }
 
-      // Checkpoint recovery & confirmed incoming handoff summary
+      // Inline verified execution record check result (A11/A12)
+      const execCheck = executionRecordChecks.get(selected.id);
+      if (execCheck) {
+        const box = el('div', 'wr-tech');
+        const det = document.createElement('details');
+        det.open = true;
+        det.append(
+          el('summary', '', `실행 기록 대조 결과 (${new Date(execCheck.checkedAt).toLocaleTimeString('ko-KR')})`),
+          el('pre', '', execCheck.summaryText)
+        );
+        box.append(det);
+        card.append(box);
+      }
+
+      // Checkpoint recovery & confirmed incoming handoff summary + dedicated A22 checkpoint sheet
       if (selected.handoffs?.length) {
         const confirmedCount = selected.handoffs.filter(h => !h.stage_approval_required || h.stage_approved_at).length;
         card.append(el('span', 'wr-badge ok', `체크포인트 인계 근거 ${confirmedCount}/${selected.handoffs.length}건 확인됨`));
+      }
+      const cpToggle = el('button', 'wr-btn full', showCheckpointSheet ? '서버 체크포인트 시트 닫기' : '서버 체크포인트 확인 · 재개');
+      cpToggle.type = 'button';
+      cpToggle.dataset.wrCheckpointToggle = 'true';
+      cpToggle.addEventListener('click', () => { showCheckpointSheet = !showCheckpointSheet; render(); });
+      card.append(cpToggle);
+      if (showCheckpointSheet) {
+        const cp = computeWorkroomCheckpointView(snapshot);
+        const cpSheet = el('section', 'wr-card');
+        cpSheet.dataset.wrCheckpointSheet = 'true';
+        cpSheet.append(el('h3', '', '서버 체크포인트 대조 (A22)'));
+        cpSheet.append(el('p', 'wr-muted', `통과 보존 ${cp.passed.length}건 · 중단/일시정지 유지 ${cp.stopped.length}건 · 불일치/보류 ${cp.held.length}건 · 미완료 재개 후보 ${cp.resumable.length}건`));
+        if (cp.passed.length) {
+          cpSheet.append(el('span', 'wr-badge ok', `통과 분기 보존: ${cp.passed.map(x => x.title).join(', ')}`));
+        }
+        if (cp.stopped.length) {
+          cpSheet.append(el('span', 'wr-badge muted', `중단·일시정지 유지: ${cp.stopped.map(x => `${x.title}(${x.status === 'paused' ? '일시정지' : '중단'})`).join(', ')}`));
+        }
+        if (cp.held.length) {
+          cpSheet.append(el('span', 'wr-badge danger', `불일치·보류 경로: ${cp.held.map(x => `${x.title}(${x.reason})`).join(', ')}`));
+        }
+        const cpActs = el('div', 'wr-actions');
+        const reverifyBtn = el('button', 'wr-btn', '서버 체크포인트 다시 대조');
+        reverifyBtn.type = 'button'; reverifyBtn.disabled = offline;
+        reverifyBtn.dataset.wrCheckpointVerify = 'true';
+        reverifyBtn.addEventListener('click', () => void verifyCheckpointFromServer(selected));
+        cpActs.append(reverifyBtn);
+        const selectedCandidate = cp.resumable.find(c => c.id === selected.id) || cp.resumable[0] || null;
+        if (selectedCandidate) {
+          const isAssigneeForCand = me && selectedCandidate.assignee_id === me.id;
+          if (isAssigneeForCand && selectedCandidate.status === 'assigned') {
+            const resumeStageBtn = el('button', 'wr-btn ok', `미완료 단계 재개 (${selectedCandidate.title})`);
+            resumeStageBtn.type = 'button'; resumeStageBtn.disabled = offline;
+            resumeStageBtn.dataset.wrCheckpointResume = selectedCandidate.id;
+            resumeStageBtn.addEventListener('click', () => void mutate(
+              `cp-resume-${selectedCandidate.id}-${selectedCandidate.active_assignment_id || selectedCandidate.version}`,
+              `/tasks/${encodeURIComponent(selectedCandidate.id)}/start`,
+              {
+                assignment_id: selectedCandidate.active_assignment_id || undefined,
+                expected_version: selectedCandidate.version,
+                expected_attempt: selectedCandidate.attempt
+              },
+              `체크포인트 대조 후 미완료 단계(${selectedCandidate.title})를 재개했습니다.`
+            ));
+            cpActs.append(resumeStageBtn);
+          } else if (isOwner && selectedCandidate.status === 'assigned') {
+            const wakeResumeBtn = el('button', 'wr-btn ok', `미완료 단계 기상·재개 (${selectedCandidate.title})`);
+            wakeResumeBtn.type = 'button'; wakeResumeBtn.disabled = offline;
+            wakeResumeBtn.dataset.wrCheckpointResume = selectedCandidate.id;
+            wakeResumeBtn.addEventListener('click', () => void mutate(
+              `cp-wake-${selectedCandidate.id}-${selectedCandidate.active_assignment_id || selectedCandidate.version}`,
+              `/agents/${encodeURIComponent(selectedCandidate.assignee_id)}/wake-requests`,
+              { task_id: selectedCandidate.id },
+              `체크포인트 대조 후 미완료 단계(${selectedCandidate.title}) 기상을 요청했습니다.`
+            ));
+            cpActs.append(wakeResumeBtn);
+          } else {
+            cpSheet.append(el('span', 'wr-muted', `재개 가능 미완료 단계: ${selectedCandidate.title} (${selectedCandidate.status === 'in_progress' ? '이미 진행 중' : '담당자/소유자 확인 필요'})`));
+          }
+        } else {
+          cpSheet.append(el('span', 'wr-muted', '현재 체크포인트에서 바로 재개할 미완료 단계가 없습니다.'));
+        }
+        const cpCheck = checkpointVerification.get(selected.id);
+        if (cpCheck) {
+          cpSheet.append(el('span', `wr-badge ${cpCheck.ok && !cpCheck.held ? 'ok' : 'danger'}`, cpCheck.summary));
+        }
+        cpSheet.append(cpActs);
+        card.append(cpSheet);
       }
 
       // A18: Unlinked proxy manual submission (owner-only; locked for Lead/members)
@@ -1059,6 +1174,102 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     if (refs.activityCount) refs.activityCount.textContent = String((snapshot?.activity?.length || 0) + (snapshot?.stale_audits?.length || 0));
   }
 
+  function computeWorkroomCheckpointView(snap) {
+    const list = snap?.tasks || [];
+    const byId = new Map(list.map(t => [t.id, t]));
+    const passed = [];
+    const stopped = [];
+    const held = [];
+    const resumable = [];
+    for (const t of list) {
+      if (t.status === 'done') { passed.push(t); continue; }
+      if (t.status === 'paused' || t.status === 'cancelled') { stopped.push(t); continue; }
+      if (t.workroom_status === 'needs_inspection' || t.inspection_status === 'needs_inspection' || (t.effect_leases || []).some(l => l.state === 'started' || l.state === 'unknown')) {
+        held.push({ ...t, reason: '외부 실행 점검 보류' });
+        continue;
+      }
+      if (t.handoff_held || t.workroom_status === 'evidence_held') {
+        held.push({ ...t, reason: t.handoff_hold_reason || '인계 근거 권한/해시 보류' });
+        continue;
+      }
+      let depBlocked = false;
+      let depMismatch = null;
+      for (const depId of t.depends_on || []) {
+        const dep = byId.get(depId);
+        if (!dep || dep.status !== 'done') { depBlocked = true; break; }
+        const h = (t.handoffs || []).find(item => item.from_task_id === depId);
+        if (dep.stage_approval_mode === 'owner_gate' && (!h || !h.stage_approved_at)) { depBlocked = true; break; }
+        if (!h && ((dep.submissions || []).length > 0 || dep.active_submission_id)) { depMismatch = '확정 인계 누락'; break; }
+        if (h) {
+          const depSub = (dep.submissions || []).find(s => s.id === h.from_submission_id);
+          if (!depSub) { depMismatch = '선행 제출 리비전 누락'; break; }
+          if (depSub.evidence_hash !== h.evidence_hash) { depMismatch = '근거 해시 불일치'; break; }
+        }
+      }
+      if (depMismatch) { held.push({ ...t, reason: depMismatch }); continue; }
+      if (!depBlocked && (t.status === 'assigned' || t.status === 'in_progress')) {
+        resumable.push(t);
+      }
+    }
+    return { passed, stopped, held, resumable };
+  }
+
+  async function inspectExecutionRecord(task) {
+    if (!task) return;
+    const me = getMe();
+    const isOwner = me?.kind === 'owner';
+    try {
+      const [detail, wakeData] = await Promise.all([
+        api(`/tasks/${encodeURIComponent(task.id)}`),
+        isOwner ? api(`/agents/${encodeURIComponent(task.assignee_id)}/wake-requests`).catch(() => null) : Promise.resolve(null)
+      ]);
+      const asg = detail?.active_assignment || null;
+      const latestWake = (wakeData?.items || []).find(w => w.task_id === task.id || (w.task_links || []).some(l => l.task_id === task.id)) || null;
+      const startedEv = (detail?.events || []).findLast(e => e.kind === 'started');
+      const lines = [
+        `task=${task.id} status=${detail?.task?.status ?? task.status} version=${detail?.task?.version ?? task.version}`,
+        `assignment=${asg?.id ?? '-'} state=${asg?.state ?? '-'} fetched=${asg?.payload_fetched_at ?? 'none'} confirmed=${asg?.receipt_confirmed_at ?? 'none'}`,
+        `started_event=${startedEv ? `${startedEv.seq}@${startedEv.created_at}` : 'none'}`,
+        ...(latestWake ? [`wake=${latestWake.id} state=${latestWake.state} reason=${latestWake.reason ?? '-'} attempts=${latestWake.dispatch_attempts ?? 0} http=${latestWake.last_http_status ?? '-'} deadline=${latestWake.deadline_at}`] : []),
+        `verdict=${asg?.receipt_confirmed_at || startedEv ? '수령·시작 기록 확인됨' : '시작 영수증 미확인 (중복 시작 보류)'}`
+      ];
+      executionRecordChecks.set(task.id, { checkedAt: new Date().toISOString(), detail, wakes: wakeData, summaryText: lines.join('\n') });
+      await load(threadId, threadKind, { force: true });
+      toast('실행 기록과 기상 영수증을 대조했습니다.');
+    } catch (err) {
+      executionRecordChecks.set(task.id, { checkedAt: new Date().toISOString(), detail: null, wakes: null, summaryText: `실행 기록 대조 실패: ${err?.message || '알 수 없는 오류'}` });
+      render();
+      toast('실행 기록 대조에 실패했습니다. 중복 시작 없이 보류를 유지합니다.');
+    }
+  }
+
+  async function verifyCheckpointFromServer(task) {
+    if (!task) return;
+    const me = getMe();
+    await load(threadId, threadKind, { full: true, force: true });
+    if (me && (me.kind === 'owner' || task.assignee_id === me.id) && ['assigned', 'in_progress'].includes(task.status)) {
+      try {
+        const asg = await api(`/tasks/${encodeURIComponent(task.id)}/assignment`);
+        checkpointVerification.set(task.id, {
+          checkedAt: new Date().toISOString(),
+          ok: true,
+          held: Boolean(asg?.held),
+          summary: asg?.held
+            ? `서버 체크포인트 보류: ${asg.hold_reason || '확인 필요'}`
+            : `서버 배정·인계 대조 통과 (${(asg?.handoffs || []).length}건 확인)`
+        });
+      } catch (err) {
+        checkpointVerification.set(task.id, {
+          checkedAt: new Date().toISOString(),
+          ok: false,
+          held: true,
+          summary: `서버 체크포인트 거부/보류: ${err?.message || '검증 실패'}`
+        });
+      }
+      render();
+    }
+  }
+
   async function load(id, kind, opts = {}) {
     if (id !== threadId) {
       threadId = id;
@@ -1068,9 +1279,13 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       pinnedReview = null;
       conflictMessage = null;
       showPlanForm = false;
+      showCheckpointSheet = false;
+      executionRecordChecks.clear();
+      checkpointVerification.clear();
       latestCursor = 0;
       latestSeqSeen = 0;
       maxVersionSeen = 0;
+      taskVersionsSeen.clear();
       activeTab = 'chat';
     } else if (kind) {
       threadKind = kind;
@@ -1106,7 +1321,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       const actMap = new Map((incremental && !data.full_snapshot ? (snapshot?.activity || []) : []).map(e => [e.seq, e]));
       for (const e of data.activity || []) actMap.set(e.seq, e);
       let actMore = Boolean(data.activity_has_more);
-      let actCursor = data.activity_cursor || 0;
+      let actCursor = data.activity_cursor ?? 0;
       let actGuard = 0;
       while (actMore && actCursor > 0 && actGuard < 20) {
         actGuard++;
@@ -1114,21 +1329,40 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         if (seq !== loadSeq || id !== threadId) return;
         for (const e of nextAct.activity || []) actMap.set(e.seq, e);
         actMore = Boolean(nextAct.activity_has_more);
-        actCursor = nextAct.activity_cursor || actCursor;
+        actCursor = nextAct.activity_cursor ?? actCursor;
         data = { ...nextAct, tasks: allTasks };
       }
 
       const mergedActivity = [...actMap.values()].sort((a, b) => a.seq - b.seq);
-      const nextMaxVer = Math.max(0, ...allTasks.map(t => t.version || 0));
       const nextLatestSeq = Math.max(data.latest_activity_seq ?? 0, actCursor);
-      // Monotonic freshness guard: never regress UI state to an older cursor/version receipt.
-      if (!opts.force && !data.full_snapshot && nextLatestSeq < latestSeqSeen && nextMaxVer < maxVersionSeen) return;
-      latestCursor = Math.max(latestCursor, actCursor);
-      latestSeqSeen = Math.max(latestSeqSeen, nextLatestSeq);
+      const prevTasksById = new Map((snapshot?.tasks || []).map(t => [t.id, t]));
+      let regressedCount = 0;
+      const mergedTasks = allTasks.map(t => {
+        const prev = prevTasksById.get(t.id);
+        const prevVer = taskVersionsSeen.get(t.id) || 0;
+        const nextVer = Number(t.version || 0);
+        if (prev && nextVer < prevVer) {
+          regressedCount++;
+          return prev;
+        }
+        taskVersionsSeen.set(t.id, Math.max(prevVer, nextVer));
+        return t;
+      });
+      const nextMaxVer = Math.max(0, ...mergedTasks.map(t => Number(t.version || 0)));
+      // Monotonic freshness guard: never regress any individual task to an older version;
+      // when server indicates full_snapshot / cursor_expired, reset cursor to the recovered server cursor.
+      if (!opts.force && !data.full_snapshot && !data.cursor_expired && nextLatestSeq < latestSeqSeen && regressedCount === allTasks.length && allTasks.length > 0) return;
+      if (data.full_snapshot || data.cursor_expired) {
+        latestCursor = actCursor;
+        latestSeqSeen = nextLatestSeq;
+      } else {
+        latestCursor = Math.max(latestCursor, actCursor);
+        latestSeqSeen = Math.max(latestSeqSeen, nextLatestSeq);
+      }
       maxVersionSeen = Math.max(maxVersionSeen, nextMaxVer);
-      snapshot = { ...data, tasks: allTasks, activity: mergedActivity, activity_cursor: latestCursor };
-      if (!selectedTaskId || !allTasks.some(t => t.id === selectedTaskId)) {
-        const active = allTasks.find(t => !['done', 'cancelled'].includes(t.status)) || allTasks[0];
+      snapshot = { ...data, tasks: mergedTasks, activity: mergedActivity, activity_cursor: latestCursor };
+      if (!selectedTaskId || !mergedTasks.some(t => t.id === selectedTaskId)) {
+        const active = mergedTasks.find(t => !['done', 'cancelled'].includes(t.status)) || mergedTasks[0];
         selectedTaskId = active?.id || null;
         if (active && (!pinnedReview || pinnedReview.taskId !== active.id)) pinReviewFor(active);
       }
