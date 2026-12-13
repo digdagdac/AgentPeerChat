@@ -111,13 +111,15 @@
 }
 .workroom-tabs[hidden] { display: none !important; }
 .wr-tab {
-  border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--wr-muted);
+  border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--wr-muted);
   padding: 10px 12px; min-height: 44px; font-size: 12.5px; font-weight: 700;
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap;
+  transition: none;
 }
 .wr-tab:hover { color: var(--wr-ink); }
-.wr-tab.active { color: var(--wr-ink); border-bottom-color: var(--wr-brand); }
+.wr-tab.active, .wr-tab[aria-selected="true"] { color: var(--wr-ink); border-bottom-color: var(--wr-brand); }
 .wr-tab-mobile-only { display: none; }
+[data-wr-tab-hidden="true"] { display: none !important; }
 
 /* Mobile Single Consolidated Alert Strip (ONE alert only on 390px!) */
 .workroom-mobile-alert {
@@ -229,22 +231,78 @@
 }
 .wr-non-transition-hint[hidden] { display: none !important; }
 
+/* Toast positioned below topbar so it never overlaps composer or mobile controls */
+#toast {
+  top: calc(var(--topbar-height, 56px) + 12px);
+  bottom: auto;
+  right: 18px;
+  left: auto;
+  transform: none;
+  pointer-events: none;
+  z-index: 80;
+}
+
+.workroom-manage-pane {
+  background: var(--wr-rail);
+  gap: 12px;
+}
+.wr-mobile-close-btn {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
 /* Responsive Mobile (<= 800px / 390px) */
 @media (max-width: 1080px) {
   .workroom-panel { width: 292px; flex-basis: 292px; }
 }
 @media (max-width: 800px) {
-  .workroom-tabs { padding: 0 8px; overflow-x: auto; }
-  .wr-tab { padding: 8px 10px; font-size: 12px; }
-  .wr-tab-mobile-only { display: inline-flex; }
-  .workroom-pipeline { padding: 8px 10px; }
-  .workroom-pane { padding: 12px 12px 18px; }
-  .wr-non-transition-hint { padding: 0 12px 6px; }
-  .workroom-mobile-alert:not([hidden]) { display: flex; }
-  /* On mobile, right workroom panel is revealed ONLY when 'manage' tab is active */
-  #conversations.chat-open .workroom-panel {
-    position: fixed; inset: calc(var(--topbar-height, 56px) + 146px) 0 0 0;
-    width: 100%; flex: none; z-index: 18; border-left: 0;
+  #toast {
+    top: calc(var(--topbar-height, 56px) + 8px);
+    right: auto;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: calc(100vw - 24px);
+    padding: 10px 16px;
   }
-  #conversations.chat-open .workroom-panel[data-mobile-hidden="true"] { display: none !important; }
+  #conversations.chat-open .chat-header {
+    height: auto;
+    min-height: 60px;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  #conversations.chat-open .group-info strong {
+    font-size: 14px;
+    line-height: 1.25;
+  }
+  #conversations.chat-open .group-info #chat-members {
+    margin-top: 2px;
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: calc(100vw - 116px);
+  }
+  #conversations.chat-open #chat-receiving {
+    margin-top: 3px;
+    max-width: calc(100vw - 116px);
+    gap: 8px;
+    padding-right: 12px;
+    -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent);
+    mask-image: linear-gradient(90deg, #000 88%, transparent);
+  }
+  .workroom-tabs { padding: 0 4px; gap: 0; justify-content: space-between; overflow-x: auto; }
+  .wr-tab { padding: 8px 6px; font-size: 11.5px; gap: 4px; flex: 0 1 auto; }
+  .wr-tab-mobile-only { display: inline-flex; }
+  .workroom-pipeline { padding: 6px 8px; }
+  .workroom-pipeline .wr-ring { width: 34px; height: 34px; font-size: 12px; }
+  .workroom-pipeline .wr-corner { width: 15px; height: 15px; font-size: 9px; }
+  .workroom-pipeline .wr-node { min-width: 72px; padding: 2px 6px; gap: 2px; }
+  .workroom-pane { padding: 10px 12px 20px; }
+  .workroom-manage-pane { padding: 10px 12px 24px; }
+  .wr-non-transition-hint { padding: 0 12px 6px; }
+  .workroom-mobile-alert { padding: 6px 10px; font-size: 11.5px; }
+  .workroom-mobile-alert:not([hidden]) { display: flex; }
+  /* On mobile, right desktop sidebar stays hidden; Next action renders inside #workroom-manage-pane below tabs */
+  .workroom-panel { display: none !important; }
 }

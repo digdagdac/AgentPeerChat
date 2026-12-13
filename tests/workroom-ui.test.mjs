@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveWorkroomState, groupTasksIntoColumns } from '../public/workroom.js';
+import {
+  deriveWorkroomState,
+  groupTasksIntoColumns,
+  localizeEventKind,
+  localizeEventBody,
+  localizeAuditCommand,
+  localizeTaskKind,
+  formatThreadPreview
+} from '../public/workroom.js';
 
 test('v2.2 deriveWorkroomState cleanly separates all 5 similar recovery states without overlap', () => {
   const receipt = deriveWorkroomState({ id: 't1', status: 'assigned', workroom_status: 'receipt_pending' }, null);
@@ -36,4 +44,29 @@ test('groupTasksIntoColumns arranges sequential and parallel fan-in DAG tasks by
   assert.deepEqual(cols[0].map(t => t.id), ['plan']);
   assert.deepEqual(cols[1].map(t => t.id), ['sched', 'draft']);
   assert.deepEqual(cols[2].map(t => t.id), ['join']);
+});
+
+test('Korean activity, audit, and delegation labels hide raw English system tokens', () => {
+  assert.equal(localizeEventKind('progress'), '진행 보고');
+  assert.equal(localizeEventKind('approved'), '외부 실행 승인');
+  assert.equal(localizeEventKind('blocked'), '외부 승인 요청');
+  assert.equal(localizeEventKind('effect_unknown'), '외부 실행 결과 불명');
+  assert.equal(localizeEventBody('effect_unknown', 'effect unknown'), '외부 실행 결과가 불명확해 확인이 필요합니다.');
+  assert.equal(localizeEventBody('progress', '초안 50% 완료'), '초안 50% 완료');
+  assert.equal(localizeAuditCommand('report'), '진행 보고');
+  assert.equal(localizeTaskKind('build'), '구현');
+  assert.equal(localizeTaskKind('review'), '검토');
+});
+
+test('formatThreadPreview replaces system protocol tags and raw IDs while preserving user text', () => {
+  assert.equal(formatThreadPreview('[APPROVED apr_aa6c0b378e12 tsk_6e801862465f] 승인', 'ko'), '외부 실행 승인: 승인');
+  assert.equal(formatThreadPreview('[REVIEW tsk_6e801862465f430] 기획\n요약', 'ko'), '검토 요청: 기획');
+  assert.equal(formatThreadPreview('[TASK tsk_6e801862465f4302] 파트너 행사 정리\nworkspace: -', 'ko'), '작업 배정: 파트너 행사 정리');
+  assert.equal(formatThreadPreview('[CHANGES tsk_6e801862465f] 운영 시간 근거 보강 필요', 'ko'), '보완 요청: 운영 시간 근거 보강 필요');
+  assert.equal(formatThreadPreview('[인계] 도츠 → 재배정\n[TASK tsk_6e801862465f4302] 정리', 'ko'), '작업 배정: 정리');
+  assert.equal(formatThreadPreview('[WAKE wak_1234567890] 도츠: 새 작업 도착', 'ko'), '실행기 기상 요청: 도츠: 새 작업 도착');
+  assert.equal(formatThreadPreview('[CANCELLED tsk_6e801862465f]', 'ko'), '작업 중단됨');
+  // User-authored text must remain completely untouched
+  assert.equal(formatThreadPreview('TASK 회의 일정과 REVIEW 의견을 공유합니다.', 'ko'), 'TASK 회의 일정과 REVIEW 의견을 공유합니다.');
+  assert.equal(formatThreadPreview('기존 DM 직접 링크 이력 확인 메시지', 'ko'), '기존 DM 직접 링크 이력 확인 메시지');
 });

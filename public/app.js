@@ -12,7 +12,7 @@ import { createChatSync } from './chat-sync.js';
 import { createReceivingPage } from './receiving-status.js';
 import { createTaskBoardHost } from './task-board-loader.js';
 import { createRoomWork } from './room-work.js';
-import { createWorkroomUI } from './workroom.js';
+import { createWorkroomUI, formatThreadPreview } from './workroom.js';
 import { createReplyLimitStrip } from './reply-limit.js';
 initLanguage();
 const $ = selector => document.querySelector(selector);
@@ -42,8 +42,12 @@ const workroom=createWorkroomUI({
     tabs:$('#workroom-tabs'),
     mobileAlert:$('#workroom-mobile-alert'),
     panel:$('#workroom-panel'),
+    managePane:$('#workroom-manage-pane'),
     messageList:$('#message-list'),
     composeForm:$('#compose-form'),
+    replyLimit:$('#reply-limit'),
+    roomWork:$('#room-work'),
+    jumpLatest:$('#jump-latest'),
     artifactsPane:$('#workroom-artifacts'),
     activityPane:$('#workroom-activity'),
     artifactCount:$('#workroom-artifact-count'),
@@ -168,10 +172,17 @@ function showSecret(title, description, value, extra = '', options = {}) {
   });
 }
 
+function syncAccountRole() {
+  if (!state.me) return;
+  const roleLabel = state.me.kind === 'owner' ? t("拥有者") : t("联系人");
+  $('#my-name').textContent = state.me.name;
+  $('#my-role').textContent = roleLabel;
+  $('#my-role').hidden = state.me.name.trim().toLowerCase() === roleLabel.trim().toLowerCase();
+}
 async function enter() {
   state.me = (await api('/me')).principal; $('.skip-link').href = '#conversations';
   $('#onboarding').hidden = true; $('#shell').hidden = false; $('#menu-toggle').hidden = false;
-  $('#my-name').textContent = state.me.name; $('#my-role').textContent = state.me.kind === 'owner' ? t("拥有者") : t("联系人");
+  syncAccountRole();
   $('#my-avatar').textContent = state.me.name.slice(0, 1).toUpperCase(); $('#composer-name').textContent = state.me.name;
   document.querySelectorAll('.owner-only').forEach(node => { node.hidden = state.me.kind !== 'owner'; });
   if (state.view === 'receiving' && state.me.kind !== 'owner') showView('conversations');
@@ -324,7 +335,7 @@ function renderThreads() {
     const button = el('button', 'thread-item'); button.classList.toggle('selected', thread.id === state.selected); button.setAttribute('aria-current', thread.id === state.selected ? 'true' : 'false');
     const copy = el('div', 'thread-copy');
     const last = thread.last_message;
-    const preview = !last ? t("还没有消息") : last.type === 'text' ? last.content : last.type === 'artifact' ? `↗ ${last.content.name ?? 'Deliverable'}` : last.type === 'json' ? t("内容") : last.content;
+    const preview = !last ? t("还没有消息") : last.type === 'text' ? formatThreadPreview(last.content, getLanguage()) : last.type === 'artifact' ? `↗ ${last.content.name ?? 'Deliverable'}` : last.type === 'json' ? t("内容") : last.content;
     copy.append(el('strong', '', chatName(thread,state.me.id)), el('small', '', last ? `${humanName(last.sender_id)}: ${preview}` : preview));
     const avatar = conversationAvatar(thread);
     const kind = el('span', 'conversation-kind', thread.kind === 'direct' ? t('Direct chat') : t('Group chat'));
@@ -892,7 +903,7 @@ document.addEventListener("agentpeerchat:languagechange",()=>{
  renderSyncState(chatSync.snapshot());
  receivingPage.render();
  taskBoard.render();
- $("#my-role").textContent=state.me.kind==="owner"?t("拥有者"):t("联系人");
+ syncAccountRole();
  renderThreads();renderPrincipals();renderMembers();renderMessages();renderChatPresence();notifications.translate();appExperience.translate();
 
  if(state.currentThread){$("#chat-members").textContent=conversationSubtitle(state.currentThread);composer.context(state.currentThread,!$("#compose-form").hidden);}

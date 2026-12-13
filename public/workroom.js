@@ -3,6 +3,176 @@
 // and task/approval/wake commands with stable Idempotency-Keys, monotonic snapshot
 // guards, pinned review-version detection, and 5-state visual separation.
 
+export const EVENT_KIND_KO = {
+  created: '작업 생성',
+  goal_created: '요청 생성',
+  goal_planned: '계획 확정',
+  goal_done: '요청 완료',
+  assigned: '작업 배정',
+  started: '작업 시작',
+  progress: '진행 보고',
+  submitted: '결과 제출',
+  approved: '외부 실행 승인',
+  rejected: '외부 실행 거절',
+  review_approved: '검토 통과',
+  changes_requested: '보완 요청',
+  done: '단계 완료',
+  blocked: '외부 승인 요청',
+  effect_started: '외부 실행 시작',
+  effect_reported: '외부 실행 결과 보고',
+  effect_unknown: '외부 실행 결과 불명',
+  effect_confirmed: '외부 실행 확인',
+  inspection_resolved: '점검 처리 완료',
+  stage_approved: '내부 단계 승인',
+  reassigned: '담당자 재배정',
+  reviewer_changed: '검토자 변경',
+  paused: '일시 정지',
+  resumed: '작업 재개',
+  cancelled: '작업 중단',
+  failed: '작업 실패',
+  stalled: '진행 보류',
+  availability_changed: '수신 상태 변경',
+  handoff: '다음 단계 인계'
+};
+
+export const AUDIT_COMMAND_KO = {
+  report: '진행 보고',
+  start: '작업 시작',
+  submit: '결과 제출',
+  heartbeat: '상태 갱신',
+  block: '외부 승인 요청',
+  fail: '실패 보고',
+  effect: '외부 실행 보고',
+  approval_start: '외부 실행 시작',
+  review: '검토 판정'
+};
+
+export const TASK_KIND_KO = {
+  build: '구현',
+  review: '검토',
+  research: '조사',
+  plan: '기획',
+  ops: '운영',
+  design: '디자인',
+  test: '검증',
+  docs: '문서',
+  general: '일반'
+};
+
+export function localizeEventKind(kind) {
+  return EVENT_KIND_KO[kind] || '작업 기록';
+}
+
+export function localizeAuditCommand(command) {
+  return AUDIT_COMMAND_KO[command] || '실행 요청';
+}
+
+export function localizeTaskKind(kind) {
+  return TASK_KIND_KO[kind] || String(kind || '일반');
+}
+
+export function localizeAvailabilityReason(reason) {
+  if (!reason) return '사용량 한도 초과';
+  const map = {
+    limited: '사용량 한도 초과',
+    rate_limited: '사용량 한도 초과',
+    quota_exceeded: '사용량 한도 초과',
+    unavailable: '일시 사용 불가',
+    offline: '오프라인'
+  };
+  return map[reason] || '사용량 한도';
+}
+
+export function localizeEventBody(kind, body) {
+  if (!body || typeof body !== 'string') return '';
+  const trimmed = body.trim();
+  const exactMap = {
+    'effect unknown': '외부 실행 결과가 불명확해 확인이 필요합니다.',
+    'effect confirmed': '외부 실행 반영이 확인되었습니다.',
+    'effect failed': '외부 실행이 실패로 보고되었습니다.',
+    'effect not_applied': '외부 실행이 미적용으로 확인되었습니다.',
+    'started': '작업을 시작했습니다.',
+    'approved': '외부 실행을 승인했습니다.',
+    'rejected': '외부 실행을 거절했습니다.',
+    'cancelled': '작업을 중단했습니다.',
+    'paused': '작업을 일시 정지했습니다.',
+    'resumed': '작업을 재개했습니다.'
+  };
+  const lower = trimmed.toLowerCase();
+  if (exactMap[lower]) return exactMap[lower];
+  if (lower.startsWith('effect unknown')) {
+    const rest = trimmed.slice('effect unknown'.length).replace(/^[\s:·-]+/, '').trim();
+    return rest ? `외부 실행 결과 불명 · ${rest}` : exactMap['effect unknown'];
+  }
+  if (lower.startsWith('effect confirmed')) {
+    const rest = trimmed.slice('effect confirmed'.length).replace(/^[\s:·-]+/, '').trim();
+    return rest ? `외부 실행 확인 · ${rest}` : exactMap['effect confirmed'];
+  }
+  if (lower.startsWith('effect failed')) {
+    const rest = trimmed.slice('effect failed'.length).replace(/^[\s:·-]+/, '').trim();
+    return rest ? `외부 실행 실패 · ${rest}` : exactMap['effect failed'];
+  }
+  if (lower.startsWith('effect not_applied')) {
+    const rest = trimmed.slice('effect not_applied'.length).replace(/^[\s:·-]+/, '').trim();
+    return rest ? `외부 실행 미적용 · ${rest}` : exactMap['effect not_applied'];
+  }
+  return trimmed;
+}
+
+const stripSystemIds = text => text
+  .replace(/\b(?:tsk|apr|goal|wak|sub|asg|msg|thr|agt|hum)_[a-zA-Z0-9_-]{6,}\b/g, '')
+  .replace(/\s{2,}/g, ' ')
+  .trim();
+
+export function formatThreadPreview(content, lang = 'ko') {
+  if (typeof content !== 'string') return '';
+  const raw = content.trim();
+  if (!raw) return '';
+  const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  let targetLine = lines[0] || '';
+  if (targetLine.startsWith('[인계]') && lines[1]?.startsWith('[')) {
+    targetLine = lines[1];
+  }
+  const match = /^\[(TASK|REVIEW|APPROVED|REJECTED|CHANGES|HANDOFF|STALLED|FAILED|CANCELLED|GOAL DONE|GOAL|WAKE)\s+([^\]]+)\]\s*(.*)$/.exec(targetLine);
+  if (!match) return content;
+
+  const tag = match[1];
+  const rest = stripSystemIds(match[3] || '');
+  const nextLine = stripSystemIds(lines[1] && !/^Run:/i.test(lines[1]) && !/^workspace:/i.test(lines[1]) && !/^reviewer:/i.test(lines[1]) ? lines[1] : '');
+  const ko = lang !== 'en' && lang !== 'zh';
+  const labels = ko ? {
+    TASK: '작업 배정',
+    REVIEW: '검토 요청',
+    APPROVED: '외부 실행 승인',
+    REJECTED: '외부 실행 거절',
+    CHANGES: '보완 요청',
+    HANDOFF: '작업 인계',
+    STALLED: '진행 보류',
+    FAILED: '작업 실패',
+    CANCELLED: '작업 중단됨',
+    GOAL: '새 작업 요청',
+    'GOAL DONE': '요청 완료 요약',
+    WAKE: '실행기 기상 요청'
+  } : {
+    TASK: 'Task assigned',
+    REVIEW: 'Review requested',
+    APPROVED: 'Approved',
+    REJECTED: 'Rejected',
+    CHANGES: 'Changes requested',
+    HANDOFF: 'Task handoff',
+    STALLED: 'Task stalled',
+    FAILED: 'Task failed',
+    CANCELLED: 'Task cancelled',
+    GOAL: 'New goal',
+    'GOAL DONE': 'Goal completed',
+    WAKE: 'Wake requested'
+  };
+  const label = labels[tag] || tag;
+  if (tag === 'GOAL DONE') return label;
+  const detail = rest || (tag === 'GOAL' ? nextLine : '');
+  return detail ? `${label}: ${detail}` : label;
+}
+
 export function deriveWorkroomState(task, pinnedReview) {
   if (!task) return { key: 'empty', tone: 'muted', icon: '○', label: '대기' };
   const isReviewChanged = task.status === 'in_review' && pinnedReview && pinnedReview.taskId === task.id && (
@@ -88,6 +258,11 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   const clearKey = actionKey => pendingKeys.delete(actionKey);
   const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
 
+  const mobileMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 800px)')
+    : null;
+  const isMobileViewport = () => Boolean(mobileMq?.matches);
+
   function setTab(nextTab) {
     activeTab = nextTab;
     renderVisibility();
@@ -96,16 +271,24 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
 
   function renderVisibility() {
     const isGroup = Boolean(threadId && threadKind === 'group');
+    const mobile = isMobileViewport();
+    if (!mobile && activeTab === 'manage') activeTab = 'chat';
     if (refs.pipeline) refs.pipeline.hidden = !isGroup || !snapshot?.tasks?.length;
     if (refs.tabs) refs.tabs.hidden = !isGroup;
     if (refs.nonTransitionHint) refs.nonTransitionHint.hidden = !isGroup || activeTab !== 'chat';
     if (refs.panel) {
-      refs.panel.hidden = !isGroup;
+      refs.panel.hidden = !isGroup || mobile;
       refs.panel.dataset.mobileHidden = String(activeTab !== 'manage');
+    }
+    if (refs.managePane) {
+      refs.managePane.hidden = !isGroup || !mobile || activeTab !== 'manage';
     }
     const showChat = !isGroup || activeTab === 'chat';
     if (refs.messageList) refs.messageList.hidden = !showChat;
     if (refs.composeForm && isGroup) refs.composeForm.hidden = !showChat;
+    if (refs.replyLimit) refs.replyLimit.dataset.wrTabHidden = String(isGroup && !showChat);
+    if (refs.roomWork) refs.roomWork.dataset.wrTabHidden = String(isGroup && (!showChat || Boolean(snapshot?.tasks?.length)));
+    if (refs.jumpLatest) refs.jumpLatest.dataset.wrTabHidden = String(isGroup && !showChat);
     if (refs.artifactsPane) refs.artifactsPane.hidden = !isGroup || activeTab !== 'artifacts';
     if (refs.activityPane) refs.activityPane.hidden = !isGroup || activeTab !== 'activity';
     if (refs.mobileAlert) refs.mobileAlert.hidden = !isGroup || activeTab === 'manage' || !getTopAlert();
@@ -269,10 +452,10 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       const card = el('article', 'wr-card warn');
       const h = el('div', 'wr-panel-head');
       h.append(el('h3', '', '늦은 응답 무시됨'), el('span', 'wr-badge warn', `${audit.hit_count}회 집계`));
-      card.append(h, el('p', '', `${nameOf(audit.actor_id)}의 이전 실행권 요청(${audit.command})이 현재 상태를 변경하지 않고 차단되었습니다.`));
+      card.append(h, el('p', '', `${nameOf(audit.actor_id)}의 이전 실행권 요청(${localizeAuditCommand(audit.command)})이 현재 상태를 변경하지 않고 차단되었습니다.`));
       const tech = el('div', 'wr-tech');
       const det = document.createElement('details');
-      det.append(el('summary', '', '기술 상세'), el('pre', '', `code=stale_attempt_ignored\nreason=${audit.reason}\ntask_id=${audit.task_id}\nrejected_attempt=${audit.rejected_attempt ?? '-'}\nrejected_assignment_id=${audit.rejected_assignment_id ?? '-'}`));
+      det.append(el('summary', '', '기술 상세'), el('pre', '', `code=stale_attempt_ignored\ncommand=${audit.command}\nreason=${audit.reason}\ntask_id=${audit.task_id}\nrejected_attempt=${audit.rejected_attempt ?? '-'}\nrejected_assignment_id=${audit.rejected_assignment_id ?? '-'}`));
       tech.append(det);
       card.append(tech);
       refs.activityPane.append(card);
@@ -284,12 +467,13 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     for (const ev of [...events].reverse()) {
       const card = el('article', 'wr-card');
       const h = el('div', 'wr-panel-head');
-      h.append(el('h3', '', `${nameOf(ev.actor_id)} · ${ev.kind}`), el('span', 'wr-badge muted', `#${ev.seq}`));
+      h.append(el('h3', '', `${nameOf(ev.actor_id)} · ${localizeEventKind(ev.kind)}`), el('span', 'wr-badge muted', `#${ev.seq}`));
       card.append(h);
-      if (ev.body) card.append(el('p', '', ev.body));
+      const displayBody = localizeEventBody(ev.kind, ev.body);
+      if (displayBody) card.append(el('p', '', displayBody));
       const tech = el('div', 'wr-tech');
       const det = document.createElement('details');
-      det.append(el('summary', '', '상세 기록'), el('pre', '', JSON.stringify(ev.data || {}, null, 2)));
+      det.append(el('summary', '', '상세 기록'), el('pre', '', JSON.stringify({ kind: ev.kind, ...(ev.body ? { raw_body: ev.body } : {}), ...(ev.data || {}) }, null, 2)));
       tech.append(det);
       card.append(tech);
       refs.activityPane.append(card);
@@ -383,8 +567,12 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   }
 
   function renderPanel() {
-    if (!refs.panel) return;
-    refs.panel.replaceChildren();
+    const mobile = isMobileViewport();
+    const host = mobile && refs.managePane ? refs.managePane : refs.panel;
+    const otherHost = mobile && refs.managePane ? refs.panel : refs.managePane;
+    if (otherHost) otherHost.replaceChildren();
+    if (!host) return;
+    host.replaceChildren();
     if (!snapshot) return;
     const tasks = snapshot.tasks || [];
     const viewer = snapshot.viewer || {};
@@ -394,8 +582,18 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     const offline = isOffline();
 
     const head = el('div', 'wr-panel-head');
-    head.append(el('h2', '', '작업 관리'), el('span', 'wr-badge muted', `${tasks.length}단계`));
-    refs.panel.append(head);
+    const headLeft = el('div', '');
+    headLeft.style.display = 'inline-flex'; headLeft.style.alignItems = 'center'; headLeft.style.gap = '8px';
+    headLeft.append(el('h2', '', '작업 관리'), el('span', 'wr-badge muted', `${tasks.length}단계`));
+    head.append(headLeft);
+    if (mobile) {
+      const closeBtn = el('button', 'wr-btn wr-mobile-close-btn', '닫기');
+      closeBtn.type = 'button';
+      closeBtn.setAttribute('aria-label', '다음 행동 닫고 팀 대화로 돌아가기');
+      closeBtn.addEventListener('click', () => setTab('chat'));
+      head.append(closeBtn);
+    }
+    host.append(head);
 
     if (conflictMessage) {
       const cCard = el('div', 'wr-card danger');
@@ -404,15 +602,15 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       syncBtn.type = 'button';
       syncBtn.addEventListener('click', () => { conflictMessage = null; void load(threadId, threadKind, { force: true }); });
       cCard.append(syncBtn);
-      refs.panel.append(cCard);
+      host.append(cCard);
     }
 
     if (!tasks.length || showPlanForm) {
-      renderPlanBuilder(refs.panel);
+      renderPlanBuilder(host);
       if (tasks.length) {
         const backBtn = el('button', 'wr-btn full', '단계 관리로 돌아가기');
         backBtn.type = 'button'; backBtn.addEventListener('click', () => { showPlanForm = false; render(); });
-        refs.panel.append(backBtn);
+        host.append(backBtn);
       }
       return;
     }
@@ -441,7 +639,14 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         recheck.addEventListener('click', () => void load(threadId, threadKind, { force: true }));
         actions.append(recheck);
       } else if (st.key === 'limit_paused') {
-        card.append(el('p', '', `공급자 한도(${selected.assignee_availability?.reason || 'limited'})로 중단되었습니다. 기상 만료 횟수에 포함되지 않으며 자동 재배정하지 않습니다.`));
+        card.append(el('p', '', `공급자 한도(${localizeAvailabilityReason(selected.assignee_availability?.reason)})로 중단되었습니다. 기상 만료 횟수에 포함되지 않으며 자동 재배정하지 않습니다.`));
+        if (selected.assignee_availability?.reason) {
+          const tech = el('div', 'wr-tech');
+          const det = document.createElement('details');
+          det.append(el('summary', '', '상세 기록'), el('pre', '', `reason=${selected.assignee_availability.reason}`));
+          tech.append(det);
+          card.append(tech);
+        }
       } else if (st.key === 'wake_expired') {
         if ((st.consecutiveExpired || 0) >= 2) {
           card.append(el('p', '', `같은 머신에서 서로 다른 기상 요청이 연속 ${st.consecutiveExpired}회 만료되었습니다. 자동 재배정은 수행하지 않습니다.`));
@@ -607,7 +812,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       }
 
       if (actions.childNodes.length) card.append(actions);
-      refs.panel.append(card);
+      host.append(card);
     }
 
     // Compact stage list
@@ -628,25 +833,31 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       });
       listWrap.append(row);
     }
-    refs.panel.append(listWrap);
+    host.append(listWrap);
 
     // Lead delegation summary (shown only when server provides it — owner or Lead)
     if (snapshot.lead?.delegated_policy) {
       const pol = snapshot.lead.delegated_policy;
       const pCard = el('div', 'wr-card');
+      const localizedKinds = (pol.allowed_task_kinds || []).map(localizeTaskKind).join(', ');
       pCard.append(
         el('strong', '', `팀장 위임: ${nameOf(snapshot.lead.principal_id)}`),
-        el('span', 'wr-muted', `허용 종류: ${pol.allowed_task_kinds.join(', ')} · 남은 배정: ${pol.assignment_quota.remaining}/${pol.assignment_quota.limit}`),
+        el('span', 'wr-muted', `허용 종류: ${localizedKinds} · 남은 배정: ${pol.assignment_quota.remaining}/${pol.assignment_quota.limit}`),
         el('span', 'wr-muted', '소유자 전용(역할·머신·외부 승인·비연동 수동 답변)은 잠금됩니다.')
       );
-      refs.panel.append(pCard);
+      const tech = el('div', 'wr-tech');
+      const det = document.createElement('details');
+      det.append(el('summary', '', '위임 상세'), el('pre', '', `allowed_task_kinds=${JSON.stringify(pol.allowed_task_kinds || [])}\nreset_period=${pol.assignment_quota?.reset_period ?? '-'}`));
+      tech.append(det);
+      pCard.append(tech);
+      host.append(pCard);
     }
 
     if (isOwner || isLead) {
       const newPlanBtn = el('button', 'wr-btn full', '+ 새 방 일괄 계획');
       newPlanBtn.type = 'button'; newPlanBtn.disabled = offline;
       newPlanBtn.addEventListener('click', () => { showPlanForm = true; render(); });
-      refs.panel.append(newPlanBtn);
+      host.append(newPlanBtn);
     }
   }
 
@@ -719,8 +930,19 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   if (refs.tabs) {
     refs.tabs.addEventListener('click', ev => {
       const btn = ev.target.closest('[data-wr-tab]');
-      if (btn) setTab(btn.dataset.wrTab);
+      if (btn) {
+        setTab(btn.dataset.wrTab);
+        btn.focus();
+      }
     });
+  }
+  if (mobileMq) {
+    const onMqChange = () => {
+      if (!mobileMq.matches && activeTab === 'manage') activeTab = 'chat';
+      render();
+    };
+    if (typeof mobileMq.addEventListener === 'function') mobileMq.addEventListener('change', onMqChange);
+    else if (typeof mobileMq.addListener === 'function') mobileMq.addListener(onMqChange);
   }
   window.addEventListener('online', () => { if (threadId && threadKind === 'group') void load(threadId, threadKind, { force: true }); });
   window.addEventListener('offline', () => render());
