@@ -73,6 +73,7 @@ function identifier(value: unknown, prefix: string) {
   return valueString;
 }
 function ownerOnly(p: Principal) { if (p.kind !== 'owner') fail(403, 'owner_only', 'Only the owner can do this.'); }
+function pKindIsOwner(p: Principal) { return p.kind === 'owner'; }
 export function optionalText(value: unknown, field: string, max: number): string | null {
   if (value == null) return null;
   if (typeof value !== 'string' || value.length > max) fail(400, 'invalid_field', `${field} must be a string of at most ${max} characters.`);
@@ -594,11 +595,25 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       if (['waiting', 'assigned'].includes(task.status)) { task.status = 'waiting'; recheckDependencies = true; }
       event = 'resumed'; break;
     case 'reassign': {
-      await pmAccess(m.env, m.p, task.goal_id);
+      let authorized = false;
+      if (pKindIsOwner(m.p)) authorized = true;
+      else if (task.room_id) {
+        const roomLead = await m.env.DB.prepare('SELECT principal_id,allowed_task_kinds FROM room_leads WHERE thread_id=?').bind(task.room_id).first<{ principal_id: string; allowed_task_kinds: string }>();
+        if (roomLead && roomLead.principal_id === m.p.id) {
+          const allowedKinds = JSON.parse(roomLead.allowed_task_kinds || '[]') as string[];
+          if (task.kind && !allowedKinds.includes(task.kind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
+          authorized = true;
+        }
+      }
+      if (!authorized) await pmAccess(m.env, m.p, task.goal_id);
       requireState(task, 'waiting', 'assigned', 'in_progress', 'failed', 'in_review');
       const prevAssignee = task.assignee_id, prevReviewer = task.reviewer_id;
       const newAssignee = await participant(m.env, b.assignee_id, 'assignee_id');
       const newReviewer = b.reviewer_id === undefined ? task.reviewer_id : b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
+      if (task.room_id && m.p.kind !== 'owner') {
+        const roomMembers = new Set((await m.env.DB.prepare('SELECT principal_id FROM thread_members WHERE thread_id=?').bind(task.room_id).all<{ principal_id: string }>()).results.map(r => r.principal_id));
+        if (!roomMembers.has(newAssignee) || (newReviewer && !roomMembers.has(newReviewer))) fail(400, 'invalid_assignee', 'Assignee and reviewer must be active members of this room.');
+      }
       if (newReviewer && newReviewer === newAssignee) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
       const note = optionalText(b.note, 'note', 4000) ?? '';
       const wasActive = before === 'in_progress' || before === 'in_review';

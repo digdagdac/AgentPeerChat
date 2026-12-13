@@ -87,6 +87,7 @@
     "scripts/dsh-onboarding.mjs",
     "scripts/native-runtime.mjs",
     "scripts/native-mailbox.mjs",
+    "scripts/workroom-checkpoint.mjs",
     "scripts/runtime-host.mjs",
     "scripts/direct-delivery.mjs",
     "scripts/cloudflare-tunnel.mjs",

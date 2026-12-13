@@ -133,7 +133,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
   if (p.kind === 'agent' && method !== 'GET' && (
     path === '/messages' || /^\/messages\/[^/]+\/ack$/.test(path) ||
-    /^\/(?:tasks|approvals|wake-requests)(?:\/|$)/.test(path) || /^\/threads\/[^/]+\/tasks$/.test(path)
+    /^\/(?:tasks|approvals|wake-requests)(?:\/|$)/.test(path) || /^\/threads\/[^/]+\/(?:tasks|plan)$/.test(path)
   )) await checkReceiverFence(request, env, p);
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
   const wakeRequestResponse = await wakeRequestRoutes(request, env, path, p, ctx, url.origin); if (wakeRequestResponse) return wakeRequestResponse;

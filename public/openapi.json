@@ -8015,6 +8015,12 @@
                     ],
                     "maxLength": 2048
                   },
+                  "stage_approval_mode": {
+                    "enum": [
+                      "auto",
+                      "owner_gate"
+                    ]
+                  },
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
@@ -8023,6 +8029,736 @@
                 "required": [
                   "title"
                 ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/threads/{id}/plan": {
+      "post": {
+        "summary": "Atomically submit a single-call room work plan",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Enables single-workroom mode on the room and atomically creates the request goal, stages, initial assignments, and Lead quota charge.",
+        "operationId": "post__threads__id__plan",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "goal": {
+                      "$ref": "#/components/schemas/Goal"
+                    },
+                    "tasks": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Task"
+                      }
+                    },
+                    "assignment_quota": {
+                      "type": "object",
+                      "properties": {
+                        "limit": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "remaining": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "resets_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time"
+                        }
+                      },
+                      "required": [
+                        "limit",
+                        "remaining",
+                        "resets_at"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "goal",
+                    "tasks"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "minLength": 1
+                  },
+                  "source_message_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 80
+                  },
+                  "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "ref": {
+                          "type": "string",
+                          "pattern": "^#[1-9][0-9]*$"
+                        },
+                        "title": {
+                          "type": "string",
+                          "maxLength": 200,
+                          "minLength": 1
+                        },
+                        "description": {
+                          "type": "string",
+                          "maxLength": 4000,
+                          "minLength": 0
+                        },
+                        "kind": {
+                          "type": "string",
+                          "maxLength": 40,
+                          "minLength": 1
+                        },
+                        "assignee_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "reviewer_id": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "depends_on": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "minLength": 1
+                          },
+                          "maxItems": 200
+                        },
+                        "stage_approval_mode": {
+                          "enum": [
+                            "auto",
+                            "owner_gate"
+                          ]
+                        },
+                        "role": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 120
+                        },
+                        "workspace": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 2048
+                        }
+                      },
+                      "required": [
+                        "title"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "text",
+                  "tasks"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/threads/{id}/workroom": {
+      "get": {
+        "summary": "Read authoritative single-workroom snapshot and activity cursor",
+        "description": "",
+        "operationId": "get__threads__id__workroom",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "room": {
+                      "type": "object"
+                    },
+                    "members": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "lead": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "roles": {
+                      "type": "object"
+                    },
+                    "goal": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/Goal"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "tasks": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "parallel_progress": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "stale_audits": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "activity": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/TaskEvent"
+                      }
+                    },
+                    "activity_cursor": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "full_snapshot": {
+                      "type": "boolean"
+                    },
+                    "proxy_agents": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "maxLength": 80,
+                        "minLength": 1
+                      }
+                    },
+                    "viewer": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "room",
+                    "members",
+                    "lead",
+                    "roles",
+                    "goal",
+                    "tasks",
+                    "parallel_progress",
+                    "stale_audits",
+                    "activity",
+                    "activity_cursor",
+                    "full_snapshot",
+                    "proxy_agents",
+                    "viewer"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/tasks/{id}/assignment": {
+      "get": {
+        "summary": "Fetch active execution assignment and confirmed handoffs without starting",
+        "description": "",
+        "operationId": "get__tasks__id__assignment",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    },
+                    "assignment": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "handoffs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "assignment",
+                    "handoffs"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/tasks/{id}/assignment/renew": {
+      "post": {
+        "summary": "Renew active task execution authority",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits.",
+        "operationId": "post__tasks__id__assignment_renew",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    },
+                    "assignment": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "assignment"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "assignment_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "assignment_id"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/tasks/{id}/inspection/resolve": {
+      "post": {
+        "summary": "Owner 3-way resolution for an unconfirmed external effect (A09)",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits.",
+        "operationId": "post__tasks__id__inspection_resolve",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    }
+                  },
+                  "required": [
+                    "task"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "decision": {
+                    "enum": [
+                      "confirm_done",
+                      "new_attempt",
+                      "stop_close"
+                    ]
+                  },
+                  "note": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "minLength": 1
+                  },
+                  "safe_to_retry": {
+                    "type": "boolean"
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "decision",
+                  "note"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/tasks/{id}/stage-approve": {
+      "post": {
+        "summary": "Owner approval for an optional internal owner_gate stage handoff (A06)",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits.",
+        "operationId": "post__tasks__id__stage_approve",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    }
+                  },
+                  "required": [
+                    "task"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "note": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "minLength": 0
+                  }
+                },
+                "required": []
               }
             }
           }
@@ -8192,6 +8928,11 @@
                     "maxLength": 80,
                     "minLength": 1
                   },
+                  "assignment_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
@@ -8296,6 +9037,11 @@
                     "minLength": 1
                   },
                   "source_message_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "assignment_id": {
                     "type": "string",
                     "maxLength": 80,
                     "minLength": 1
@@ -8409,12 +9155,22 @@
                     },
                     "maxItems": 20
                   },
+                  "content_digest": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "minLength": 1
+                  },
                   "on_behalf_of": {
                     "type": "string",
                     "maxLength": 80,
                     "minLength": 1
                   },
                   "source_message_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "assignment_id": {
                     "type": "string",
                     "maxLength": 80,
                     "minLength": 1
@@ -8525,6 +9281,11 @@
                     "minLength": 1
                   },
                   "source_message_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "assignment_id": {
                     "type": "string",
                     "maxLength": 80,
                     "minLength": 1
@@ -8659,6 +9420,11 @@
                     "maximum": 10080,
                     "default": 1440
                   },
+                  "assignment_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
@@ -8765,6 +9531,11 @@
                     "type": "string",
                     "maxLength": 4000,
                     "minLength": 0
+                  },
+                  "submission_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
                   },
                   "expected_evidence_hash": {
                     "type": "string",
@@ -9578,6 +10349,127 @@
         ]
       }
     },
+    "/approvals/{id}/start": {
+      "post": {
+        "summary": "Atomically acquire the single execution start lease for an approved effect",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Assignee only. Competing runners get 409 effect_already_started.",
+        "operationId": "post__approvals__id__start",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/Approval"
+                    },
+                    "effect_lease": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "approval",
+                    "effect_lease"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "minLength": 0
+                  },
+                  "effect": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "minLength": 0
+                  },
+                  "effect_id": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "minLength": 1
+                  },
+                  "assignment_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
     "/approvals/{id}/effect": {
       "post": {
         "summary": "Report the actual effect result of an approved card",
@@ -9658,6 +10550,16 @@
                     "type": "string",
                     "maxLength": 4000,
                     "minLength": 0
+                  },
+                  "external_receipt_id": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "minLength": 1
+                  },
+                  "assignment_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
                   },
                   "expected_version": {
                     "type": "integer",
@@ -10249,6 +11151,148 @@
               "minLength": 1
             }
           },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/agents/{id}/machine": {
+      "get": {
+        "summary": "Read Agent machine identity and multi-task wake capability",
+        "description": "",
+        "operationId": "get__agents__id__machine",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "machine": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "machine"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "put": {
+        "summary": "Register or replace Agent machine identity",
+        "description": "",
+        "operationId": "put__agents__id__machine",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "machine": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "machine"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "machine_id": {
+                    "type": "string",
+                    "maxLength": 120,
+                    "minLength": 1
+                  },
+                  "multi_task_wake": {
+                    "type": "boolean"
+                  },
+                  "replace": {
+                    "type": "boolean"
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
           {
             "name": "id",
             "in": "path",

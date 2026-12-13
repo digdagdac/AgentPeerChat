@@ -3346,6 +3346,20 @@ async function drainNative({ identity, root, engine, signal = engine.signal, req
           continue;
         }
         if (receipt?.phase !== "completed" && receipt?.phase !== "acked") {
+          const taskMatch = typeof message.content === "string" ? /^\[TASK (tsk_[A-Za-z0-9_]+)\]/.exec(message.content) : null;
+          if (taskMatch) {
+            try {
+              const detail = await call("/tasks/" + taskMatch[1]);
+              const t = detail?.task;
+              if (t && (["cancelled", "paused", "done"].includes(t.status) || t.inspection_status === "needs_inspection")) {
+                receipt = { ...receipt || {}, message_id: message.id, thread_id: message.thread_id, url: identity.url, principal_id: identity.principal_id, phase: "completed", content: null, skipped_task_status: t.inspection_status === "needs_inspection" ? "needs_inspection" : t.status, completed_at: (/* @__PURE__ */ new Date()).toISOString() };
+                await writeState(path, receipt);
+              }
+            } catch {
+            }
+          }
+        }
+        if (receipt?.phase !== "completed" && receipt?.phase !== "acked") {
           receipt ??= { message_id: message.id, thread_id: message.thread_id, url: identity.url, principal_id: identity.principal_id, phase: "queued" };
           await writeState(path, receipt);
           const checkpoint = { ...receipt, save: async (patch) => {

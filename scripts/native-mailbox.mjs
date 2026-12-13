@@ -3,6 +3,7 @@ import {readdir,rm} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import {requestJSON} from './client-transport.mjs';
 import {readState,writeState} from './native-runtime.mjs';
+export {reconcileWorkroomCheckpoint,computeSubmissionEvidenceHash} from './workroom-checkpoint.mjs';
 
 export function resolveCommands(messageId){
  return {
@@ -92,6 +93,21 @@ export async function drainNative({identity,root,engine,signal=engine.signal,req
       await writeState(indexPath,{message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,runtime:receipt.runtime||null,native_id:receipt.native_id||null,native_turn_id:receipt.native_turn_id||null,turn_status:receipt.turn_status||'unknown',reason:receipt.reason||'Native turn requires manual inspection.',detected_at:receipt.detected_at||new Date().toISOString()});
      }
      parked++;continue;
+    }
+    if(receipt?.phase!=='completed'&&receipt?.phase!=='acked'){
+     // Check authoritative task status before running a turn for a [TASK <id>] notice so
+     // cancelled, paused, completed, or needs_inspection tasks are never re-executed on stale mail.
+     const taskMatch=typeof message.content==='string'?/^\[TASK (tsk_[A-Za-z0-9_]+)\]/.exec(message.content):null;
+     if(taskMatch){
+      try{
+       const detail=await call('/tasks/'+taskMatch[1]);
+       const t=detail?.task;
+       if(t&&(['cancelled','paused','done'].includes(t.status)||t.inspection_status==='needs_inspection')){
+        receipt={...(receipt||{}),message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'completed',content:null,skipped_task_status:t.inspection_status==='needs_inspection'?'needs_inspection':t.status,completed_at:new Date().toISOString()};
+        await writeState(path,receipt);
+       }
+      }catch{}
+     }
     }
     if(receipt?.phase!=='completed'&&receipt?.phase!=='acked'){
      receipt??={message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id,phase:'queued'};
