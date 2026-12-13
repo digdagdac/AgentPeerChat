@@ -545,9 +545,19 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
     if (method === 'GET') {
       await expireDueWakeRequests(env, ctx, origin, nowMs, agent.id);
       const rows = (await env.DB.prepare('SELECT * FROM wake_requests WHERE principal_id=? ORDER BY created_at DESC,id DESC LIMIT 50').bind(agent.id).all<WakeRequestRow>()).results;
+      const wakeIds = rows.map(r => r.id);
+      const links = wakeIds.length
+        ? (await env.DB.prepare(`SELECT * FROM wake_request_tasks WHERE wake_request_id IN (${list(wakeIds)}) ORDER BY created_at,task_id`).bind(...wakeIds).all<WakeRequestTaskRow>()).results
+        : [];
       const machine = await getAgentMachine(env, agent.id);
       const counters = (await env.DB.prepare('SELECT * FROM task_wake_counters WHERE machine_id=? AND machine_generation=?').bind(machine.machine_id, machine.generation).all<TaskWakeCounterRow>()).results;
-      return json({ items: rows.map(r => publicWakeRequest(r)), counters });
+      return json({
+        items: rows.map(r => {
+          const rLinks = links.filter(l => l.wake_request_id === r.id);
+          return publicWakeRequest(r, rLinks.length ? rLinks : undefined);
+        }),
+        counters
+      });
     }
     if (method !== 'POST') fail(405, 'method_not_allowed', 'Use GET or POST.');
     const b = request.body ? await body(request) : {};
