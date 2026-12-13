@@ -126,7 +126,8 @@ export function planFallbackPass(input: FallbackPassInput): FallbackPassPlan {
   };
 
   for (const task of tasks) {
-    if (TERMINAL.has(task.status) || task.status === 'paused' || task.status === 'awaiting_approval') continue;
+    // Q5: Single workroom tasks never auto-reassign on offline or limited; legacy goal tasks retain fallback policy.
+    if (TERMINAL.has(task.status) || task.status === 'paused' || task.status === 'awaiting_approval' || task.room_id) continue;
 
     let effectiveAssignee = task.assignee_id;
     let effectiveReviewer = task.reviewer_id;
