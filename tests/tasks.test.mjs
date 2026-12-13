@@ -515,59 +515,69 @@ test('v2 manual reassign from in_progress/in_review, reviewer swap, and reviewer
   assert.equal((await act(task, 'reviewer', { reviewer_id: builder.id }, pm.key)).status, 409);
 });
 
-test('v2 proxy submission for hosted bots and self-review guard', async () => {
+test('v2 proxy submission is owner-only for proxy_agents, records recorded_by, and preserves self-review guard', async () => {
   const hosted = (await post('/agents', { name: 'Muse Hosted' })).data;
   const hostedAgent = { id: hosted.principal.id, key: hosted.token.token };
   await call('/task-settings', { method: 'PUT', body: { proxy_agents: [hostedAgent.id], fallbacks: {} } });
 
   try {
     const goal = await createGoal();
-    // Create task for hosted bot with PM as reviewer
-    const task = await createTask({ goal_id: goal.id, assignee_id: hostedAgent.id, reviewer_id: pm.id }, pm.key);
+    // Create task for hosted bot with owner as reviewer first to verify owner self-review guard
+    const task = await createTask({ goal_id: goal.id, assignee_id: hostedAgent.id, reviewer_id: ownerId }, pm.key);
     const taskMsg = (await messagesFor(hostedAgent, `[TASK ${task.id}]`))[0];
-    assert.ok(taskMsg.content.includes('결과는 이 대화에 답장하면 PM이 대신 제출합니다.'));
+    assert.ok(taskMsg.content.includes('결과는 이 대화에 답장하면 소유자가 대신 제출합니다.'));
 
-    // Unrelated agent gets 404 (task invisible); visible non-PM participant gets 403; mismatched on_behalf_of gets 400
+    // Unrelated agent gets 404 (task invisible); PM and reviewer get 403 owner_only; mismatched on_behalf_of gets 400
     assert.equal((await act(task, 'start', { on_behalf_of: hostedAgent.id }, unrelated.key)).status, 404);
+    assert.equal((await act(task, 'start', { on_behalf_of: hostedAgent.id }, pm.key)).data.error.code, 'owner_only');
     const revTask = await createTask({ goal_id: goal.id, assignee_id: hostedAgent.id, reviewer_id: reviewer.id }, pm.key);
     assert.equal((await act(revTask, 'start', { on_behalf_of: hostedAgent.id }, reviewer.key)).status, 403);
     await act(revTask, 'cancel', {}, ownerKey);
-    assert.equal((await act(task, 'start', { on_behalf_of: builder.id }, pm.key)).status, 400);
+    assert.equal((await act(task, 'start', { on_behalf_of: builder.id }, ownerKey)).status, 400);
 
-    // PM proxies start & report
-    assert.equal((await act(task, 'start', { on_behalf_of: hostedAgent.id }, pm.key)).status, 200);
-    assert.equal((await act(task, 'report', { text: 'Draft received', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_1' }, pm.key)).status, 200);
+    // Auto-connected (non-proxy) agents cannot be proxied even by the owner
+    const nonProxyTask = await createTask({ goal_id: goal.id, assignee_id: builder.id }, pm.key);
+    const blockedNonProxy = await act(nonProxyTask, 'start', { on_behalf_of: builder.id }, ownerKey);
+    assert.equal(blockedNonProxy.status, 409);
+    assert.equal(blockedNonProxy.data.error.code, 'proxy_agent_required');
+    await act(nonProxyTask, 'cancel', {}, ownerKey);
 
-    // Self-review guard without fallback: PM is reviewer and proxy submitter -> 409 reviewer_conflict
-    const blockedSubmit = await act(task, 'submit', { summary: 'Hosted result', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_2' }, pm.key);
+    // Owner proxies start & report
+    assert.equal((await act(task, 'start', { on_behalf_of: hostedAgent.id }, ownerKey)).status, 200);
+    assert.equal((await act(task, 'report', { text: 'Draft received', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_1' }, ownerKey)).status, 200);
+
+    // Self-review guard: owner is reviewer and proxy submitter -> 409 reviewer_conflict
+    const blockedSubmit = await act(task, 'submit', { summary: 'Hosted result', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_2' }, ownerKey);
     assert.equal(blockedSubmit.status, 409);
     assert.equal(blockedSubmit.data.error.code, 'reviewer_conflict');
 
-    // Configure fallback for PM -> proxy submit auto-swaps reviewer with reason self_review
-    await call('/task-settings', { method: 'PUT', body: { fallbacks: { [pm.id]: [reviewer.id] } } });
-    const submitted = await act(task, 'submit', { summary: 'Hosted result', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_2' }, pm.key);
+    // Reassign reviewer to another agent -> owner proxy submit succeeds and records recorded_by + proxy_by
+    assert.equal((await act(task, 'reviewer', { reviewer_id: reviewer.id }, ownerKey)).status, 200);
+    const submitted = await act(task, 'submit', { summary: 'Hosted result', on_behalf_of: hostedAgent.id, source_message_id: 'msg_src_2' }, ownerKey);
     assert.equal(submitted.status, 200);
     assert.equal(submitted.data.task.status, 'in_review');
     assert.equal(submitted.data.task.reviewer_id, reviewer.id);
     const detail = await show(task);
-    assert.ok(detail.events.some(e => e.kind === 'reviewer_changed' && e.data.reason === 'self_review' && e.data.to === reviewer.id));
     const subEvent = detail.events.find(e => e.kind === 'submitted');
-    assert.equal(subEvent.data.proxy_by, pm.id);
+    assert.equal(subEvent.data.recorded_by, ownerId);
+    assert.equal(subEvent.data.proxy_by, ownerId);
     assert.equal(subEvent.data.author, hostedAgent.id);
     assert.equal(subEvent.data.source_message_id, 'msg_src_2');
 
-    // Swapped reviewer receives [REVIEW] and cannot be changed back to proxy submitter (PM)
+    // Reviewer receives [REVIEW] and cannot be changed back to proxy submitter (owner)
     assert.equal((await messagesFor(reviewer, `[REVIEW ${task.id}]`)).length, 1);
-    assert.equal((await act(task, 'reviewer', { reviewer_id: pm.id }, ownerKey)).data.error.code, 'reviewer_conflict');
+    assert.equal((await act(task, 'reviewer', { reviewer_id: ownerId }, ownerKey)).data.error.code, 'reviewer_conflict');
     assert.equal((await act(task, 'review', { decision: 'approve' }, reviewer.key)).data.task.status, 'done');
 
-    // Proxy fail also works
+    // Owner proxy fail also works and records recorded_by
     const goal2 = await createGoal();
     const task2 = await createTask({ goal_id: goal2.id, assignee_id: hostedAgent.id }, pm.key);
-    await act(task2, 'start', { on_behalf_of: hostedAgent.id }, pm.key);
-    const failed = await act(task2, 'fail', { reason: 'Hosted timeout', on_behalf_of: hostedAgent.id }, pm.key);
+    await act(task2, 'start', { on_behalf_of: hostedAgent.id }, ownerKey);
+    const failed = await act(task2, 'fail', { reason: 'Hosted timeout', on_behalf_of: hostedAgent.id }, ownerKey);
     assert.equal(failed.status, 200);
     assert.equal(failed.data.task.status, 'failed');
+    const failEvent = (await show(task2)).events.find(e => e.kind === 'failed');
+    assert.equal(failEvent.data.recorded_by, ownerId);
   } finally {
     await call('/task-settings', { method: 'PUT', body: { fallbacks: {}, proxy_agents: [] } });
   }

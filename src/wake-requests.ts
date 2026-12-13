@@ -231,8 +231,8 @@ export async function assertTaskWakeClaimable(env: Env, principalId: string, tas
 export async function claimTaskWake(env: Env, principalId: string, taskId: string, nowMs = Date.now()) {
   try {
     await env.DB.prepare(`UPDATE wake_requests SET state='claimed',ready_at=COALESCE(ready_at,?),claimed_at=?,closed_at=?,updated_at=?
-      WHERE principal_id=? AND (state='runner_ready' OR state IN (${list(PRE_READY)}) AND deadline_at>?)`)
-      .bind(iso(nowMs), iso(nowMs), iso(nowMs), iso(nowMs), principalId, ...PRE_READY, iso(nowMs)).run();
+      WHERE principal_id=? AND (task_id=? OR task_id IS NULL) AND (state='runner_ready' OR state IN (${list(PRE_READY)}) AND deadline_at>?)`)
+      .bind(iso(nowMs), iso(nowMs), iso(nowMs), iso(nowMs), principalId, taskId, ...PRE_READY, iso(nowMs)).run();
   } catch { console.warn(JSON.stringify({ code: 'wake_claim_deferred', task_id: taskId })); }
 }
 
@@ -332,10 +332,28 @@ export async function wakeRequestRoutes(request: Request, env: Env, path: string
   }
   if (p.kind !== 'agent') fail(403, 'agent_required', 'Only the woken Agent reports ready or claims.');
   if (action === 'ready') {
+    if (existing.task_id) {
+      const boundTask = await env.DB.prepare('SELECT assignee_id,status FROM tasks WHERE id=?').bind(existing.task_id).first<{ assignee_id: string; status: string }>();
+      if (!boundTask || boundTask.assignee_id !== p.id || ['done', 'failed', 'cancelled'].includes(boundTask.status)) {
+        fail(409, 'invalid_state', 'The task for this wake request is no longer active for this Agent.');
+      }
+    }
     const row = await markRunnerReady(env, ctx, origin, p.id, existing.id, nowMs);
     if (row && ['runner_ready', 'claimed'].includes(row.state)) return json({ request: publicWakeRequest(row) });
     if (row?.state === 'expired') fail(409, 'wake_expired', 'This wake expired before the runner was ready.');
     fail(409, 'invalid_state', `Wake request is ${row?.state ?? existing.state}.`);
+  }
+  const b = request.body ? await body(request) : {};
+  const requestedTaskId = b.task_id == null ? null : str(b.task_id, 'task_id', 80);
+  if (requestedTaskId && existing.task_id && requestedTaskId !== existing.task_id) {
+    fail(409, 'task_mismatch', 'This wake request belongs to a different task.');
+  }
+  const claimTaskId = existing.task_id ?? requestedTaskId;
+  if (claimTaskId) {
+    const boundTask = await env.DB.prepare('SELECT assignee_id,status FROM tasks WHERE id=?').bind(claimTaskId).first<{ assignee_id: string; status: string }>();
+    if (!boundTask || boundTask.assignee_id !== p.id || ['done', 'failed', 'cancelled', 'paused'].includes(boundTask.status)) {
+      fail(409, 'invalid_state', 'The task for this wake request is no longer claimable by this Agent.');
+    }
   }
   await expireDueWakeRequests(env, ctx, origin, nowMs, p.id);
   const row = await transition(env, existing.id, ['runner_ready'], 'claimed', nowMs, { claimed_at: iso(nowMs) });

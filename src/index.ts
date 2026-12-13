@@ -15,7 +15,7 @@ import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
 import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests } from './wake-requests';
 import { roomRoutes, linkedTasks } from './rooms';
-import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, recordPurpose, replyLimitRoutes } from './reply-limits';
+import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, replyLimitRoutes } from './reply-limits';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -131,12 +131,15 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   if (ownerLoginResponse) return ownerLoginResponse;
   const store = new D1MessageStore(env.DB), method = request.method;
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
+  if (p.kind === 'agent' && method !== 'GET' && (
+    path === '/messages' || /^\/messages\/[^/]+\/ack$/.test(path) ||
+    /^\/(?:tasks|approvals|wake-requests)(?:\/|$)/.test(path) || /^\/threads\/[^/]+\/tasks$/.test(path)
+  )) await checkReceiverFence(request, env, p);
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
   const wakeRequestResponse = await wakeRequestRoutes(request, env, path, p, ctx, url.origin); if (wakeRequestResponse) return wakeRequestResponse;
   const roomResponse = await roomRoutes(request, env, path, p, ctx); if (roomResponse) return roomResponse;
   const taskResponse = await taskRoutes(request, env, path, p, ctx); if (taskResponse) return taskResponse;
   const replyLimitResponse = await replyLimitRoutes(request, env, path, method, p, threadId => threadAccess(env, threadId, p)); if (replyLimitResponse) return replyLimitResponse;
-  if(path==='/messages'&&method==='POST'||/^\/messages\/[^/]+\/ack$/.test(path)&&method==='POST')await checkReceiverFence(request,env,p);
   if (path === '/agents/presence' && method === 'GET') {
     if (p.kind === 'agent') fail(403, 'human_required', 'Use a signed-in workspace viewer.');
     return json(await agentPresence(env));
@@ -411,8 +414,10 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const mentions = b.mentions === undefined ? [] : Array.isArray(b.mentions) && !b.mentions.length ? [] : [...new Set(ids(b.mentions, 'mentions'))].sort();
     if (mentions.length && typeof destination !== 'string') fail(400, 'invalid_mentions', 'Mentions require an existing conversation.');
     if (replyTo && typeof destination !== 'string') fail(400, 'invalid_destination', 'Replies require thread_id.');
-    // Keep legacy hashes unchanged when no reply relationship was supplied.
-    const requestHash = await hash(JSON.stringify({ destination, type, content, ...(replyTo ? { reply_to: replyTo } : {}), ...(mentions.length ? { mentions } : {}) }));
+    const purpose = b.purpose == null ? undefined : str(b.purpose, 'purpose', 20);
+    const purposeTaskId = b.task_id == null ? undefined : str(b.task_id, 'task_id', 80);
+    // Keep legacy hashes unchanged when no reply/purpose metadata was supplied.
+    const requestHash = await hash(JSON.stringify({ destination, type, content, ...(replyTo ? { reply_to: replyTo } : {}), ...(mentions.length ? { mentions } : {}), ...(purpose ? { purpose } : {}), ...(purposeTaskId ? { task_id: purposeTaskId } : {}) }));
     // Compare before resolving participants so retries remain valid after an agent is disabled.
     const existing = await env.DB.prepare('SELECT id, request_hash FROM messages WHERE sender_id = ? AND idempotency_key = ?')
       .bind(p.id, key).first<{ id: string; request_hash: string }>();
@@ -459,8 +464,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       if (hit) { await recordLimited(env, threadId, p.id, hit, new Date().toISOString()); return limitedResponse(hit); }
     }
     const result = await putMessage(env, ctx, url.origin, { id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
-      idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions });
-    if (exemption && !result.replayed) await recordPurpose(env, result.message.id, p.id, exemption, replyTo, result.message.created_at);
+      idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions, ...(exemption ? { purpose: exemption } : {}) });
     const direct=await directHints(env,result.message,recipients);
     return json({...result,...(direct.length?{direct}:{})}, result.replayed ? 200 : 201);
   }

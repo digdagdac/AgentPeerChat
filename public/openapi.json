@@ -7094,7 +7094,8 @@
                                       "change_delegation",
                                       "register_machine",
                                       "change_subscription",
-                                      "approve_external_effect"
+                                      "approve_external_effect",
+                                      "manual_proxy_submit"
                                     ]
                                   }
                                 }
@@ -7230,7 +7231,8 @@
                                       "change_delegation",
                                       "register_machine",
                                       "change_subscription",
-                                      "approve_external_effect"
+                                      "approve_external_effect",
+                                      "manual_proxy_submit"
                                     ]
                                   }
                                 }
@@ -7411,7 +7413,8 @@
                                       "change_delegation",
                                       "register_machine",
                                       "change_subscription",
-                                      "approve_external_effect"
+                                      "approve_external_effect",
+                                      "manual_proxy_submit"
                                     ]
                                   }
                                 }
@@ -8127,7 +8130,7 @@
     "/tasks/{id}/start": {
       "post": {
         "summary": "Start a task",
-        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Only the assignee (or PM/owner with on_behalf_of) can start. Returns 409 paused during a task/global pause or 429 daily_cap when the UTC daily start cap is reached.",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Only the assignee (or owner with on_behalf_of for a configured proxy_agent) can start. Returns 409 paused during a task/global pause or 429 daily_cap when the UTC daily start cap is reached.",
         "operationId": "post__tasks__id__start",
         "x-roles": [
           "owner",
@@ -8190,6 +8193,10 @@
                     "minLength": 1
                   },
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -8294,6 +8301,10 @@
                     "minLength": 1
                   },
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -8411,6 +8422,10 @@
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "required": [
@@ -8515,6 +8530,10 @@
                     "minLength": 1
                   },
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -8643,6 +8662,10 @@
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "required": [
@@ -8743,7 +8766,16 @@
                     "maxLength": 4000,
                     "minLength": 0
                   },
+                  "expected_evidence_hash": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "minLength": 1
+                  },
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -8835,6 +8867,10 @@
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "required": []
@@ -8922,6 +8958,10 @@
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "required": []
@@ -9007,6 +9047,10 @@
                 "type": "object",
                 "properties": {
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -9115,6 +9159,10 @@
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "required": [
@@ -9216,6 +9264,10 @@
                     "minLength": 0
                   },
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -9385,6 +9437,10 @@
                     "minLength": 0
                   },
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -9606,6 +9662,10 @@
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
+                  },
+                  "expected_attempt": {
+                    "type": "integer",
+                    "minimum": 1
                   }
                 },
                 "required": [
@@ -9734,6 +9794,10 @@
                     "default": 1440
                   },
                   "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "expected_attempt": {
                     "type": "integer",
                     "minimum": 1
                   }
@@ -11798,7 +11862,7 @@
     "/wake-requests/{id}/claim": {
       "post": {
         "summary": "Claim a ready wake",
-        "description": "Requires runner_ready. 409 runner_not_ready before ready, 409 wake_expired after expiry. Starting the woken task also claims it.",
+        "description": "Requires runner_ready. 409 runner_not_ready before ready, 409 wake_expired after expiry, 409 task_mismatch when task_id differs from the wake request task. Starting the woken task also claims it.",
         "operationId": "post__wake_requests__id__claim",
         "x-roles": [
           "agent"
@@ -12001,7 +12065,15 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                  "task_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 80
+                  }
+                },
                 "required": []
               }
             }

@@ -1,6 +1,6 @@
-import type { Env, Principal, Task } from './types';
+import type { Env, Principal } from './types';
 import { body, fail, str } from './security';
-import { Mutation, createTasks, decodeTask, optionalText, redactTaskSources, scope, taskResult, type TaskRow } from './tasks';
+import { Mutation, createTasks, decodeTask, optionalText, redactResponse, redactTaskSources, scope, taskJSON, taskResult, type TaskRow } from './tasks';
 
 // Room work (item 70 batch 2). A room is a conversation (thread).
 // - The owner delegates a limited Lead per room: allowed task kinds and an
@@ -9,7 +9,7 @@ import { Mutation, createTasks, decodeTask, optionalText, redactTaskSources, sco
 //   principal, and a different model is recommended.
 // - Tasks made from a message keep source_message_id, linked both ways.
 
-export const FORBIDDEN_LEAD_ACTIONS = ['change_roles', 'change_delegation', 'register_machine', 'change_subscription', 'approve_external_effect'] as const;
+export const FORBIDDEN_LEAD_ACTIONS = ['change_roles', 'change_delegation', 'register_machine', 'change_subscription', 'approve_external_effect', 'manual_proxy_submit'] as const;
 const periods = new Set(['none', 'day', 'week']);
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 interface LeadRow { thread_id: string; principal_id: string; allowed_task_kinds: string; assignment_limit: number; assignment_used: number; reset_period: 'none' | 'day' | 'week'; period_started_at: string; updated_by: string; updated_at: string }
@@ -129,7 +129,8 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
   if (method !== 'POST') fail(405, 'method_not_allowed', 'Use GET or POST.');
   const b = await body(request);
   const { mutation: m, replay } = await Mutation.begin(request, env, p, b);
-  if (replay) return replay;   // Same key, same request: the quota was charged once.
+  if (replay) return redactResponse(env, p, replay);   // Same key, same request: exact original receipt, quota charged once.
+  const mutationNowMs = Date.parse(m.timestamp);
   const currentLead = await lead(env, threadId);
   const isLead = p.kind !== 'owner' && currentLead?.principal_id === p.id;
   if (p.kind !== 'owner' && !isLead) fail(403, 'forbidden', 'Only the owner or this room\'s Lead can create room tasks.');
@@ -147,22 +148,26 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
   for (const id of [assigneeId, reviewerId]) if (id && !roomMembers.has(id)) fail(400, 'invalid_assignee', 'Assignee and reviewer must be active members of this room.');
   if (reviewerId && reviewerId === assigneeId) fail(400, 'reviewer_conflict', 'Review must be a different agent from Build.');
   const taskKind = b.kind == null ? null : str(b.kind, 'kind', 40);
+  let nextReset: string | null = null;
   if (isLead) {
-    const policy = delegatedPolicy(currentLead!, nowMs);
+    const policy = delegatedPolicy(currentLead!, mutationNowMs);
     if (!taskKind || !policy.allowed_task_kinds.includes(taskKind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
+    nextReset = policy.assignment_quota.resets_at;
     // Charge the quota inside the same D1 batch as the insert. The named CHECK
     // (delegation_quota) aborts the whole batch when the quota is exhausted.
-    if (due(currentLead!, nowMs)) m.add('UPDATE room_leads SET assignment_used=0,period_started_at=? WHERE thread_id=? AND period_started_at=?', new Date(nowMs).toISOString(), threadId, currentLead!.period_started_at);
+    if (due(currentLead!, mutationNowMs)) m.add('UPDATE room_leads SET assignment_used=0,period_started_at=? WHERE thread_id=? AND period_started_at=?', m.timestamp, threadId, currentLead!.period_started_at);
     m.guard("EXISTS(SELECT 1 FROM room_leads WHERE thread_id=? AND principal_id=? AND EXISTS(SELECT 1 FROM json_each(allowed_task_kinds) WHERE value=?))", threadId, p.id, taskKind);
     m.add('UPDATE room_leads SET assignment_used=assignment_used+1 WHERE thread_id=? AND principal_id=?', threadId, p.id);
   }
   const [task] = await createTasks(m, [{ title: b.title, description: b.description, workspace: b.workspace, role: b.role, kind: taskKind, assignee_id: assigneeId, reviewer_id: reviewerId }], null, false, { room_id: threadId, source_message_id: sourceId });
   m.settle();
+  const resultSQL = isLead
+    ? `json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id=?)),'assignment_quota',json((SELECT json_object('limit',rl.assignment_limit,'remaining',MAX(0,rl.assignment_limit-rl.assignment_used),'resets_at',?) FROM room_leads rl WHERE rl.thread_id=?)))`
+    : taskResult(task.id);
+  const resultValues: (string | number | null)[] = isLead ? [task.id, nextReset, threadId] : [];
   try {
-    const response = await m.commit(taskResult(task.id), 201, url.origin, ctx);
-    const payload = await response.json<{ task: Task }>();
-    const quota = isLead ? delegatedPolicy((await lead(env, threadId))!, nowMs).assignment_quota : null;
-    return json({ ...payload, ...(quota ? { assignment_quota: quota } : {}) }, response.status);
+    const response = await m.commit(resultSQL, 201, url.origin, ctx, resultValues);
+    return redactResponse(env, p, response);
   } catch (error) {
     if (error instanceof Error && error.message.includes('delegation_quota')) fail(429, 'delegation_quota_exhausted', 'The Lead\'s assignment quota is used up.');
     throw error;

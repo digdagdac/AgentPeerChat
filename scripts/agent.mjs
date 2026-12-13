@@ -189,7 +189,8 @@ async function availabilityCommand() {
 }
 async function taskCommand() {
   const string = {type: 'string'};
-  const proxyOptions = {'on-behalf-of': string, 'source-message': string};
+  const guardOptions = {'expected-version': string, 'expected-attempt': string};
+  const proxyOptions = {'on-behalf-of': string, 'source-message': string, ...guardOptions};
   const specs = {
     list: {count: 0, options: {status: string, assignee: string, goal: string}},
     show: {count: 1},
@@ -197,11 +198,11 @@ async function taskCommand() {
     report: {count: 2, options: proxyOptions},
     submit: {count: 2, options: {url: {...string, multiple: true}, ...proxyOptions}},
     fail: {count: 2, options: proxyOptions},
-    block: {count: 1, options: {category: string, reason: string, detail: string, target: string, effect: string, 'expires-minutes': string}},
+    block: {count: 1, options: {category: string, reason: string, detail: string, target: string, effect: string, 'expires-minutes': string, ...guardOptions}},
     'approval-verify': {count: 1, options: {target: string, effect: string}},
-    'approval-effect': {count: 1, options: {target: string, effect: string, result: string, detail: string}},
-    'approval-amend': {count: 1, options: {target: string, effect: string, reason: string, detail: string, 'expires-minutes': string}},
-    review: {count: 1, options: {approve: {type: 'boolean'}, note: string, changes: string}},
+    'approval-effect': {count: 1, options: {target: string, effect: string, result: string, detail: string, ...guardOptions}},
+    'approval-amend': {count: 1, options: {target: string, effect: string, reason: string, detail: string, 'expires-minutes': string, ...guardOptions}},
+    review: {count: 1, options: {approve: {type: 'boolean'}, note: string, changes: string, 'expected-evidence-hash': string, ...guardOptions}},
     plan: {count: 2},
     create: {count: 0, options: {title: string, assignee: string, goal: string, description: string,
       reviewer: string, workspace: string, 'depends-on': {...string, multiple: true}}},
@@ -215,9 +216,19 @@ async function taskCommand() {
   if (positionals.length !== spec.count || positionals.some(value => !value.trim())) throw new Error(`Invalid arguments for tasks ${action}. Run help for usage.`);
   if (values['on-behalf-of'] !== undefined && !values['on-behalf-of'].trim()) throw new Error('--on-behalf-of must identify an agent.');
   if (values['source-message'] !== undefined && !values['source-message'].trim()) throw new Error('--source-message must identify a message.');
+  const positiveInt = (raw, flag) => {
+    const n = Number(raw);
+    if (!/^[1-9][0-9]*$/.test(raw) || !Number.isSafeInteger(n)) throw new Error(`${flag} must be a positive integer.`);
+    return n;
+  };
+  const guardBody = {
+    ...(values['expected-version'] !== undefined ? {expected_version: positiveInt(values['expected-version'], '--expected-version')} : {}),
+    ...(values['expected-attempt'] !== undefined ? {expected_attempt: positiveInt(values['expected-attempt'], '--expected-attempt')} : {})
+  };
   const proxyBody = {
     ...(values['on-behalf-of'] !== undefined ? {on_behalf_of: values['on-behalf-of']} : {}),
-    ...(values['source-message'] !== undefined ? {source_message_id: values['source-message']} : {})
+    ...(values['source-message'] !== undefined ? {source_message_id: values['source-message']} : {}),
+    ...guardBody
   };
   const [id, text] = positionals;
   // Approval cards bind the exact target and effect; send them verbatim each time.
@@ -243,18 +254,20 @@ async function taskCommand() {
     case 'block':
       if (!['help', 'deploy', 'database', 'cost', 'external_send'].includes(values.category) || !values.reason?.trim())
         throw new Error('Use tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT].');
-      return post(path + '/block', {category: values.category, reason: values.reason, ...(values.detail !== undefined ? {detail: values.detail} : {}), ...approvalBinding(values)});
+      return post(path + '/block', {category: values.category, reason: values.reason, ...(values.detail !== undefined ? {detail: values.detail} : {}), ...approvalBinding(values), ...guardBody});
     case 'approval-verify': return post(`/approvals/${encodeURIComponent(id)}/verify`, approvalBinding(values));
-    case 'approval-amend': return post(`/approvals/${encodeURIComponent(id)}/amend`, {...approvalBinding(values), ...(values.reason !== undefined ? {reason: values.reason} : {}), ...(values.detail !== undefined ? {detail: values.detail} : {})});
+    case 'approval-amend': return post(`/approvals/${encodeURIComponent(id)}/amend`, {...approvalBinding(values), ...(values.reason !== undefined ? {reason: values.reason} : {}), ...(values.detail !== undefined ? {detail: values.detail} : {}), ...guardBody});
     case 'approval-effect':
       if (!['succeeded', 'failed', 'unknown'].includes(values.result)) throw new Error('Use tasks approval-effect APPROVAL_ID --target TEXT --effect TEXT --result succeeded|failed|unknown [--detail TEXT].');
-      return post(`/approvals/${encodeURIComponent(id)}/effect`, {...approvalBinding(values), result: values.result, ...(values.detail !== undefined ? {detail: values.detail} : {})});
+      return post(`/approvals/${encodeURIComponent(id)}/effect`, {...approvalBinding(values), result: values.result, ...(values.detail !== undefined ? {detail: values.detail} : {}), ...guardBody});
     case 'review': {
       const approve = values.approve === true, changes = values.changes !== undefined;
       if (approve === changes || changes && (!values.changes.trim() || values.note !== undefined))
         throw new Error('Use tasks review ID --approve [--note TEXT] or tasks review ID --changes NOTE.');
       return post(path + '/review', {decision: approve ? 'approve' : 'changes',
-        ...(changes ? {note: values.changes} : values.note !== undefined ? {note: values.note} : {})});
+        ...(changes ? {note: values.changes} : values.note !== undefined ? {note: values.note} : {}),
+        ...(values['expected-evidence-hash'] !== undefined ? {expected_evidence_hash: values['expected-evidence-hash']} : {}),
+        ...guardBody});
     }
     case 'plan': {
       const plan = await fileContent('json', positionals, 65536);

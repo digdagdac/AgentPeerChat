@@ -59,7 +59,7 @@ function expiry(value: unknown, timestamp: string) {
 }
 const scheduleColumns = ['id', 'text', 'every_hours', 'next_run_at', 'enabled', 'created_at'];
 const sqlJSON = (columns: string[], alias: string, arrays: string[] = []) => `json_object(${columns.map(c => `'${c}',${arrays.includes(c) ? `json(${alias}.${c})` : `${alias}.${c}`}`).join(',')})`;
-const taskJSON = sqlJSON(taskColumns, 't', ['depends_on', 'result_urls']);
+export const taskJSON = sqlJSON(taskColumns, 't', ['depends_on', 'result_urls']);
 const goalJSON = sqlJSON(goalColumns, 'g');
 const approvalJSON = sqlJSON(approvalColumns, 'a');
 const scheduleJSON = sqlJSON(scheduleColumns, 's');
@@ -139,7 +139,7 @@ export async function redactTaskSources<T extends Pick<Task, 'source_message_id'
     .bind(...ids, ...(p.kind === 'agent' ? [p.id] : [])).all<{ id: string }>()).results.map(r => r.id));
   return tasks.map(t => t.source_message_id && !readable.has(t.source_message_id) ? { ...t, source_message_id: null } : t);
 }
-async function redactResponse(env: Env, p: Principal, response: Response) {
+export async function redactResponse(env: Env, p: Principal, response: Response) {
   const payload = await response.clone().json<Record<string, unknown>>();
   let changed = false;
   for (const key of ['task']) {
@@ -189,7 +189,9 @@ async function lastTaskSubmitters(env: Env, taskId: string): Promise<string[]> {
   if (!row) return [];
   const data = JSON.parse(row.data || '{}') as Record<string, unknown>;
   const list = [row.actor_id];
-  if (typeof data.proxy_by === 'string' && !list.includes(data.proxy_by)) list.push(data.proxy_by);
+  for (const key of ['proxy_by', 'recorded_by'] as const) {
+    if (typeof data[key] === 'string' && !list.includes(data[key] as string)) list.push(data[key] as string);
+  }
   return list;
 }
 
@@ -236,8 +238,8 @@ export class Mutation {
     this.add(`INSERT INTO task_events(goal_id,kind,actor_id,body,data,created_at) SELECT g.id,'goal_done',?,'',?,? FROM goals g WHERE ${complete}`, this.p.id, JSON.stringify({ mutation: this.marker }), this.timestamp);
     this.add(`UPDATE goals AS g SET status='done',updated_at=? WHERE ${complete}`, this.timestamp);
   }
-  async commit(resultSQL: string, status: number, origin: string, ctx?: ExecutionContext) {
-    this.add(`INSERT INTO task_mutations(actor_id,idempotency_key,request_hash,response,created_at) SELECT ?,?,?,json_object('payload',json(${resultSQL}),'origin',?),?`, this.p.id, this.key, this.requestHash, origin, this.timestamp);
+  async commit(resultSQL: string, status: number, origin: string, ctx?: ExecutionContext, resultValues: (string | number | null)[] = []) {
+    this.add(`INSERT INTO task_mutations(actor_id,idempotency_key,request_hash,response,created_at) SELECT ?,?,?,json_object('payload',json(${resultSQL}),'origin',?),?`, this.p.id, this.key, this.requestHash, ...resultValues, origin, this.timestamp);
     this.add('SELECT response FROM task_mutations WHERE actor_id=? AND idempotency_key=?', this.p.id, this.key);
     let results: D1Result[];
     try { results = await this.env.DB.batch(this.statements); }
@@ -260,6 +262,9 @@ export class Mutation {
 
 function version(task: Task, b: Record<string, unknown>) {
   if (b.expected_version !== undefined && integer(b.expected_version, 'expected_version', 1) !== task.version) fail(409, 'version_conflict', 'The task changed. Read it again before retrying.');
+}
+function attemptGuard(task: Task, b: Record<string, unknown>) {
+  if (b.expected_attempt !== undefined && integer(b.expected_attempt, 'expected_attempt', 1) !== task.attempt) fail(409, 'attempt_conflict', 'The task attempt changed. Read it again before retrying.');
 }
 function requireState(task: Task, ...allowed: TaskStatus[]) {
   if (!allowed.includes(task.status)) fail(409, 'invalid_state', `Cannot perform this action while task is ${task.status}.`);
@@ -345,6 +350,7 @@ export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | n
 
 async function taskAction(m: Mutation, task: Task, action: string, b: Record<string, unknown>) {
   version(task, b);
+  attemptGuard(task, b);
   const oldVersion = task.version;
   const before = task.status;
   let event: TaskEventKind;
@@ -357,17 +363,24 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   let effectiveActorId = m.p.id;
   const proxyable = ['start', 'report', 'submit', 'fail'].includes(action);
   if (proxyable && b.on_behalf_of !== undefined && b.on_behalf_of !== null) {
+    ownerOnly(m.p);
     const onBehalf = str(b.on_behalf_of, 'on_behalf_of', 80);
     if (onBehalf !== task.assignee_id) fail(400, 'invalid_field', 'on_behalf_of must match the task assignee.');
-    await pmAccess(m.env, m.p, task.goal_id);
+    const config = await settings(m.env);
+    if (!config.proxy_agents.includes(onBehalf)) fail(409, 'proxy_agent_required', 'Manual proxy actions are allowed only for unlinked proxy agents.');
     proxyBy = m.p.id;
     effectiveActorId = onBehalf;
-  } else if (['start', 'report', 'submit', 'fail', 'block'].includes(action)) {
-    assignee(task, m.p);
+  } else {
+    if (action !== 'review' && m.p.kind !== 'owner' && task.reviewer_id === m.p.id) {
+      fail(403, 'reviewer_readonly', 'Reviewers have read-only access and can only submit a review decision.');
+    }
+    if (['start', 'report', 'submit', 'fail', 'block'].includes(action)) {
+      assignee(task, m.p);
+    }
   }
   const sourceMessageId = proxyable ? optionalText(b.source_message_id, 'source_message_id', 80) : null;
   const proxyData: Record<string, unknown> = proxyBy
-    ? { proxy_by: proxyBy, author: task.assignee_id, ...(sourceMessageId ? { source_message_id: sourceMessageId } : {}) }
+    ? { recorded_by: proxyBy, proxy_by: proxyBy, author: task.assignee_id, ...(sourceMessageId ? { source_message_id: sourceMessageId } : {}) }
     : (sourceMessageId ? { source_message_id: sourceMessageId } : {});
   switch (action) {
     case 'start': {
@@ -403,9 +416,12 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         task.reviewer_id = replacement;
         extraEvents.push({ kind: 'reviewer_changed', text: '', data: { from: previousReviewer, to: replacement, auto: true, reason: 'self_review' } });
       }
-      task.result_summary = text; task.result_urls = (b.urls ?? []) as string[];
+      const urls = (b.urls ?? []) as string[];
+      const submissionVersion = oldVersion + 1;
+      const evidenceHash = await hash(canonical({ task_id: task.id, attempt: task.attempt, summary: text, urls }));
+      task.result_summary = text; task.result_urls = urls;
       task.status = task.reviewer_id ? 'in_review' : 'done';
-      data = { ...proxyData };
+      data = { ...proxyData, attempt: task.attempt, version: submissionVersion, urls, evidence_hash: evidenceHash };
       event = 'submitted'; break;
     }
     case 'fail':
@@ -426,11 +442,29 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
     case 'review': {
       if (task.reviewer_id !== m.p.id) fail(403, 'reviewer_only', 'Only the reviewer can do this.');
       requireState(task, 'in_review');
-      const submitters = await lastTaskSubmitters(m.env, task.id);
+      const latestSub = await m.env.DB.prepare("SELECT seq,actor_id,data FROM task_events WHERE task_id=? AND kind='submitted' ORDER BY seq DESC LIMIT 1").bind(task.id).first<{ seq: number; actor_id: string; data: string }>();
+      const subData = latestSub ? JSON.parse(latestSub.data || '{}') as Record<string, unknown> : {};
+      const submitters = latestSub ? [latestSub.actor_id] : [];
+      for (const key of ['proxy_by', 'recorded_by'] as const) {
+        if (typeof subData[key] === 'string' && !submitters.includes(subData[key] as string)) submitters.push(subData[key] as string);
+      }
       if (submitters.includes(m.p.id)) fail(409, 'reviewer_conflict', 'Reviewer cannot review a submission they submitted or proxied.');
+      if (typeof subData.attempt === 'number' && subData.attempt !== task.attempt) fail(409, 'attempt_conflict', 'The current submission does not match the active task attempt.');
+      if (b.expected_evidence_hash !== undefined && b.expected_evidence_hash !== null) {
+        const expectedHash = str(b.expected_evidence_hash, 'expected_evidence_hash', 128);
+        if (subData.evidence_hash !== expectedHash) fail(409, 'version_conflict', 'The submitted evidence changed. Read the task again before reviewing.');
+      }
+      const reviewedAttempt = task.attempt;
+      const reviewMeta: Record<string, unknown> = {
+        attempt: reviewedAttempt,
+        reviewed_version: oldVersion,
+        ...(latestSub ? { submission_seq: latestSub.seq } : {}),
+        ...(typeof subData.evidence_hash === 'string' ? { evidence_hash: subData.evidence_hash } : {})
+      };
+      m.guard("EXISTS(SELECT 1 FROM tasks WHERE id=? AND status='in_review' AND attempt=? AND version=? AND reviewer_id=?)", task.id, reviewedAttempt, oldVersion, m.p.id);
       text = optionalText(b.note, 'note', 4000) ?? '';
-      if (b.decision === 'approve') { task.status = 'done'; event = 'review_approved'; }
-      else if (b.decision === 'changes') { task.status = 'in_progress'; task.attempt++; event = 'changes_requested'; }
+      if (b.decision === 'approve') { task.status = 'done'; data = reviewMeta; event = 'review_approved'; }
+      else if (b.decision === 'changes') { task.status = 'in_progress'; task.attempt++; data = { ...reviewMeta, next_attempt: task.attempt }; event = 'changes_requested'; }
       else fail(400, 'invalid_decision', 'decision must be approve or changes.');
       break;
     }
@@ -438,6 +472,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       ownerOnly(m.p); if (terminal.has(task.status)) fail(409, 'invalid_state', 'Task is already terminal.');
       task.status = 'cancelled'; task.prev_status = null; event = 'cancelled';
       m.add("UPDATE approvals SET status='rejected',decided_by=?,decided_at=?,note='task cancelled' WHERE task_id=? AND status='pending'", m.p.id, m.timestamp, task.id);
+      m.add("UPDATE wake_requests SET state='cancelled',reason='task_cancelled',closed_at=?,updated_at=? WHERE task_id=? AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')", m.timestamp, m.timestamp, task.id);
       break;
     case 'pause':
       ownerOnly(m.p); if (terminal.has(task.status) || task.status === 'paused') fail(409, 'invalid_state', 'Task cannot be paused.');
@@ -464,10 +499,12 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       if (wasActive) {
         task.attempt = task.attempt + 1;
       } else {
-        task.attempt = 1;
+        task.attempt = Math.max(1, task.attempt);
         task.result_summary = null;
         task.result_urls = [];
       }
+      m.add("UPDATE wake_requests SET state='cancelled',reason='reassigned',closed_at=?,updated_at=? WHERE task_id=? AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')", m.timestamp, m.timestamp, task.id);
+      m.add("UPDATE approvals SET superseded_by='reassigned' WHERE task_id=? AND superseded_by IS NULL AND effect_status IS NULL AND status='approved'", task.id);
       recheckDependencies = true;
       text = note;
       data = { from: prevAssignee, to: newAssignee, ...(wasActive ? { handoff: true } : {}), ...(note ? { note } : {}) };
@@ -724,6 +761,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     m.guard("EXISTS(SELECT 1 FROM goals WHERE id=? AND status NOT IN ('done','cancelled'))", goal.id);
     m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'cancelled',?,?,? FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')", p.id, JSON.stringify({ mutation: m.marker }), m.timestamp, goal.id);
     m.add("UPDATE approvals SET status='rejected',decided_by=?,decided_at=?,note='goal cancelled' WHERE status='pending' AND task_id IN (SELECT id FROM tasks WHERE goal_id=?)", p.id, m.timestamp, goal.id);
+    m.add("UPDATE wake_requests SET state='cancelled',reason='goal_cancelled',closed_at=?,updated_at=? WHERE task_id IN (SELECT id FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')) AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')", m.timestamp, m.timestamp, goal.id);
     m.add("UPDATE tasks SET status='cancelled',prev_status=NULL,finished_at=?,updated_at=?,version=version+1 WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')", m.timestamp, m.timestamp, goal.id);
     m.add("UPDATE goals SET status='cancelled',updated_at=? WHERE id=?", m.timestamp, goal.id);
     m.event('goal_cancelled', null, goal.id);
@@ -752,7 +790,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     // An expired card cannot be approved: the requester must ask again (amend).
     if (b.decision === 'approve' && approval.expires_at && Date.parse(approval.expires_at) <= Date.parse(m.timestamp)) fail(409, 'approval_expired', 'This approval request expired. Ask the requester to send it again.');
     const task = await getTask(env, approval.task_id), note = optionalText(b.note, 'note', 4000) ?? '';
-    version(task, b); requireState(task, 'awaiting_approval');
+    version(task, b); attemptGuard(task, b); requireState(task, 'awaiting_approval');
     // The card shown must still be the request on the task: same attempt, not superseded, not expired.
     m.guard("EXISTS(SELECT 1 FROM approvals WHERE id=? AND status='pending' AND superseded_by IS NULL AND (attempt IS NULL OR attempt=?) AND (? = 'reject' OR expires_at IS NULL OR expires_at > ?))", approvalId, task.attempt, String(b.decision), m.timestamp);
     const approved = b.decision === 'approve';
@@ -780,6 +818,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     }
     if (match[2] === 'effect') {
       if (p.id !== task.assignee_id) fail(403, 'assignee_only', 'Only the assignee reports the effect result.');
+      version(task, b); attemptGuard(task, b);
       const result = str(b.result, 'result', 20);
       if (!effectResults.has(result)) fail(400, 'invalid_field', 'result must be succeeded, failed or unknown.');
       const reason = await effectBlock(approval, task, target, effect, nowMs, true);
@@ -793,6 +832,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     }
     // amend: the request changed, so it needs a new decision.
     if (p.kind !== 'owner' && p.id !== task.assignee_id) fail(403, 'assignee_only', 'Only the assignee can change an approval request.');
+    version(task, b); attemptGuard(task, b);
     if (approval.superseded_by) fail(409, 'invalid_state', 'This approval was already replaced.');
     if (approval.effect_status) fail(409, 'invalid_state', 'The effect already ran; open a new approval with block instead.');
     if (approval.status === 'rejected') fail(409, 'invalid_state', 'A rejected approval cannot be amended.');
@@ -888,7 +928,9 @@ export async function runFallbackPass(
     if (lastSubmitters.has(row.task_id)) continue;
     const d = JSON.parse(row.data || '{}') as Record<string, unknown>;
     const list = [row.actor_id];
-    if (typeof d.proxy_by === 'string' && !list.includes(d.proxy_by)) list.push(d.proxy_by);
+    for (const key of ['proxy_by', 'recorded_by'] as const) {
+      if (typeof d[key] === 'string' && !list.includes(d[key] as string)) list.push(d[key] as string);
+    }
     lastSubmitters.set(row.task_id, list);
   }
 
@@ -952,6 +994,8 @@ export async function runFallbackPass(
     stmts.push(env.DB.prepare(`UPDATE tasks SET ${updateColumns.map(c => `${c}=?`).join(',')},version=CASE WHEN version=? THEN version+1 ELSE NULL END WHERE id=?`).bind(...values, oldVersion, task.id));
 
     if (aMove) {
+      stmts.push(env.DB.prepare("UPDATE wake_requests SET state='cancelled',reason='reassigned',closed_at=?,updated_at=? WHERE task_id=? AND state IN ('waiting','wake_requested','manual_wake_needed','runner_ready')").bind(timestamp, timestamp, task.id));
+      stmts.push(env.DB.prepare("UPDATE approvals SET superseded_by='reassigned' WHERE task_id=? AND superseded_by IS NULL AND effect_status IS NULL AND status='approved'").bind(task.id));
       stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
         task.id, task.goal_id, 'reassigned', owner.id, aMove.reason.slice(0, 4000),
         JSON.stringify({ reason: 'unavailable', from: aMove.from, to: aMove.to, auto: true, ...(aMove.handoff ? { handoff: true } : {}), mutation: marker }),
@@ -1093,7 +1137,7 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
         lines.push('작업공간을 확인하고 이어서 진행하세요.');
       }
       if (config.proxy_agents.includes(task.assignee_id)) {
-        lines.push('결과는 이 대화에 답장하면 PM이 대신 제출합니다.');
+        lines.push('결과는 이 대화에 답장하면 소유자가 대신 제출합니다.');
       }
       lines.push(`Run: agentpeerchat tasks start ${task.id}`);
       const senderId = task.creator_id === task.assignee_id ? owner.id : task.creator_id;

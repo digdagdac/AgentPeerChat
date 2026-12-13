@@ -46,6 +46,8 @@ test('task CLI sends contract routes, filters, and mutation bodies', async t => 
     [['tasks', 'review', 'tsk_a', '--approve'], 'POST', '/tasks/tsk_a/review', {decision: 'approve'}],
     [['tasks', 'review', 'tsk_a', '--approve', '--note', 'Verified'], 'POST', '/tasks/tsk_a/review', {decision: 'approve', note: 'Verified'}],
     [['tasks', 'review', 'tsk_a', '--changes', 'Add an input guard'], 'POST', '/tasks/tsk_a/review', {decision: 'changes', note: 'Add an input guard'}],
+    [['tasks', 'review', 'tsk_a', '--approve', '--expected-version', '4', '--expected-attempt', '2', '--expected-evidence-hash', 'abc123'], 'POST', '/tasks/tsk_a/review', {decision: 'approve', expected_version: 4, expected_attempt: 2, expected_evidence_hash: 'abc123'}],
+    [['tasks', 'submit', 'tsk_a', 'Done', '--expected-version', '3', '--expected-attempt', '2'], 'POST', '/tasks/tsk_a/submit', {summary: 'Done', expected_version: 3, expected_attempt: 2}],
     [['tasks', 'create', '--title', 'Implement CLI', '--assignee', 'agt_a'], 'POST', '/tasks', {title: 'Implement CLI', description: '', assignee_id: 'agt_a'}],
     [['tasks', 'create', '--title', 'Implement CLI', '--assignee', 'agt_a', '--goal', 'goal_a', '--description', 'Deliver tests', '--reviewer', 'agt_b', '--workspace', 'C:/projects/with spaces', '--depends-on', 'tsk_dep1', '--depends-on', 'tsk_dep2'], 'POST', '/tasks', {title: 'Implement CLI', description: 'Deliver tests', assignee_id: 'agt_a', goal_id: 'goal_a', reviewer_id: 'agt_b', workspace: 'C:/projects/with spaces', depends_on: ['tsk_dep1', 'tsk_dep2']}],
     [['tasks', 'reassign', 'tsk_a', 'agt_b'], 'POST', '/tasks/tsk_a/reassign', {assignee_id: 'agt_b'}],
