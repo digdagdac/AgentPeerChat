@@ -28,6 +28,14 @@ const effectResults = new Set(['succeeded', 'failed', 'unknown']);
 async function approvalHash(taskId: string, attempt: number, category: string, target: string | null, effect: string | null) {
   return hash(canonical({ task_id: taskId, attempt, category, target, effect }));
 }
+// Approval responses carry the same card view as reads (card_state, effect_state), replays included.
+async function withCard(response: Response) {
+  if (!response.ok) return response;
+  const data = await response.json() as { approval?: Approval };
+  if (data.approval) data.approval = approvalCard(data.approval) as Approval;
+  const headers = new Headers(response.headers); headers.delete('content-length');
+  return new Response(JSON.stringify(data), { status: response.status, headers });
+}
 export function approvalCard(a: Approval, nowMs = Date.now()) {
   const expired = !!a.expires_at && Date.parse(a.expires_at) <= nowMs;
   const decision = a.superseded_by ? 'superseded' : a.status === 'pending' ? (expired ? 'expired' : 'pending') : a.status;
@@ -608,7 +616,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) fail(405, 'method_not_allowed', 'Unsupported method.');
   const b = request.body ? await body(request) : {};
   const { mutation: m, replay } = await Mutation.begin(request, env, p, b);
-  if (replay) return replay;
+  if (replay) return /^\/approvals\/[^/]+\/(decision|effect|amend)$/.test(path) ? withCard(replay) : replay;
   if (path === '/task-settings' && method === 'PUT') {
     const currentRow = (await env.DB.prepare('SELECT * FROM task_settings WHERE id=1').first<SettingsRow>())!;
     const current = decodeSettings(currentRow);
@@ -726,7 +734,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     m.updateTask(task, oldVersion); m.event(approved ? 'approved' : 'rejected', task, task.goal_id, note, { approval_id: approvalId });
     if (!approved) m.event('failed', task, task.goal_id, task.result_summary!);
     m.settle();
-    return m.commit(`json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id='${task.id}')),'approval',json((SELECT ${approvalJSON} FROM approvals a WHERE a.id='${approvalId}')))`, 200, url.origin, ctx);
+    return withCard(await m.commit(`json_object('task',json((SELECT ${taskJSON} FROM tasks t WHERE t.id='${task.id}')),'approval',json((SELECT ${approvalJSON} FROM approvals a WHERE a.id='${approvalId}')))`, 200, url.origin, ctx));
   }
   match = /^\/approvals\/([^/]+)\/(amend|verify|effect)$/.exec(path);
   if (match && method === 'POST') {
@@ -752,7 +760,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       m.guard("EXISTS(SELECT 1 FROM approvals WHERE id=? AND effect_status IS NULL AND superseded_by IS NULL AND status='approved')", approval.id);
       m.add('UPDATE approvals SET effect_status=?,effect_detail=?,effect_reported_at=?,effect_reported_by=? WHERE id=?', result, detail, m.timestamp, p.id, approval.id);
       m.event('progress', task, task.goal_id, `effect ${result}: ${approval.target ?? approval.category}${detail ? ` — ${detail}` : ''}`, { approval_id: approval.id, effect_status: result, push: true });
-      return m.commit(cardResult(approval.id), 200, url.origin, ctx);
+      return withCard(await m.commit(cardResult(approval.id), 200, url.origin, ctx));
     }
     // amend: the request changed, so it needs a new decision.
     if (p.kind !== 'owner' && p.id !== task.assignee_id) fail(403, 'assignee_only', 'Only the assignee can change an approval request.');
@@ -774,7 +782,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
     task.status = 'awaiting_approval'; task.updated_at = m.timestamp;
     m.updateTask(task, oldVersion);
     m.event('blocked', task, task.goal_id, reasonText, { approval_id: newId, category, supersedes: approval.id });
-    return m.commit(cardResult(newId), 200, url.origin, ctx);
+    return withCard(await m.commit(cardResult(newId), 200, url.origin, ctx));
   }
   if (path === '/task-events/read' && method === 'POST') {
     m.add('UPDATE task_events SET owner_read_at=COALESCE(owner_read_at,?) WHERE seq<=?', m.timestamp, integer(b.up_to_seq, 'up_to_seq'));
