@@ -13,6 +13,7 @@ import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
+import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, recordPurpose, replyLimitRoutes } from './reply-limits';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -128,6 +129,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
   const taskResponse = await taskRoutes(request, env, path, p, ctx); if (taskResponse) return taskResponse;
+  const replyLimitResponse = await replyLimitRoutes(request, env, path, method, p, threadId => threadAccess(env, threadId, p)); if (replyLimitResponse) return replyLimitResponse;
   if(path==='/messages'&&method==='POST'||/^\/messages\/[^/]+\/ack$/.test(path)&&method==='POST')await checkReceiverFence(request,env,p);
   if (path === '/agents/presence' && method === 'GET') {
     if (p.kind === 'agent') fail(403, 'human_required', 'Use a signed-in workspace viewer.');
@@ -443,8 +445,16 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       threadId = direct ? `thr_dm_${(await hash([...members].sort().join(':'))).slice(0, 40)}` : id('thr');
       newThread = { title: direct ? (await findPrincipal(env, recipients[0])).name : 'New group', members, kind: direct ? 'direct' : 'group' };
     }
+    // Room auto-reply limit: agents only, after idempotent replay so retries of an accepted message still succeed.
+    const exemption = p.kind === 'agent' ? await messageExemption(env, p, typeof destination === 'string' ? threadId : null, b, replyTo, type, content) : null;
+    if (p.kind === 'agent' && !exemption) {
+      const limit = await readLimit(env, threadId);
+      const hit = limit ? await checkReplyLimit(env, limit, Date.now()) : null;
+      if (hit) { await recordLimited(env, threadId, p.id, hit, new Date().toISOString()); return limitedResponse(hit); }
+    }
     const result = await putMessage(env, ctx, url.origin, { id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
       idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions });
+    if (exemption && !result.replayed) await recordPurpose(env, result.message.id, p.id, exemption, replyTo, result.message.created_at);
     const direct=await directHints(env,result.message,recipients);
     return json({...result,...(direct.length?{direct}:{})}, result.replayed ? 200 : 201);
   }

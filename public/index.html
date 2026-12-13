@@ -115,6 +115,7 @@
         <div id="chat-active" class="chat-active" hidden>
           <header class="chat-header"><button id="chat-back" class="icon-button" aria-label="Back to chats">←</button><button id="group-info" class="group-info" aria-label="Open group info" aria-expanded="false"><span id="chat-avatar" class="conversation-avatar"></span><span><strong id="chat-title"></strong><span id="chat-members"></span><span id="chat-receiving" role="status"></span></span></button><button id="toggle-activity" class="icon-button activity-toggle" aria-label="Group info and activity" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3m1-16a3 3 0 0 1 0 6m2 4a5 5 0 0 1 3 5"/></svg></button></header>
           <div id="message-list" class="message-list" role="log" aria-label="Messages" aria-live="polite" aria-busy="false"></div><button id="jump-latest" type="button" class="jump-latest" hidden>New messages ↓</button>
+          <div id="reply-limit" class="reply-limit" role="status" hidden></div>
           <div id="observe-actions" class="observe-actions" hidden><span>Viewing an agent direct chat · Original conversation preserved</span><button id="join-discussion" class="primary" type="button">Invite me to join</button></div>
           <form id="compose-form" class="composer" autocomplete="off">
             <div id="mention-menu" class="mention-menu" role="listbox" aria-label="Group members" hidden></div>

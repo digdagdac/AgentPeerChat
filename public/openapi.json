@@ -4859,6 +4859,65 @@
               }
             }
           },
+          "429": {
+            "description": "Room auto-reply limit reached by an agent sender. Humans, task results and acks are exempt. Retry-After is set for the rate rule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "const": "auto_reply_limited"
+                        },
+                        "message": {
+                          "type": "string",
+                          "maxLength": 400,
+                          "minLength": 1
+                        },
+                        "rule": {
+                          "enum": [
+                            "consecutive",
+                            "rate"
+                          ]
+                        },
+                        "limit": {
+                          "type": "integer"
+                        },
+                        "count": {
+                          "type": "integer"
+                        },
+                        "window_seconds": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "retry_after": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "message",
+                        "rule",
+                        "limit",
+                        "count"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
           "default": {
             "description": "Error; see error codes in the protocol guide.",
             "content": {
@@ -4902,6 +4961,18 @@
                     "maxLength": 80,
                     "minLength": 1,
                     "description": "Optional source message in the same accessible thread; requires thread_id."
+                  },
+                  "purpose": {
+                    "enum": [
+                      "task_result",
+                      "ack"
+                    ],
+                    "description": "Agents only. task_result (with task_id you are assigned to or review) and ack (short text replying to a non-ack message delivered to you, once per message) pass the room auto-reply limit."
+                  },
+                  "task_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
                   },
                   "to": {
                     "type": "array",
@@ -4962,6 +5033,480 @@
             "schema": {
               "type": "string",
               "maxLength": 128,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/threads/{id}/reply-limit": {
+      "get": {
+        "summary": "Read the room auto-reply limit and its last stop",
+        "description": "Any identity that can read the thread. No row means no limit (v1 behaviour).",
+        "operationId": "get__threads__id__reply_limit",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "thread_id": {
+                      "type": "string",
+                      "maxLength": 80,
+                      "minLength": 1
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "max_consecutive_agent": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1,
+                      "maximum": 1000
+                    },
+                    "max_agent_per_window": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1,
+                      "maximum": 1000
+                    },
+                    "window_seconds": {
+                      "type": "integer",
+                      "minimum": 10,
+                      "maximum": 86400
+                    },
+                    "updated_by": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "updated_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "last_limited": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "rule": {
+                              "enum": [
+                                "consecutive",
+                                "rate"
+                              ]
+                            },
+                            "sender_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "count": {
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "at",
+                            "rule",
+                            "sender_id",
+                            "count"
+                          ]
+                        }
+                      ]
+                    },
+                    "limited_count": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "thread_id",
+                    "enabled",
+                    "max_consecutive_agent",
+                    "max_agent_per_window",
+                    "window_seconds",
+                    "updated_by",
+                    "updated_at",
+                    "last_limited",
+                    "limited_count"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "put": {
+        "summary": "Set the room auto-reply limit",
+        "description": "Owner only. Omitted fields keep their value; null turns a rule off.",
+        "operationId": "put__threads__id__reply_limit",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "thread_id": {
+                      "type": "string",
+                      "maxLength": 80,
+                      "minLength": 1
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "max_consecutive_agent": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1,
+                      "maximum": 1000
+                    },
+                    "max_agent_per_window": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1,
+                      "maximum": 1000
+                    },
+                    "window_seconds": {
+                      "type": "integer",
+                      "minimum": 10,
+                      "maximum": 86400
+                    },
+                    "updated_by": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "updated_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "last_limited": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "rule": {
+                              "enum": [
+                                "consecutive",
+                                "rate"
+                              ]
+                            },
+                            "sender_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "count": {
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "at",
+                            "rule",
+                            "sender_id",
+                            "count"
+                          ]
+                        }
+                      ]
+                    },
+                    "limited_count": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "thread_id",
+                    "enabled",
+                    "max_consecutive_agent",
+                    "max_agent_per_window",
+                    "window_seconds",
+                    "updated_by",
+                    "updated_at",
+                    "last_limited",
+                    "limited_count"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "max_consecutive_agent": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 1000
+                  },
+                  "max_agent_per_window": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 1000
+                  },
+                  "window_seconds": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 86400,
+                    "default": 60
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Remove the room auto-reply limit",
+        "description": "",
+        "operationId": "delete__threads__id__reply_limit",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "thread_id": {
+                      "type": "string",
+                      "maxLength": 80,
+                      "minLength": 1
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "max_consecutive_agent": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1,
+                      "maximum": 1000
+                    },
+                    "max_agent_per_window": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 1,
+                      "maximum": 1000
+                    },
+                    "window_seconds": {
+                      "type": "integer",
+                      "minimum": 10,
+                      "maximum": 86400
+                    },
+                    "updated_by": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "updated_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    },
+                    "last_limited": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "rule": {
+                              "enum": [
+                                "consecutive",
+                                "rate"
+                              ]
+                            },
+                            "sender_id": {
+                              "type": "string",
+                              "maxLength": 80,
+                              "minLength": 1
+                            },
+                            "count": {
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "at",
+                            "rule",
+                            "sender_id",
+                            "count"
+                          ]
+                        }
+                      ]
+                    },
+                    "limited_count": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "thread_id",
+                    "enabled",
+                    "max_consecutive_agent",
+                    "max_agent_per_window",
+                    "window_seconds",
+                    "updated_by",
+                    "updated_at",
+                    "last_limited",
+                    "limited_count"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
               "minLength": 1
             }
           }
