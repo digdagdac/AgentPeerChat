@@ -8079,6 +8079,22 @@
                     "maxLength": 4000,
                     "minLength": 0
                   },
+                  "target": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "minLength": 0
+                  },
+                  "effect": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "minLength": 0
+                  },
+                  "expires_in_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10080,
+                    "default": 1440
+                  },
                   "expected_version": {
                     "type": "integer",
                     "minimum": 1
@@ -8831,6 +8847,353 @@
                 "required": [
                   "decision"
                 ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/approvals/{id}/verify": {
+      "post": {
+        "summary": "Check an approval card still matches the effect about to run",
+        "description": "Read-only. Assignee, requester or owner. Valid only when approved, unexpired, not superseded, for the current attempt and the same target/effect.",
+        "operationId": "post__approvals__id__verify",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "valid": {
+                      "type": "boolean"
+                    },
+                    "reason": {
+                      "enum": [
+                        "superseded",
+                        "not_approved",
+                        "rejected",
+                        "expired",
+                        "attempt_changed",
+                        "request_changed",
+                        "task_not_running",
+                        null
+                      ]
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/Approval"
+                    }
+                  },
+                  "required": [
+                    "valid",
+                    "reason",
+                    "approval"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "minLength": 0
+                  },
+                  "effect": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "minLength": 0
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/approvals/{id}/effect": {
+      "post": {
+        "summary": "Report the actual effect result of an approved card",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Assignee only. 409 approval_mismatch when the card no longer binds the reported target/effect; 409 effect_already_reported on a second report. Approve/deny stays separate from this result.",
+        "operationId": "post__approvals__id__effect",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/Approval"
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "approval"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "minLength": 0
+                  },
+                  "effect": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "minLength": 0
+                  },
+                  "result": {
+                    "enum": [
+                      "succeeded",
+                      "failed",
+                      "unknown"
+                    ]
+                  },
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "minLength": 0
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [
+                  "result"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/approvals/{id}/amend": {
+      "post": {
+        "summary": "Replace an approval request that changed; needs a new decision",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Assignee or owner. Supersedes the old card (a pending one becomes rejected) and opens a new pending card; the task returns to awaiting_approval.",
+        "operationId": "post__approvals__id__amend",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "$ref": "#/components/schemas/Task"
+                    },
+                    "approval": {
+                      "$ref": "#/components/schemas/Approval"
+                    }
+                  },
+                  "required": [
+                    "task",
+                    "approval"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "minLength": 0
+                  },
+                  "effect": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "minLength": 0
+                  },
+                  "category": {
+                    "enum": [
+                      "help",
+                      "deploy",
+                      "database",
+                      "cost",
+                      "external_send"
+                    ]
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "minLength": 1
+                  },
+                  "detail": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "minLength": 0
+                  },
+                  "expires_in_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10080,
+                    "default": 1440
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": []
               }
             }
           }
@@ -13269,6 +13632,91 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "attempt": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effect": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "request_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "effect_status": {
+            "enum": [
+              "succeeded",
+              "failed",
+              "unknown",
+              null
+            ]
+          },
+          "effect_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effect_reported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "effect_reported_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "card_state": {
+            "enum": [
+              "pending",
+              "expired",
+              "approved",
+              "rejected",
+              "superseded"
+            ]
+          },
+          "effect_state": {
+            "enum": [
+              "not_reported",
+              "succeeded",
+              "failed",
+              "unknown",
+              null
+            ]
           }
         },
         "required": [

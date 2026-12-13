@@ -1,0 +1,10 @@
+ALTER TABLE approvals ADD COLUMN attempt INTEGER;
+ALTER TABLE approvals ADD COLUMN target TEXT CHECK(target IS NULL OR length(target) BETWEEN 1 AND 500);
+ALTER TABLE approvals ADD COLUMN effect TEXT CHECK(effect IS NULL OR length(effect) BETWEEN 1 AND 2000);
+ALTER TABLE approvals ADD COLUMN expires_at TEXT;
+ALTER TABLE approvals ADD COLUMN request_hash TEXT;
+ALTER TABLE approvals ADD COLUMN superseded_by TEXT;
+ALTER TABLE approvals ADD COLUMN effect_status TEXT CHECK(effect_status IS NULL OR effect_status IN ('succeeded','failed','unknown'));
+ALTER TABLE approvals ADD COLUMN effect_detail TEXT CHECK(effect_detail IS NULL OR length(effect_detail) <= 4000);
+ALTER TABLE approvals ADD COLUMN effect_reported_at TEXT;
+ALTER TABLE approvals ADD COLUMN effect_reported_by TEXT REFERENCES principals(id);

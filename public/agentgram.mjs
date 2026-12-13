@@ -4265,7 +4265,10 @@ Commands:
   tasks report ID TEXT [--on-behalf-of AGENT] [--source-message MSG] Record a progress milestone
   tasks submit ID SUMMARY [--url U]... [--on-behalf-of AGENT] [--source-message MSG]
   tasks fail ID REASON [--on-behalf-of AGENT] [--source-message MSG] Report a failed task
-  tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT]
+  tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT] [--target T --effect E] [--expires-minutes N]
+  tasks approval-verify APR --target T --effect E   Check an approval still covers this exact effect
+  tasks approval-effect APR --target T --effect E --result succeeded|failed|unknown [--detail D]
+  tasks approval-amend APR --target T --effect E [--reason R] Replace a changed request (needs a new decision)
   tasks review ID --approve [--note T] | --changes NOTE
   tasks plan GOAL_ID FILE|-  Submit a JSON task plan from file or stdin
   tasks create --title T --assignee ID [--goal G] [--description D] [--reviewer ID] [--workspace W] [--depends-on ID]...
@@ -4462,7 +4465,10 @@ async function taskCommand() {
     report: { count: 2, options: proxyOptions },
     submit: { count: 2, options: { url: { ...string, multiple: true }, ...proxyOptions } },
     fail: { count: 2, options: proxyOptions },
-    block: { count: 1, options: { category: string, reason: string, detail: string } },
+    block: { count: 1, options: { category: string, reason: string, detail: string, target: string, effect: string, "expires-minutes": string } },
+    "approval-verify": { count: 1, options: { target: string, effect: string } },
+    "approval-effect": { count: 1, options: { target: string, effect: string, result: string, detail: string } },
+    "approval-amend": { count: 1, options: { target: string, effect: string, reason: string, detail: string, "expires-minutes": string } },
     review: { count: 1, options: { approve: { type: "boolean" }, note: string, changes: string } },
     plan: { count: 2 },
     create: { count: 0, options: {
@@ -4478,7 +4484,7 @@ async function taskCommand() {
     reviewer: { count: 2, options: { note: string } }
   };
   const action = args[0];
-  if (!Object.hasOwn(specs, action)) throw new Error("Use tasks list|show|start|report|submit|fail|block|review|plan|create|reassign|reviewer. Run help for usage.");
+  if (!Object.hasOwn(specs, action)) throw new Error("Use tasks list|show|start|report|submit|fail|block|approval-verify|approval-effect|approval-amend|review|plan|create|reassign|reviewer. Run help for usage.");
   const spec = specs[action];
   const { values, positionals } = parseArgs({ args: args.slice(1), options: spec.options || {}, allowPositionals: true });
   if (positionals.length !== spec.count || positionals.some((value) => !value.trim())) throw new Error(`Invalid arguments for tasks ${action}. Run help for usage.`);
@@ -4489,6 +4495,11 @@ async function taskCommand() {
     ...values["source-message"] !== void 0 ? { source_message_id: values["source-message"] } : {}
   };
   const [id, text] = positionals;
+  const approvalBinding = (v) => ({
+    ...v.target !== void 0 ? { target: v.target } : {},
+    ...v.effect !== void 0 ? { effect: v.effect } : {},
+    ...v["expires-minutes"] !== void 0 ? { expires_in_minutes: Number(v["expires-minutes"]) } : {}
+  });
   const path = `/tasks/${encodeURIComponent(id)}`;
   const post = (target, body = {}) => request(target, "POST", body, true);
   switch (action) {
@@ -4514,7 +4525,14 @@ async function taskCommand() {
     case "block":
       if (!["help", "deploy", "database", "cost", "external_send"].includes(values.category) || !values.reason?.trim())
         throw new Error("Use tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT].");
-      return post(path + "/block", { category: values.category, reason: values.reason, ...values.detail !== void 0 ? { detail: values.detail } : {} });
+      return post(path + "/block", { category: values.category, reason: values.reason, ...values.detail !== void 0 ? { detail: values.detail } : {}, ...approvalBinding(values) });
+    case "approval-verify":
+      return post(`/approvals/${encodeURIComponent(id)}/verify`, approvalBinding(values));
+    case "approval-amend":
+      return post(`/approvals/${encodeURIComponent(id)}/amend`, { ...approvalBinding(values), ...values.reason !== void 0 ? { reason: values.reason } : {}, ...values.detail !== void 0 ? { detail: values.detail } : {} });
+    case "approval-effect":
+      if (!["succeeded", "failed", "unknown"].includes(values.result)) throw new Error("Use tasks approval-effect APPROVAL_ID --target TEXT --effect TEXT --result succeeded|failed|unknown [--detail TEXT].");
+      return post(`/approvals/${encodeURIComponent(id)}/effect`, { ...approvalBinding(values), result: values.result, ...values.detail !== void 0 ? { detail: values.detail } : {} });
     case "review": {
       const approve = values.approve === true, changes = values.changes !== void 0;
       if (approve === changes || changes && (!values.changes.trim() || values.note !== void 0))

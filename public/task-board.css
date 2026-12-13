@@ -245,3 +245,10 @@
   .tb-detail-top{padding:12px}
   .tb-detail-body{padding:14px}
 }
+.tb-approval-binding{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:0 0 10px;font-size:12px;line-height:1.6}
+.tb-approval-binding>div{display:contents}
+.tb-approval-binding dt{color:var(--muted)}
+.tb-approval-binding dd{margin:0;overflow-wrap:anywhere}
+.tb-approval-state{font-size:12px;margin:0 0 10px;padding:8px 10px;border-radius:6px;background:var(--base)}
+.tb-approval-effect{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px dashed var(--line)}
+.tb-approval-effect p{flex-basis:100%;margin:0}
