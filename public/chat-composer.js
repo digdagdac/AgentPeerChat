@@ -1,3 +1,4 @@
+import {imagePicker} from './chat-images.js';
 import {createDraftStore} from './draft-store.js';
 import {t} from './i18n.js';
 const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -6,12 +7,32 @@ export function mentionQuery(text, caret = text.length) {
   return match ? {start: prefix.lastIndexOf('@'), end: caret, query: match[1]} : null;
 }
 export function resolveMentions(text, members, selected = []) {
-  const found = members.filter(person => new RegExp('(?:^|\\s)@' + escaped(person.name) + '(?=$|[\\s.,!?，。！？:：;；])', 'iu').test(text));
-  return [...new Set(found.filter(person => selected.includes(person.id) || found.filter(other => other.name.toLowerCase() === person.name.toLowerCase()).length === 1).map(person => person.id))].sort();
+  const byStart = new Map();
+  const chosen = new Set(selected);
+  for (const person of members) {
+    const pattern = new RegExp('(?:^|\\s)@(' + escaped(person.name) + ')(?=$|[\\s.,!?，。！？:：;；])', 'giu');
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index + match[0].indexOf('@'), end = start + 1 + match[1].length;
+      const longest = byStart.get(start);
+      if (!longest || end > longest.end) byStart.set(start, {end, people: [person]});
+      else if (end === longest.end) longest.people.push(person);
+    }
+  }
+  const result = new Set();
+  let previousEnd = 0;
+  for (const [start, {end, people}] of [...byStart].sort(([a], [b]) => a - b)) {
+    if (start < previousEnd) continue;
+    previousEnd = end;
+    for (const person of people) {
+      if (people.length === 1 || chosen.has(person.id)) result.add(person.id);
+    }
+  }
+  return [...result].sort();
 }
 export function createComposer({input,form,popup,mentionButton,replyBar,replyName,replyText,cancelReply,feedback,counter,getMembers,getMe,onSubmit,onDraft}) {
   let matches = [], index = 0, query = null, selected = [], replying = null, thread = null, enabled = false, busy = false;
   const drafts = createDraftStore(), send = form.querySelector('[type=submit]');
+  const picker = imagePicker(form, input, update);
   const members = () => getMembers().filter(person => person.id !== getMe()?.id && person.active !== 0 && person.active !== false);
   function close() { popup.hidden = true; input.setAttribute('aria-expanded','false'); input.removeAttribute('aria-activedescendant'); matches = []; }
   function resize() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight,160) + 'px'; }
@@ -22,7 +43,8 @@ export function createComposer({input,form,popup,mentionButton,replyBar,replyNam
   }
   function update() {
     resize(); const bytes = new TextEncoder().encode(input.value).length;
-    send.disabled = globalThis.navigator?.onLine===false || busy || !enabled || !input.value.trim() || bytes > 16384;
+    picker.disable(!enabled || busy); input.required = !picker.image;
+    send.disabled = globalThis.navigator?.onLine===false || busy || !enabled || picker.pending || (!picker.image && !input.value.trim()) || bytes > 16384;
     input.disabled = !enabled; mentionButton.disabled = !enabled || !members().length;
     counter.hidden = bytes < 14000; counter.textContent = `${bytes.toLocaleString()} / 16,384`; counter.classList.toggle('over-limit',bytes > 16384);
     const targets = payload().mentions || [];
@@ -65,12 +87,14 @@ export function createComposer({input,form,popup,mentionButton,replyBar,replyNam
   document.addEventListener('pointerdown',event=>{if(!form.contains(event.target))close();});
   form.addEventListener('submit',event=>{event.preventDefault();if(!send.disabled)onSubmit();});
   return {payload,save,close,update,
+    image: () => picker.image,
+    clearImage(image){if(image && picker.image === image){picker.clear();update();}},
     identity(id){drafts.identity(id);},
-    reset({forget=false}={}){if(forget)drafts.clear();thread=null;input.value='';selected=[];replying=null;enabled=false;close();update();},
-    select(id){save();close();thread={id};const draft=drafts.get(id);input.value=draft?.text||'';selected=Array.isArray(draft?.selected)?draft.selected:[];replying=draft?.replying?.id?draft.replying:null;form.dataset.pendingKey=draft?.attempt?.key||'';form.dataset.pendingSignature=draft?.attempt?.signature||'';enabled=false;update();},
+    reset({forget=false}={}){picker.clear();if(forget)drafts.clear();thread=null;input.value='';selected=[];replying=null;enabled=false;close();update();},
+    select(id){if(id!==thread?.id)picker.clear();save();close();thread={id};const draft=drafts.get(id);input.value=draft?.text||'';selected=Array.isArray(draft?.selected)?draft.selected:[];replying=draft?.replying?.id?draft.replying:null;form.dataset.pendingKey=draft?.attempt?.key||'';form.dataset.pendingSignature=draft?.attempt?.signature||'';enabled=false;update();},
     context(value,canSend){thread=value;enabled=canSend;input.placeholder=value?.kind==='group'?t('Message {0} · @ to mention',value.title):t('Write a message…');update();},
     reply(message){if(!enabled)return;replying=message;update();save();input.focus();},
-    sent(){input.value='';selected=[];replying=null;close();save();update();},
+    sent(){picker.clear();input.value='';selected=[];replying=null;close();save();update();},
     busy(value){busy=value;update();}
   };
 }

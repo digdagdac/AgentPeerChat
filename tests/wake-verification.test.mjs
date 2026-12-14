@@ -60,3 +60,14 @@ test('credential rotation clears verification; older replies and late idempotent
  const replacement=await f.verify.start(f.agent,'owner','first');assert.notEqual(replacement.message_id,first.message_id);
  assert.equal(replacement.state,'waiting');assert.equal(await f.count(),3);
 });
+
+test('changing an operator binding invalidates old verification, even when a request key is reused',async t=>{
+ const f=await fixture(t);
+ const first=await f.verify.start(f.agent,'owner','same-key','first-target');
+ await f.reply(first);await f.ack(first);
+ assert.equal((await f.create().status('agent','first-target')).state,'verified');
+ assert.equal(await f.create().status('agent','new-target'),null);
+ const next=await f.create().start(f.agent,'owner','same-key','new-target');
+ assert.notEqual(next.message_id,first.message_id);assert.equal(next.state,'waiting');
+ assert.equal(await f.verify.status('agent','first-target'),null);
+});

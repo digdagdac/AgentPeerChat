@@ -6,6 +6,7 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 
 let mf, base, db, owner, agentKey, other, release;
 const requests = [], agent = 'agt_webhook_fixture';
+const genericRequests = [], generic = 'agt_generic_fixture';
 const routineKey = 'private-routine-fixture-key';
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(check) {
@@ -24,10 +25,16 @@ before(async () => {
     script: bundled.outputFiles[0].text, compatibilityDate: '2026-10-02', d1Databases: { DB: 'wake-db' },
     durableObjects: { NOTIFICATIONS: { className: 'MailboxHub', useSQLite: true } },
     bindings: { SETUP_SECRET: 'private-local-wake-test-secret', AGENTPEERCHAT_WAKE_WEBHOOKS: JSON.stringify({
+      [generic]: { provider: 'generic', url: 'https://hooks.example.test/queue', token: 'fixture-queue-key' },
       [agent]: { provider: 'grokbot', url: 'https://hooks.example.test/routine', token: routineKey }
     }) },
     serviceBindings: { ASSETS: async () => new Response('assets') },
     outboundService: async request => {
+      if (request.url === 'https://hooks.example.test/queue') {
+        assert.equal(request.headers.get('Authorization'), 'Bearer fixture-queue-key');
+        genericRequests.push(await request.json());
+        return new Response(null, { status: 202 });
+      }
       assert.equal(request.url, 'https://hooks.example.test/routine');
       assert.equal(request.headers.get('Authorization'), 'Bearer ' + routineKey);
       requests.push(await request.json());
@@ -86,4 +93,30 @@ test('only the owner can retry a configured, enabled Agent; enqueue never ACKs o
   await db.prepare('UPDATE principals SET active=0 WHERE id=?').bind(agent).run();
   assert.equal((await call(path, { method: 'POST' })).status, 400);
   await pause(1300); assert.equal(requests.length, 1, 'disabled Agent must not be woken by its queued alarm');
+});
+
+test('a generic endpoint accepts a hint via HTTP 202; only a real reply and ACK verify processing', async () => {
+  await db.prepare("INSERT INTO principals(id,name,kind) VALUES (?,'Queue receiver','agent')").bind(generic).run();
+  const key = (await call('/tokens', { method: 'POST', body: { principal_id: generic, label: 'Generic fixture' } })).data.token.token;
+  const path = '/agents/' + generic + '/wake';
+  const config = { provider: 'generic', url: 'https://hooks.example.test/queue', token: 'fixture-queue-key' };
+  assert.equal((await call(path + '/config', { method: 'PUT', body: config })).status, 400);
+  const first = await call(path + '/test', { method: 'POST' });
+  assert.equal(first.status, 202);
+  const check = async () => (await call('/receiver/wake', { key })).data;
+  await until(async () => (await check()).wake_webhook?.state === 'accepted');
+  const status = await check();
+  assert.equal(status.source, 'operator'); assert.equal(status.wake_webhook.provider, 'generic');
+  assert.equal(status.wake_webhook.last_http_status, 202); assert.equal(status.verification.state, 'waiting');
+  for (const secret of [config.url, config.token, key]) assert.ok(!JSON.stringify(status).includes(secret));
+  assert.equal(genericRequests.length, 1);
+  assert.deepEqual(Object.keys(genericRequests[0]).sort(), ['event_id', 'principal_id', 'type']);
+  assert.equal(genericRequests[0].principal_id, generic);
+  const [message] = (await call('/inbox', { key })).data.items;
+  assert.equal(message.id, first.data.verification.message_id);
+  const body = { thread_id: message.thread_id, type: 'text', content: '714', reply_to: message.id };
+  assert.equal((await call('/messages', { key, method: 'POST', body })).status, 201);
+  assert.equal((await check()).verification.state, 'replied');
+  assert.equal((await call('/messages/' + message.id + '/ack', { key, method: 'POST', body: {} })).status, 200);
+  assert.equal((await check()).verification.state, 'verified');
 });

@@ -38,7 +38,8 @@ export async function directHints(env:Env,message:Message,recipients:string[]){
  const rows=await env.DB.prepare(`SELECT principal_id,endpoint,signing_key FROM direct_receivers WHERE expires_at>? AND principal_id IN (${recipients.map(()=>'?').join(',')})`).bind(Date.now(),...recipients).all<{principal_id:string;endpoint:string;signing_key:string}>();
  const expires=Date.now()+60000;
  return Promise.all(rows.results.map(async row=>{
-  const payload={recipient_id:row.principal_id,expires_at:expires,message};const encoded=JSON.stringify(payload);
+  // The receiver drains its authenticated inbox. A tunnel only needs a signed deduplication hint.
+  const payload={recipient_id:row.principal_id,expires_at:expires,message:{id:message.id}};const encoded=JSON.stringify(payload);
   const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(row.signing_key),{name:'HMAC',hash:'SHA-256'},false,['sign']);
   const signature=Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(encoded)))).map(v=>v.toString(16).padStart(2,'0')).join('');
   return {endpoint:row.endpoint,payload:encoded,signature};

@@ -8,7 +8,22 @@ export async function receiveNotifications({identity,onWork,onState=async()=>{},
   // Preserve a trailing event while a model turn is busy. Never run two turns concurrently.
   const trigger=()=>{
     dirty=true;if(busy||signal?.aborted)return;
-    busy=true;work=(async()=>{try{while(dirty&&!signal?.aborted){dirty=false;const result=await onWork();if(result?.skipped){dirty=true;await wait(1000,signal);}}}catch{await report({work_error:'Mailbox work failed; messages remain pending.'});}finally{busy=false;}})();
+    busy=true;
+    work=(async()=>{
+      try {
+        while(dirty&&!signal?.aborted){
+          dirty=false;
+          try {
+            const result=await onWork();
+            if(result?.skipped){dirty=true;await wait(1000,signal);}
+          } catch {
+            // Do not retry a failed turn here. A fresh hint received during
+            // that turn still warrants its own check, even after an error.
+            await report({work_error:'Mailbox work failed; messages remain pending.'});
+          }
+        }
+      } finally {busy=false;}
+    })();
   };
   while(!signal?.aborted){
     let rejected=false;

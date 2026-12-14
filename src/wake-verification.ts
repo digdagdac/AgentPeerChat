@@ -7,7 +7,7 @@ interface TestRecord {
   agent: string; owner: string; message_id: string; thread_id: string;
   created_at: string; key: string;
 }
-interface TestState { generation: string; current: TestRecord | null }
+interface TestState { generation: string; current: TestRecord | null; operatorFingerprint?: string }
 export interface WakeVerificationStatus {
   state: 'waiting' | 'replied' | 'acked' | 'verified';
   message_id: string; thread_id: string; created_at: string;
@@ -27,8 +27,10 @@ export class WakeVerification {
   async reset() {
     await this.exclusive(() => this.storage.put(storageKey, { generation: id('wvg'), current: null }));
   }
-  async status(agent: string): Promise<WakeVerificationStatus | null> {
-    const current = (await this.storage.get<TestState>(storageKey))?.current;
+  async status(agent: string, operatorFingerprint?: string): Promise<WakeVerificationStatus | null> {
+    const state = await this.storage.get<TestState>(storageKey);
+    if (state?.operatorFingerprint !== operatorFingerprint) return null;
+    const current = state?.current;
     return current?.agent === agent ? this.evidence(current) : null;
   }
   private async evidence(record: TestRecord): Promise<WakeVerificationStatus> {
@@ -44,10 +46,14 @@ export class WakeVerification {
     return { state: reply_at && acked_at ? 'verified' : reply_at ? 'replied' : acked_at ? 'acked' : 'waiting',
       message_id: record.message_id, thread_id: record.thread_id, created_at: record.created_at, reply_at, acked_at };
   }
-  async start(agent: Principal, owner: string, requestKey: string): Promise<WakeVerificationStatus> {
+  async start(agent: Principal, owner: string, requestKey: string, operatorFingerprint?: string): Promise<WakeVerificationStatus> {
     return this.exclusive(async () => {
       let state = await this.storage.get<TestState>(storageKey);
-      if (!state) state = { generation: id('wvg'), current: null };
+      // A binding change bypasses private configure/reset. Old evidence must not
+      // make a replacement receiver appear verified on its first run.
+      if (!state || state.operatorFingerprint !== operatorFingerprint) {
+        state = { generation: id('wvg'), current: null, operatorFingerprint };
+      }
       // A retry, double click or another browser reuses the unfinished test.
       // Rotating configuration resets the generation so older receipts cannot
       // verify the replacement credentials.

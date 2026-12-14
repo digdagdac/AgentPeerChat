@@ -112,7 +112,7 @@ export function createReceivingPage({ root, api, t, locale, avatar, openConversa
     for (const label of ['Receiving mode', 'Fallback interval']) { const row = el('p'); row.append(el('span', '', t(label)), el('span', '', t('Not reported'))); config.append(row); }
     if (p.wake_webhook) {
       const wake = p.wake_webhook, section = el('section', 'receiving-config');
-      section.append(el('h3', '', t('Grok Bot webhook')));
+      section.append(el('h3', '', t(wake.provider === 'generic' ? 'Operator webhook' : 'Grok Bot webhook')));
       const status = el('p'); status.append(el('span', '', t('Notification status')), el('strong', '', t(wakeWebhookLabel(wake.state)))); section.append(status);
       for (const [label, value] of [['Last notification attempt', wake.last_attempt_at], ['Last trigger accepted', wake.last_accepted_at], ['Next notification attempt', wake.next_attempt_at]]) {
         if (!value) continue;
@@ -129,7 +129,7 @@ export function createReceivingPage({ root, api, t, locale, avatar, openConversa
       if (wakeFeedback.has(p.id)) { const feedback = el('p', 'fine', t(wakeFeedback.get(p.id))); feedback.setAttribute('role', 'status'); section.append(feedback); }
       detail.append(section);
     }
-    const setup = button(t(p.wake_webhook ? 'Manage Grok Bot webhook' : 'Set up Grok Bot webhook'), 'secondary', () => openSetup(p));
+    const setup = button(t(p.wake_webhook?.provider === 'generic' ? 'Manage operator webhook' : p.wake_webhook ? 'Manage Grok Bot webhook' : 'Set up Grok Bot webhook'), 'secondary', () => openSetup(p));
     setup.dataset.receivingAction = 'setup'; detail.append(setup);
     detail.append(timeline, config, el('p', 'fine', t('Check the receiving task on the Agent’s host platform.')));
     const open = button(t(p.oldest_pending ? 'Open pending conversation' : 'Open conversation'), 'primary', () => void openConversation(p).catch(e => { error.textContent = e.message; error.hidden = false; }));

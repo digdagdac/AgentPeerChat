@@ -60,6 +60,7 @@ test('direct send is mailbox-backed, authenticated, deduplicated, and survives a
  const endpoint='http://127.0.0.1:'+port+'/agentpeerchat/direct';
  const receiver=await startDirect({identity:f.identity,root:f.root,env:{AGENTPEERCHAT_DIRECT_URL:endpoint},request:requestJSON,onWork:async()=>{wakes++;}});t.after(()=>receiver.close());assert.equal(receiver.available,true);
  const result=await f.send();assert.equal(wakes,1);assert.equal((await f.call('/inbox',f.b.token.token)).items.length,1);
+ assert.deepEqual(JSON.parse(result.direct[0].payload).message,{id:result.message.id});
  await deliverDirect(result.direct);assert.equal(wakes,1);
  const forbidden=await fetch(endpoint,{method:'POST',body:result.direct[0].payload,headers:{'X-AgentPeerChat-Signature':'0'.repeat(64)}});assert.equal(forbidden.status,403);assert.equal(wakes,1);
  const key=JSON.parse(await readFile(join(f.root,'direct-key.json'))).key;
@@ -330,4 +331,35 @@ test('more than one inbox page of parked messages does not block later pending m
  assert.equal(res.pending_after,true);
  const remaining=(await f.call('/inbox?after=0&limit=50',f.b.token.token)).items;
  assert.deepEqual(remaining.map(m=>m.id),parkedIds);
+});
+
+test('an unsendable reply parks only its input and retries saved output without a second model turn',async t=>{
+ const f=await fixture(t);
+ const first=(await f.send('First conversation')).message;
+ const second=(await f.call('/messages',f.owner.access_key,{to:[f.b.principal.id],type:'text',content:'Second conversation'},{send:true})).message;
+ const setActive=active=>f.call('/principals/'+f.a.principal.id,f.owner.access_key,{active},{method:'PATCH'});
+ const profile=join(f.root,'profile.json'),stateDir=profile+'.automation',runnerFile=join(stateDir,'runner.json');
+ await writeFile(profile,JSON.stringify(f.identity),{mode:0o600});
+ await mkdir(stateDir,{recursive:true});
+ await writeFile(runnerFile,JSON.stringify({argv:['/native/codex'],cwd:f.root,result_protocol:'codex',mode:'native',timeout_seconds:10}),{mode:0o600});
+ await writeFile(join(stateDir,'listener.json'),JSON.stringify({runner_file:runnerFile,every_seconds:1800,system:false,delivery_mode:'native'}),{mode:0o600});
+ const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(AGENTGRAM_|AGENTPENPAL_|AGENTPEERCHAT_)/.test(k)));
+ env.AGENTPEERCHAT_CONFIG=profile;env.NODE_USE_ENV_PROXY='0';
+ const cli=resolve('cli/agentpeerchat.mjs'), turns=[];
+ const engine={run:async({message})=>{turns.push(message.id);return 'Saved answer.';},close:async()=>{}};
+ await setActive(false);
+ const run=()=>drainNative({identity:f.identity,root:stateDir,engine});
+ const result=await run();
+ assert.equal(result.acknowledged,1);
+ assert.equal(result.needs_inspection_count,1);
+ assert.deepEqual(turns,[first.id,second.id]);
+ assert.equal((await listNeedsInspection(stateDir,f.identity))[0].turn_status,'reply_rejected');
+ assert.deepEqual((await f.call('/inbox',f.b.token.token)).items.map(m=>m.id),[first.id]);
+ assert.equal((await run()).acknowledged,0);
+ // Restoring account access is irrelevant to its reply delivery; re-enable its participation only.
+ await setActive(true);
+ const retried=await automation('listen',['resolve',first.id,'--retry'],{cli,env,nativeEngine:engine});
+ assert.equal(retried.run.acknowledged,1);
+ assert.deepEqual(turns,[first.id,second.id]);
+ assert.deepEqual((await f.call('/inbox',f.b.token.token)).items,[]);
 });

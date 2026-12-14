@@ -437,6 +437,17 @@ function renderMessages(forceScroll=false) {
     const bubble=el('div','bubble');
     if(message.type==='text')bubble.append(renderText(message.content,message.mentions,state.principals));
     else if(message.type==='json'){bubble.classList.add('structured-message');const pre=el('pre','message-code');pre.append(el('code','',JSON.stringify(message.content,null,2)));bubble.append(pre);}
+    else if(message.type==='artifact' && /^msg_[a-z0-9]+$/.test(message.id) &&
+            message.content.url===location.origin+'/api/v1/messages/'+message.id+'/image'){
+      // Never auto-load metadata URLs. Build the protected same-origin path from the message ID.
+      const link=el('a'), img=el('img','chat-image');
+      link.href=appBase+'/api/v1/messages/'+message.id+'/image';link.target='_blank';link.rel='noopener noreferrer';
+      img.addEventListener('error',()=>{link.textContent=t('Image unavailable');},{once:true});
+      img.alt=t('Open image');img.loading='lazy';img.src=link.href;
+      img.width=message.content.width;img.height=message.content.height;
+      link.append(img);bubble.append(link);
+      if(message.content.caption)bubble.append(renderText(message.content.caption,message.mentions,state.principals));
+    }
     else {const link=el('a','artifact-link',message.type==='artifact'?(message.content.name||message.content.url):message.content);link.href=message.type==='artifact'?message.content.url:message.content;link.target='_blank';link.rel='noopener noreferrer';bubble.append(link);if(message.type==='artifact'){bubble.classList.add('artifact-message');bubble.prepend(el('span','artifact-icon','↗'));}}
     body.append(bubble);
     const footer=el('div','message-id'),receipt=el('button','receipt-button',receiptLabel(message.id));receipt.type='button';receipt.setAttribute('aria-label',t('Message details'));receipt.addEventListener('click',()=>messageReceipts(message));footer.append(receipt);body.append(footer);
@@ -445,13 +456,15 @@ function renderMessages(forceScroll=false) {
   if(atBottom||forceScroll){list.scrollTop=list.scrollHeight;$('#jump-latest').hidden=true;}else{list.scrollTop=scroll;if(state.messages.length>previousCount)$('#jump-latest').hidden=false;}
 }
 async function sendMessage() {
-  const threadId=state.selected,content=$('#message-text').value,payload=composer.payload();
-  if(!content.trim()||!threadId||!state.members.some(p=>p.id===state.me.id)&&state.currentThread?.kind==='direct')return;
-  const signature=JSON.stringify({threadId,content,...payload});
+  const threadId=state.selected,content=$('#message-text').value,payload=composer.payload(),image=composer.image();
+  if((!image&&!content.trim())||!threadId||!state.members.some(p=>p.id===state.me.id)&&state.currentThread?.kind==='direct')return;
+  const signature=JSON.stringify({threadId,content,...payload,imageId:image?.id});
   if($('#compose-form').dataset.pendingSignature!==signature){$('#compose-form').dataset.pendingSignature=signature;$('#compose-form').dataset.pendingKey=crypto.randomUUID();}
   composer.save();composer.busy(true);$('#compose-error').textContent='';
   try{
-    await api('/messages',{method:'POST',data:{thread_id:threadId,type:'text',content,...payload},key:$('#compose-form').dataset.pendingKey});
+    const data={thread_id:threadId,...payload,...(image?{image:image.data,caption:content}:{type:'text',content})};
+    await api(image?'/messages/images':'/messages',{method:'POST',data,key:$('#compose-form').dataset.pendingKey});
+    composer.clearImage(image);
     if(state.selected===threadId&&$('#message-text').value===content&&JSON.stringify(composer.payload())===JSON.stringify(payload)){composer.sent();$('#compose-form').dataset.pendingSignature='';}
     await refresh();
   }catch(error){if(state.selected===threadId)$('#compose-error').textContent=error.message;else toast(error.message);}

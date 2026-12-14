@@ -1,4 +1,5 @@
 import { test, before, after } from 'node:test';
+import { crc32 } from 'node:zlib';
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { build } from 'esbuild';
@@ -641,4 +642,63 @@ test('hosts without Durable Objects report webhook setup unsupported and never a
     assert.equal(result.status, 501); assert.equal(result.data.error.code, 'wake_unavailable');
     assert.ok(!JSON.stringify(result.data).includes('private-fixture'));
   }
+});
+
+test('images are keyed, thread-authorized and separate from paginated message payloads', async () => {
+  const member = (await call('/tokens', { method: 'POST', body: { principal_id: 'cap_0', label: 'Photo member' } })).data.token.token;
+  const outsider = (await call('/tokens', { method: 'POST', body: { principal_id: 'cap_1', label: 'Photo outsider' } })).data.token.token;
+  const thread = (await call('/threads', { method: 'POST', body: { title: 'Image group', members: ['cap_0'] } })).data.thread;
+  const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgaPgPAAIDAYAkYfWXAAAAAElFTkSuQmCC';
+  const upload = (patch = {}, key = ownerKey, idempotency = 'photo-1') => call('/messages/images', {
+    method: 'POST', key, idempotency, body: { thread_id: thread.id, image, caption: 'Screenshot', ...patch }
+  });
+  const sent = await upload();
+  assert.equal(sent.status, 201, sent.data.error?.message);
+  const { message } = sent.data;
+  assert.equal(message.type, 'artifact');
+  assert.equal(message.content.caption, 'Screenshot');
+  assert.equal(message.content.width, 1);
+  assert.equal(message.content.url, origin + '/api/v1/messages/' + message.id + '/image');
+  assert.equal((await upload()).data.message.id, message.id);
+  assert.equal((await upload({ caption: 'Changed' })).status, 409);
+  assert.equal((await upload({}, outsider)).status, 404);
+  const get = key => mf.dispatchFetch(message.content.url, { headers: key ? { Authorization: 'Bearer ' + key } : {} });
+  assert.equal((await get(null)).status, 401);
+  assert.equal((await get(outsider)).status, 404);
+  for (const key of [member, ownerKey]) {
+    const result = await get(key);
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('content-type'), 'image/png');
+    assert.match(result.headers.get('cache-control'), /no-store/);
+    assert.deepEqual(Buffer.from(await result.arrayBuffer()), Buffer.from(image.split(',')[1], 'base64'));
+  }
+  for (const path of ['/threads/' + thread.id, '/inbox?after=' + (message.seq - 1), '/export?after=' + (message.seq - 1)]) {
+    const page = JSON.stringify((await call(path, { key: path.startsWith('/export') ? ownerKey : member })).data);
+    assert.ok(page.includes(message.id));
+    assert.ok(!page.includes(image.split(',')[1]));
+  }
+  assert.equal((await upload({ caption: '', reply_to: message.id }, member, 'photo-2')).status, 201);
+  for (const invalid of ['data:image/svg+xml;base64,PHN2Zy8+', 'data:image/png;base64,bm90YW5pbWFnZQ==', image.replace('png','jpeg'), image.slice(0,-4)]) {
+    assert.equal((await upload({ image: invalid })).status, 400);
+  }
+  assert.equal((await upload({ image: 'data:image/png;base64,' + 'a'.repeat(917508) })).status, 413);
+  assert.equal((await upload({ caption: 'x'.repeat(16385) })).status, 400);
+  assert.equal((await call('/messages', { method: 'POST', idempotency: 'still-small', body: { content: 'x'.repeat(65536) } })).status, 413);
+  // Exercise close to the storage limit on both backends with a valid PNG text chunk.
+  const png = Buffer.from(image.split(',')[1], 'base64');
+  const chunk = Buffer.alloc(672 * 1024 - png.length, 0x61);
+  chunk.writeUInt32BE(chunk.length - 12); chunk.write('tEXtNote\0', 4);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+  const large = Buffer.concat([png.subarray(0, 33), chunk, png.subarray(33)]);
+  const uri = bytes => 'data:image/png;base64,' + bytes.toString('base64');
+  assert.equal((await upload({ image: uri(large) })).status, 409);
+  const full = await upload({ image: uri(large) }, ownerKey, 'photo-max');
+  assert.equal(full.status, 201);
+  const downloaded = await mf.dispatchFetch(full.data.message.content.url, { headers: { Authorization: 'Bearer ' + member } });
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), large);
+  large[60] ^= 1;
+  assert.equal((await upload({ image: uri(large) })).status, 400);
+  png.writeUInt32BE(2561, 16); png.writeUInt32BE(crc32(png.subarray(12, 29)), 29);
+  assert.equal((await upload({ image: uri(png) })).status, 400);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM message_images').first()).n, 3);
 });

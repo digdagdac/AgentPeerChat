@@ -58,7 +58,7 @@ export async function reconcileNeedsInspection(root,identity,pendingIds){
   const receipt=await readState(receiptPath);
   if(receipt&&receipt.phase==='needs_inspection'&&receipt.url===identity.url&&receipt.principal_id===identity.principal_id){
    const updated={...receipt,phase:'acked',resolved_at:new Date().toISOString(),resolution:'external_ack'};
-   delete updated.turn_status;delete updated.reason;delete updated.detected_at;
+   delete updated.turn_status;delete updated.reason;delete updated.detected_at;delete updated.resume_phase;
    await writeState(receiptPath,updated);
   }
  }
@@ -117,7 +117,19 @@ export async function drainNative({identity,root,engine,signal=engine.signal,req
      receipt={...receipt,phase:'completed',content:text.trim()==='[agentpeerchat:no-reply]'?null:text,completed_at:new Date().toISOString()};await writeState(path,receipt);
     }
     if(signal?.aborted||lost)throw Error('Receiver lost its lease; saved result is retained.');
-    if(receipt.content!==null)await call('/messages',{method:'POST',send:true,idempotencyKey:'native-reply-'+message.id,headers,body:{thread_id:message.thread_id,type:'text',content:receipt.content,reply_to:message.id,...(message.mentions?.length?{mentions:[message.sender_id]}:{})}});
+    try{
+     if(receipt.content!==null)await call('/messages',{method:'POST',send:true,idempotencyKey:'native-reply-'+message.id,headers,body:{thread_id:message.thread_id,type:'text',content:receipt.content,reply_to:message.id,...(message.mentions?.length?{mentions:[message.sender_id]}:{})}});
+    }catch(error){
+     // These definitive errors apply to this reply only. Preserve its result and
+     // leave the input unacknowledged; auth, lease and uncertain commits still stop.
+     if(error?.status!==400||!['no_recipients','invalid_mentions'].includes(error.code))throw error;
+     const detectedAt=new Date().toISOString();
+     const direction={message_id:message.id,thread_id:message.thread_id,url:identity.url,principal_id:identity.principal_id};
+     const parkedEntry={...direction,turn_status:'reply_rejected',reason:'Reply recipient is no longer eligible for this conversation.',detected_at:detectedAt};
+     await writeState(path,{...receipt,...parkedEntry,phase:'needs_inspection',resume_phase:'completed'});
+     await writeState(join(root,'needs-inspection',message.id+'.json'),parkedEntry);
+     parked++;continue;
+    }
     await call('/messages/'+message.id+'/ack',{method:'POST',headers});
     receipt.phase='acked';await writeState(path,receipt);processed++;pageWork++;
    }

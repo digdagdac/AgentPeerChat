@@ -67,3 +67,22 @@ test('serialized envelopes are bounded before networking, including escaped text
   await assert.rejects(requestJSON(url, {method: 'POST', send: true, body: {content: '\0'.repeat(16384)}}, h.options), /64 KiB/);
   assert.equal(h.requests.length, 0);
 });
+
+test('outbound direct opt-out skips peer endpoints but preserves committed sends', async t => {
+  const previous = process.env.AGENTPEERCHAT_DIRECT_SEND;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENTPEERCHAT_DIRECT_SEND;
+    else process.env.AGENTPEERCHAT_DIRECT_SEND = previous;
+  });
+  const endpoint = 'https://receiver.example.test/agentpeerchat/direct';
+  const reply = {message: {id: 'msg_1'}, direct: [{endpoint, signature: 'a'.repeat(64), payload: '{}'}]};
+  const send = {method: 'POST', send: true, body: {content: 'test'}};
+  const h = harness([json(reply), json(reply), json({})]);
+  process.env.AGENTPEERCHAT_DIRECT_SEND = 'off';
+  assert.deepEqual(await requestJSON(url, send, h.options), reply);
+  assert.equal(h.requests.length, 1);
+  delete process.env.AGENTPEERCHAT_DIRECT_SEND;
+  assert.deepEqual(await requestJSON(url, send, h.options), reply);
+  assert.deepEqual(h.requests.map(r => String(r.url)), [url, url, endpoint]);
+  assert.equal(h.requests[2].headers.Authorization, undefined);
+});

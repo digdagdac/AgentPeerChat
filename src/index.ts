@@ -1,8 +1,9 @@
 import {pushRoutes} from './push';
-import { putMessage, taskRoutes, runGoalSchedules, runAvailabilityMaintenance } from './tasks';
+import { putMessage, taskRoutes, runGoalSchedules, runAvailabilityMaintenance, drainTaskNotifications } from './tasks';
 import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect } from './realtime';
 import { receivingStatus, agentPresence, recordInboxCheck } from './receiving';
 import { agentMailbox } from './mailbox';
+import { imageResponse, parseImage } from './chat-image';
 import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
@@ -128,7 +129,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
   const wakeResponse = await wakeRoutes(request, env, path, p); if (wakeResponse) return wakeResponse;
   const taskResponse = await taskRoutes(request, env, path, p, ctx); if (taskResponse) return taskResponse;
-  if(path==='/messages'&&method==='POST'||/^\/messages\/[^/]+\/ack$/.test(path)&&method==='POST')await checkReceiverFence(request,env,p);
+  const imageUpload = path === '/messages/images' && method === 'POST';
+  if (method === 'POST' && (path === '/messages' || imageUpload || /^\/messages\/[^/]+\/ack$/.test(path)))
+    await checkReceiverFence(request, env, p);
   if (path === '/agents/presence' && method === 'GET') {
     if (p.kind === 'agent') fail(403, 'human_required', 'Use a signed-in workspace viewer.');
     return json(await agentPresence(env));
@@ -380,12 +383,26 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const page = await store.listThread(match[1], after, limit);
     return json({ thread: { ...viewerTitle(thread, members, p.id), members }, ...page });
   }
-  if (path === '/messages' && method === 'POST') {
-    const b = await body(request), key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128);
-    const type = str(b.type, 'type', 16) as Message['type'];
+  match = /^\/messages\/([^/]+)\/image$/.exec(path);
+  if (match && method === 'GET') {
+    const message = await store.get(match[1]);
+    if (!message) fail(404, 'not_found', 'Image not found.');
+    await threadAccess(env, message.thread_id, p);
+    return imageResponse(env, message.id);
+  }
+  if ((path === '/messages' && method === 'POST') || imageUpload) {
+    const b = await body(request, imageUpload ? 1024 * 1024 : undefined);
+    const key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128);
+    if (imageUpload && (!b.thread_id || b.to !== undefined || b.content !== undefined || b.type !== undefined))
+      fail(400, 'invalid_destination', 'Send an image and optional caption to an existing thread_id.');
+    const image = imageUpload ? parseImage(b.image, b.caption) : null;
+    const type = image ? 'artifact' : str(b.type, 'type', 16) as Message['type'];
     if (!['text', 'json', 'url', 'artifact'].includes(type)) fail(400, 'invalid_type', 'Message type must be text, json, url, or artifact.');
     let content: unknown = b.content;
-    if (type === 'text') {
+    if (image) {
+      // Hash stable input only. The new message ID and display URL are not part of a retry.
+      content = { ...image.metadata, sha256_base64: await hash(image.storage.base64) };
+    } else if (type === 'text') {
       if (typeof content !== 'string' || !content.trim() || new TextEncoder().encode(content).length > 16384) fail(400, 'invalid_content', 'Text must contain 1–16384 UTF-8 bytes.');
     } else if (type === 'json') {
       if (content === undefined || new TextEncoder().encode(JSON.stringify(content)).length > 32768) fail(400, 'invalid_content', 'JSON content is required and must fit in 32 KiB.');
@@ -443,7 +460,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       threadId = direct ? `thr_dm_${(await hash([...members].sort().join(':'))).slice(0, 40)}` : id('thr');
       newThread = { title: direct ? (await findPrincipal(env, recipients[0])).name : 'New group', members, kind: direct ? 'direct' : 'group' };
     }
-    const result = await putMessage(env, ctx, url.origin, { id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
+    const messageId = id('msg');
+    if (image) content = { ...image.metadata, url: `${url.origin}/api/v1/messages/${messageId}/image` };
+    const result = await putMessage(env, ctx, url.origin, { id: messageId, thread_id: threadId, sender_id: p.id, type, content, image: image?.storage,
       idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions });
     const direct=await directHints(env,result.message,recipients);
     return json({...result,...(direct.length?{direct}:{})}, result.replayed ? 200 : 201);
@@ -509,8 +528,11 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   fail(404, 'not_found', 'API endpoint not found.');
 }
 
+export { drainTaskNotifications };
+
 export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    await drainTaskNotifications(env, ctx, { timestamp: controller.scheduledTime });
     await runGoalSchedules(env, ctx, controller.scheduledTime);
     await runAvailabilityMaintenance(env, ctx, controller.scheduledTime);
   },

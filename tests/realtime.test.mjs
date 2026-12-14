@@ -123,3 +123,27 @@ test('owner observes actual notification sockets and heartbeats, excluding revok
  snapshot=await status();assert.equal(snapshot.state,'disconnected');assert.equal(snapshot.connections,0);
  second.ws.close();
 });
+
+test('a burst arriving during a failing check still gets one trailing check, never concurrent turns', async () => {
+  const ctrl = new AbortController(), states = [];
+  let ws, calls = 0, release;
+  class FakeSocket extends EventTarget {
+    constructor() { super(); ws = this; queueMicrotask(() => this.emit('ready')); }
+    emit(type) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type }) })); }
+    close() { this.dispatchEvent(new Event('close')); }
+    send() {}
+  }
+  const run = receiveNotifications({identity: {url: base, token: 'fixture'}, signal: ctrl.signal,
+    WebSocketImpl: FakeSocket, request: async () => ({ticket: 'wst_fixture'}), onState: async s => states.push(s),
+    onWork: async () => {
+      if (++calls === 1) await new Promise(r => { release = r; });
+      throw Error('temporary work failure');
+    }});
+  try {
+    await until(() => release);
+    for (let i = 0; i < 10; i++) ws.emit('mailbox_changed');
+    assert.equal(calls, 1); release();
+    await until(() => states.filter(s => s.work_error).length === 2);
+    assert.equal(calls, 2, 'failure by itself must not schedule more checks');
+  } finally { ctrl.abort(); release?.(); await run; }
+});

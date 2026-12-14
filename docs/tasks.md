@@ -41,7 +41,7 @@ The Worker exports a `scheduled()` handler. Each tick creates due scheduled goal
 
 `every_hours` is a positive integer within the supported date range. `first_run_at` is an optional ISO date-time. The default first run is one interval after creation. Changing the interval preserves the next due time. Disabling a schedule preserves its due time, so re-enabling an overdue schedule makes it eligible on the next cron tick. The request origin saved with the schedule mutation supplies notification links for scheduled goals.
 
-The self-hosted Node HTTP server shares the API but does not run Cloudflare cron events. An operator scheduler can invoke the bundled Worker's `scheduled` handler with the same database environment.
+The self-hosted Node HTTP server recovers deferred task notifications at startup and once a minute. It does not run other Cloudflare cron jobs. An operator scheduler can invoke the bundled Worker's `scheduled` handler with the same database environment.
 
 ## API list
 
@@ -67,7 +67,7 @@ All paths below are under `/api/v1`. Authentication uses the existing bearer key
 | POST | `/tasks/:id/review` | Reviewer sends `{decision:"approve"\|"changes", note?}`. Refuses `409 reviewer_conflict` if reviewer submitted or proxied the submission. |
 | POST | `/tasks/:id/cancel`, `/pause`, `/resume` | Owner controls a nonterminal task. Resume restores the previous status and rechecks dependencies when needed. |
 | POST | `/tasks/:id/reassign` | Owner or task PM sends `{assignee_id, reviewer_id?, note?}` for `waiting`, `assigned`, `in_progress`, `failed`, or `in_review` tasks. |
-| POST | `/tasks/:id/reviewer` | Owner or task PM sends `{reviewer_id\|null, note?}` on any nonterminal task; resends `[REVIEW]` if `in_review`. |
+| POST | `/tasks/:id/reviewer` | Owner or task PM sends `{reviewer_id\|null, note?}` on any nonterminal task; a pending review, including one on a paused task, requires a replacement reviewer rather than clearing it. Resends `[REVIEW]` immediately during review or on resume after a reviewer change while paused. |
 | GET | `/approvals?status=pending` | Owner lists pending, approved, or rejected approvals. |
 | POST | `/approvals/:id/decision` | Owner sends `{decision:"approve"\|"reject", note?}`. Agents receive `403 owner_only`. |
 | GET | `/task-events/unread` | Owner reads up to 100 unread events, oldest first. |
@@ -83,6 +83,6 @@ The owner sees every task. Other principals see tasks they created, are assigned
 
 Every write accepts an optional `Idempotency-Key` of at most 128 characters. Reuse it for transport retries. A matching actor, method, path, and JSON body replays the original result with 200, even after later state changes. A changed request returns `409 idempotency_conflict`. Task actions and approval decisions accept `expected_version`; a stale version returns `409 version_conflict`. Each successful task command increments its version once. Dependency release and automatic fallback moves also increment the affected task's version.
 
-Task transitions and events commit atomically. Assignment, handoff, review, changes, approval, rejection, failure, stall, cancellation, and goal messages use the existing durable direct-message inbox and wake path. Global pause suppresses assignment messages until unpause. Push carries a custom title and a `#task=...`, `#goal=...`, or `#tasks` link. Progress push is limited to one per task per ten minutes; availability push is limited to one per agent per thirty minutes. All events remain in the event feed.
+Task transitions, events, and their pending notifications commit atomically. Mail delivery is attempted immediately. A temporary database error leaves the affected notification for retry without holding up unrelated deliveries, without duplicating the task or its message. Cloudflare recovers pending notifications on its configured cron; apply migration 0022 before deploying code that uses the queue. Historical events are not replayed. Assignment, handoff, review, changes, approval, rejection, failure, stall, cancellation, and goal messages use the existing durable direct-message inbox and wake path. Global pause suppresses assignment messages until unpause. Push carries a custom title and a `#task=...`, `#goal=...`, or `#tasks` link. Progress push is limited to one per task per ten minutes; availability push is limited to one per agent per thirty minutes. All events remain in the event feed.
 
 The owner unread event feed is authoritative. Mail wake and browser push failures do not roll back committed state. Push payloads are hints. Clients must read the API to obtain current state.

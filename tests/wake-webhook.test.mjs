@@ -210,3 +210,39 @@ test('rotation or disconnect during an outbound attempt cannot revive its stale 
     }
   }
 });
+
+test('generic targets stay operator-only, validate HTTPS, and accept 2xx without ACKing', async t => {
+  const generic = { ...target, provider: 'generic' };
+  assert.deepEqual(webhookTarget(config(generic), 'recipient'), generic);
+  assert.equal(webhookAvailability(config(generic), 'recipient').provider, 'generic');
+  assert.throws(() => privateWebhookTarget({ ...generic, url: 'https://api2.cursor.sh/automations/webhook/test' }));
+  for (const url of ['http://hooks.example.test', 'https://localhost', 'https://127.0.0.1', 'https://host.internal',
+    'https://user@example.test', 'https://hooks.example.test/?token=secret']) {
+    assert.throws(() => webhookTarget(config({ ...generic, url }), 'recipient'), /Invalid wake/);
+  }
+  const statuses = [503, 204, 302];
+  const f = await fixture(t, async () => new Response(null, { status: statuses.shift() }));
+  Object.assign(f.env, config(generic));
+  await f.send(); await f.wake.enqueue('recipient'); await f.tick(f.create());
+  assert.equal((await f.wake.status('recipient')).state, 'retrying');
+  await f.tick(f.create());
+  assert.equal((await f.wake.status('recipient')).state, 'accepted');
+  assert.deepEqual(f.requests[0].body, f.requests[1].body);
+  assert.equal(await f.pending(), 1);
+  await f.send(); await f.wake.enqueue('recipient'); await f.tick();
+  assert.equal(f.requests.at(-1).redirect, 'manual');
+  assert.equal((await f.wake.status('recipient')).state, 'failed');
+  assert.equal(await f.pending(), 2);
+});
+
+test('a queued operator webhook picks up provider rotation and clears previous acceptance', async t => {
+  const f = await fixture(t);
+  await f.send(); await f.wake.enqueue('recipient'); await f.tick();
+  await f.send(); await f.wake.enqueue('recipient');
+  Object.assign(f.env, config({ ...target, provider: 'generic', url: 'https://hooks.example.test/new' }));
+  assert.equal((await f.wake.status('recipient')).state, 'ready');
+  await f.tick(f.create());
+  assert.equal(f.requests[1].url, 'https://hooks.example.test/new');
+  assert.equal((await f.wake.status('recipient')).provider, 'generic');
+  assert.equal((await f.wake.status('recipient')).state, 'accepted');
+});
