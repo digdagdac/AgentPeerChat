@@ -832,11 +832,10 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         checkBtn.type = 'button'; checkBtn.disabled = offline;
         checkBtn.addEventListener('click', () => void inspectExecutionRecord(selected));
         actions.append(checkBtn);
-        const latestWake = (selected.wake_links || [])[0];
-        if (isOwner && latestWake?.wake_request_id) {
+        if (isOwner && rec.latest_wake_id) {
           const cancelWake = el('button', 'wr-btn danger', '진행 중 기상 예약 취소');
           cancelWake.type = 'button'; cancelWake.disabled = offline;
-          cancelWake.addEventListener('click', () => void mutate(`wake-cancel-${latestWake.wake_request_id}-${selected.id}`, `/wake-requests/${encodeURIComponent(latestWake.wake_request_id)}/cancel`, { task_id: selected.id }, '진행 중인 기상 예약을 취소했습니다.'));
+          cancelWake.addEventListener('click', () => void mutate(`wake-cancel-${rec.latest_wake_id}-${selected.id}`, `/wake-requests/${encodeURIComponent(rec.latest_wake_id)}/cancel`, { task_id: selected.id }, '진행 중인 기상 예약을 취소했습니다.'));
           actions.append(cancelWake);
         }
       } else if (st.key === 'receipt_pending') {
@@ -847,11 +846,10 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         recheck.type = 'button'; recheck.disabled = offline;
         recheck.addEventListener('click', () => void inspectExecutionRecord(selected));
         actions.append(recheck);
-        const latestWake = (selected.wake_links || [])[0];
-        if (isOwner && latestWake?.wake_request_id) {
+        if (isOwner && rec.latest_wake_id) {
           const cancelWake = el('button', 'wr-btn danger', '미확인 예약 취소');
           cancelWake.type = 'button'; cancelWake.disabled = offline;
-          cancelWake.addEventListener('click', () => void mutate(`wake-cancel-${latestWake.wake_request_id}-${selected.id}`, `/wake-requests/${encodeURIComponent(latestWake.wake_request_id)}/cancel`, { task_id: selected.id }, '미확인 기상 예약을 취소했습니다.'));
+          cancelWake.addEventListener('click', () => void mutate(`wake-cancel-${rec.latest_wake_id}-${selected.id}`, `/wake-requests/${encodeURIComponent(rec.latest_wake_id)}/cancel`, { task_id: selected.id }, '미확인 기상 예약을 취소했습니다.'));
           actions.append(cancelWake);
         }
       } else if (st.key === 'runner_ready') {
@@ -1036,49 +1034,71 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
           cpSheet.append(el('span', 'wr-badge danger', `불일치·보류 경로: ${cp.held.map(x => `${x.title}(${x.reason})`).join(', ')}`));
         }
         const cpActs = el('div', 'wr-actions');
+        const selectedCandidate = cp.resumable.find(c => c.id === selected.id) || cp.resumable[0] || null;
+        const cpTarget = selectedCandidate || selected;
+        const cpCheck = cpTarget ? checkpointVerification.get(cpTarget.id) : null;
+        const resumeVerified = Boolean(
+          cpCheck
+          && cpCheck.ok === true
+          && !cpCheck.held
+          && selectedCandidate
+          && cpCheck.version === selectedCandidate.version
+          && (cpCheck.assignmentId ?? null) === (selectedCandidate.active_assignment_id ?? null)
+        );
         const reverifyBtn = el('button', 'wr-btn', '서버 체크포인트 다시 대조');
         reverifyBtn.type = 'button'; reverifyBtn.disabled = offline;
         reverifyBtn.dataset.wrCheckpointVerify = 'true';
-        reverifyBtn.addEventListener('click', () => void verifyCheckpointFromServer(selected));
+        reverifyBtn.addEventListener('click', () => void verifyCheckpointFromServer(cpTarget));
         cpActs.append(reverifyBtn);
-        const selectedCandidate = cp.resumable.find(c => c.id === selected.id) || cp.resumable[0] || null;
         if (selectedCandidate) {
           const isAssigneeForCand = me && selectedCandidate.assignee_id === me.id;
           if (isAssigneeForCand && selectedCandidate.status === 'assigned') {
             const resumeStageBtn = el('button', 'wr-btn ok', `미완료 단계 재개 (${selectedCandidate.title})`);
-            resumeStageBtn.type = 'button'; resumeStageBtn.disabled = offline;
+            resumeStageBtn.type = 'button'; resumeStageBtn.disabled = offline || !resumeVerified;
             resumeStageBtn.dataset.wrCheckpointResume = selectedCandidate.id;
-            resumeStageBtn.addEventListener('click', () => void mutate(
-              `cp-resume-${selectedCandidate.id}-${selectedCandidate.active_assignment_id || selectedCandidate.version}`,
-              `/tasks/${encodeURIComponent(selectedCandidate.id)}/start`,
-              {
-                assignment_id: selectedCandidate.active_assignment_id || undefined,
-                expected_version: selectedCandidate.version,
-                expected_attempt: selectedCandidate.attempt
-              },
-              `체크포인트 대조 후 미완료 단계(${selectedCandidate.title})를 재개했습니다.`
-            ));
+            if (!resumeVerified) resumeStageBtn.title = '서버 체크포인트 다시 대조 통과 후 재개할 수 있습니다.';
+            resumeStageBtn.addEventListener('click', () => {
+              if (!resumeVerified) return;
+              void mutate(
+                `cp-resume-${selectedCandidate.id}-${selectedCandidate.active_assignment_id || selectedCandidate.version}`,
+                `/tasks/${encodeURIComponent(selectedCandidate.id)}/start`,
+                {
+                  assignment_id: selectedCandidate.active_assignment_id || undefined,
+                  expected_version: selectedCandidate.version,
+                  expected_attempt: selectedCandidate.attempt
+                },
+                `체크포인트 대조 후 미완료 단계(${selectedCandidate.title})를 재개했습니다.`
+              );
+            });
             cpActs.append(resumeStageBtn);
           } else if (isOwner && selectedCandidate.status === 'assigned') {
             const wakeResumeBtn = el('button', 'wr-btn ok', `미완료 단계 기상·재개 (${selectedCandidate.title})`);
-            wakeResumeBtn.type = 'button'; wakeResumeBtn.disabled = offline;
+            wakeResumeBtn.type = 'button'; wakeResumeBtn.disabled = offline || !resumeVerified;
             wakeResumeBtn.dataset.wrCheckpointResume = selectedCandidate.id;
-            wakeResumeBtn.addEventListener('click', () => void mutate(
-              `cp-wake-${selectedCandidate.id}-${selectedCandidate.active_assignment_id || selectedCandidate.version}`,
-              `/agents/${encodeURIComponent(selectedCandidate.assignee_id)}/wake-requests`,
-              { task_id: selectedCandidate.id },
-              `체크포인트 대조 후 미완료 단계(${selectedCandidate.title}) 기상을 요청했습니다.`
-            ));
+            if (!resumeVerified) wakeResumeBtn.title = '서버 체크포인트 다시 대조 통과 후 재개할 수 있습니다.';
+            wakeResumeBtn.addEventListener('click', () => {
+              if (!resumeVerified) return;
+              void mutate(
+                `cp-wake-${selectedCandidate.id}-${selectedCandidate.active_assignment_id || selectedCandidate.version}`,
+                `/agents/${encodeURIComponent(selectedCandidate.assignee_id)}/wake-requests`,
+                { task_id: selectedCandidate.id },
+                `체크포인트 대조 후 미완료 단계(${selectedCandidate.title}) 기상을 요청했습니다.`
+              );
+            });
             cpActs.append(wakeResumeBtn);
           } else {
             cpSheet.append(el('span', 'wr-muted', `재개 가능 미완료 단계: ${selectedCandidate.title} (${selectedCandidate.status === 'in_progress' ? '이미 진행 중' : '담당자/소유자 확인 필요'})`));
           }
+          if (!cpCheck) {
+            cpSheet.append(el('span', 'wr-muted', '재개 전에 서버 체크포인트 다시 대조를 통과해야 합니다.'));
+          }
         } else {
           cpSheet.append(el('span', 'wr-muted', '현재 체크포인트에서 바로 재개할 미완료 단계가 없습니다.'));
         }
-        const cpCheck = checkpointVerification.get(selected.id);
         if (cpCheck) {
-          cpSheet.append(el('span', `wr-badge ${cpCheck.ok && !cpCheck.held ? 'ok' : 'danger'}`, cpCheck.summary));
+          const cpStatusBadge = el('span', `wr-badge ${cpCheck.ok && !cpCheck.held ? 'ok' : 'danger'}`, cpCheck.summary);
+          cpStatusBadge.dataset.wrCpStatus = 'true';
+          cpSheet.append(cpStatusBadge);
         }
         cpSheet.append(cpActs);
         card.append(cpSheet);
@@ -1274,8 +1294,24 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         isOwner ? api(`/agents/${encodeURIComponent(task.assignee_id)}/wake-requests`).catch(() => null) : Promise.resolve(null)
       ]);
       const asg = detail?.active_assignment || null;
-      const latestWake = (wakeData?.items || []).find(w => w.task_id === task.id || (w.task_links || []).some(l => l.task_id === task.id)) || null;
-      const startedEv = (detail?.events || []).findLast(e => e.kind === 'started');
+      const currentAsgId = asg?.id || detail?.task?.active_assignment_id || task.active_assignment_id || null;
+      const currentAsgCreatedAt = asg?.created_at || null;
+      const currentAssigneeId = detail?.task?.assignee_id || task.assignee_id || null;
+      const latestWake = (wakeData?.items || []).find(w =>
+        (w.task_id === task.id || (w.task_links || []).some(l => l.task_id === task.id))
+        && (!currentAssigneeId || !w.principal_id || w.principal_id === currentAssigneeId)
+        && (!currentAsgCreatedAt || !w.created_at || w.created_at >= currentAsgCreatedAt)
+        && !(currentAsgCreatedAt && w.state === 'cancelled' && w.created_at <= currentAsgCreatedAt)
+      ) || null;
+      const startedEv = (detail?.events || []).findLast(e => {
+        if (e.kind !== 'started') return false;
+        const evAsgId = e.data?.assignment_id || null;
+        if (currentAsgId) {
+          if (evAsgId) return evAsgId === currentAsgId;
+          return Boolean(currentAsgCreatedAt && e.created_at && e.created_at >= currentAsgCreatedAt);
+        }
+        return true;
+      });
       const lines = [
         `task=${task.id} status=${detail?.task?.status ?? task.status} version=${detail?.task?.version ?? task.version}`,
         `assignment=${asg?.id ?? '-'} state=${asg?.state ?? '-'} fetched=${asg?.payload_fetched_at ?? 'none'} confirmed=${asg?.receipt_confirmed_at ?? 'none'}`,
@@ -1318,26 +1354,33 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   async function verifyCheckpointFromServer(task) {
     if (!task) return;
     const me = getMe();
-    await load(threadId, threadKind, { full: true, force: true });
-    if (me && (me.kind === 'owner' || task.assignee_id === me.id) && ['assigned', 'in_progress'].includes(task.status)) {
-      try {
-        const asg = await api(`/tasks/${encodeURIComponent(task.id)}/assignment`);
-        checkpointVerification.set(task.id, {
+    try {
+      await load(threadId, threadKind, { full: true, force: true });
+      const freshTask = (snapshot?.tasks || []).find(t => t.id === task.id) || task;
+      if (me && (me.kind === 'owner' || freshTask.assignee_id === me.id) && ['assigned', 'in_progress'].includes(freshTask.status)) {
+        const asg = await api(`/tasks/${encodeURIComponent(freshTask.id)}/assignment`);
+        const isHeld = Boolean(asg?.held);
+        checkpointVerification.set(freshTask.id, {
           checkedAt: new Date().toISOString(),
           ok: true,
-          held: Boolean(asg?.held),
-          summary: asg?.held
-            ? `서버 체크포인트 보류: ${asg.hold_reason || '확인 필요'}`
+          held: isHeld,
+          version: freshTask.version,
+          assignmentId: freshTask.active_assignment_id ?? asg?.assignment?.id ?? null,
+          summary: isHeld
+            ? `서버 체크포인트 보류: ${localizeHoldReason(asg.hold_reason)}`
             : `서버 배정·인계 대조 통과 (${(asg?.handoffs || []).length}건 확인)`
         });
-      } catch (err) {
-        checkpointVerification.set(task.id, {
-          checkedAt: new Date().toISOString(),
-          ok: false,
-          held: true,
-          summary: `서버 체크포인트 거부/보류: ${err?.message || '검증 실패'}`
-        });
       }
+    } catch (err) {
+      checkpointVerification.set(task.id, {
+        checkedAt: new Date().toISOString(),
+        ok: false,
+        held: true,
+        version: task.version,
+        assignmentId: task.active_assignment_id ?? null,
+        summary: `서버 체크포인트 거부/보류: ${err?.message || '검증 실패'}`
+      });
+    } finally {
       render();
     }
   }

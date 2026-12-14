@@ -1,7 +1,7 @@
 import type { Env, Principal } from './types';
 import { body, fail, str } from './security';
 import { Mutation, approvalCard, createTasks, decodeTask, directTaskThread, goalColumns, goalResult, optionalText, redactResponse, redactTaskSources, scope, taskJSON, taskResult, type TaskRow } from './tasks';
-import { computeParallelProgress, decodeAssignment, decodeHandoff, decodeSubmission, evaluateTaskHandoffsAccess, filterAccessibleUrls } from './workroom-domain';
+import { computeParallelProgress, decodeAssignment, decodeHandoff, decodeSubmission, evaluateTaskHandoffsAccess, filterAccessibleUrls, sanitizeEventEvidenceUrls } from './workroom-domain';
 import { effectiveAvailabilityState, type AvailabilityEntry } from './task-fallback';
 import type { Approval, ApprovalEffectLease, Goal, StaleAttemptAudit, Task, TaskAssignment, TaskEvent, TaskHandoff, TaskSubmission } from './types';
 import type { TaskWakeCounterRow, WakeRequestTaskRow } from './wake-requests';
@@ -152,7 +152,7 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
           env.DB.prepare(`SELECT * FROM approvals WHERE task_id IN (${inList}) ORDER BY created_at ASC, id ASC`).bind(...taskIds).all<Approval>(),
           env.DB.prepare(`SELECT * FROM approval_effect_leases WHERE task_id IN (${inList}) ORDER BY started_at ASC`).bind(...taskIds).all<ApprovalEffectLease>(),
           env.DB.prepare(`SELECT * FROM task_handoffs WHERE to_task_id IN (${inList}) ORDER BY created_at ASC`).bind(...taskIds).all<Omit<TaskHandoff, 'urls'> & { urls: string }>(),
-          env.DB.prepare(`SELECT t.*, w.state AS wake_state, w.reason AS wake_reason, w.dispatch_attempts AS wake_dispatch_attempts, w.last_http_status AS wake_last_http_status, w.deadline_at AS wake_deadline_at FROM wake_request_tasks t JOIN wake_requests w ON w.id=t.wake_request_id WHERE t.task_id IN (${inList}) ORDER BY t.created_at DESC`).bind(...taskIds).all<WakeRequestTaskRow & { wake_state: string; wake_reason: string | null; wake_dispatch_attempts: number; wake_last_http_status: number | null; wake_deadline_at: string }>(),
+          env.DB.prepare(`SELECT t.*, w.principal_id AS wake_principal_id, w.state AS wake_state, w.reason AS wake_reason, w.dispatch_attempts AS wake_dispatch_attempts, w.last_http_status AS wake_last_http_status, w.deadline_at AS wake_deadline_at FROM wake_request_tasks t JOIN wake_requests w ON w.id=t.wake_request_id WHERE t.task_id IN (${inList}) ORDER BY t.created_at DESC`).bind(...taskIds).all<WakeRequestTaskRow & { wake_principal_id: string; wake_state: string; wake_reason: string | null; wake_dispatch_attempts: number; wake_last_http_status: number | null; wake_deadline_at: string }>(),
           env.DB.prepare(`SELECT * FROM task_wake_counters WHERE task_id IN (${inList}) ORDER BY updated_at DESC`).bind(...taskIds).all<TaskWakeCounterRow>(),
           env.DB.prepare(`SELECT * FROM stale_attempt_audits WHERE room_id=? OR task_id IN (${inList}) ORDER BY last_seen_at DESC LIMIT 50`).bind(threadId, ...taskIds).all<StaleAttemptAudit>()
         ])
@@ -188,10 +188,15 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
       const evalHandoffs = await evaluateTaskHandoffsAccess(env, p, t, decodedAsg?.id ?? t.active_assignment_id ?? null, rawTaskHandoffs);
       const handoffs = evalHandoffs.handoffs;
       const wakeLinks = wakeLinkRes.results.filter(w => w.task_id === t.id);
+      const currentWakeLinks = wakeLinks.filter(w =>
+        w.wake_principal_id === t.assignee_id
+        && (!decodedAsg?.created_at || w.created_at >= decodedAsg.created_at)
+        && !(decodedAsg?.created_at && w.state === 'cancelled' && w.created_at <= decodedAsg.created_at)
+      );
       const counters = wakeCounterRes.results.filter(c => c.task_id === t.id);
       const availEntry = availByAgent.get(t.assignee_id) ?? null;
       const effAvail = effectiveAvailabilityState(availEntry, nowMs);
-      const latestWake = wakeLinks[0] ?? null;
+      const latestWake = currentWakeLinks[0] ?? null;
       const payloadFetchedUnconfirmed = Boolean(decodedAsg?.payload_fetched_at && !decodedAsg?.receipt_confirmed_at && t.status === 'assigned');
       const wakeClaimedUnconfirmed = Boolean(latestWake && latestWake.state === 'claimed' && !decodedAsg?.receipt_confirmed_at && t.status === 'assigned');
       const wakeUncertain = Boolean(latestWake && latestWake.state === 'waiting' && (latestWake.wake_reason === 'dispatch_uncertain' || latestWake.wake_state === 'manual_wake_needed'));
@@ -245,7 +250,7 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
       tasks,
       parallel_progress: computeParallelProgress(rawTasks),
       stale_audits: auditRes.results,
-      activity: activityRows.map(e => ({ ...e, data: JSON.parse(e.data || '{}') })),
+      activity: await Promise.all(activityRows.map(e => sanitizeEventEvidenceUrls(env, p, { ...e, data: JSON.parse(e.data || '{}') }))),
       activity_cursor: returnedCursor,
       latest_activity_seq: latestSeq,
       activity_has_more: activityHasMore,

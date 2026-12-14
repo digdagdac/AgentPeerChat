@@ -6,7 +6,7 @@ import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTaskWakeStatements, claimTaskWakeStatements, wakeForAssignment } from './wake-requests';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
-import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, evaluateTaskHandoffsAccess, filterAccessibleUrls, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit } from './workroom-domain';
+import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, evaluateTaskHandoffsAccess, filterAccessibleUrls, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit, sanitizeEventEvidenceUrls } from './workroom-domain';
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 const now = () => new Date().toISOString();
@@ -871,7 +871,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
         env.DB.prepare('SELECT * FROM approvals WHERE task_id=? ORDER BY created_at,id').bind(task.id).all<Approval>(),
         readTaskRecoveryDetails(env, task, p)
       ]);
-      const events = eventsRes.results.map(decodeEvent);
+      const events = await Promise.all(eventsRes.results.map(r => sanitizeEventEvidenceUrls(env, p, decodeEvent(r))));
       const approvals = approvalsRes.results.map(a => approvalCard(a));
       const [visible] = await redactTaskSources(env, p, [task]);
       const filteredTaskUrls = await filterAccessibleUrls(env, p, visible.result_urls);
@@ -901,7 +901,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
         env.DB.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status='pending' AND task_id IN (SELECT id FROM tasks WHERE goal_id=?)").bind(goal.id).first<{ n: number }>()
       ]);
       const tasks = tasksRes.results.map(decodeTask);
-      const lastEventsByTask = new Map(eventsRes.results.map(r => { const e = decodeEvent(r); return [e.task_id!, e] as const; }));
+      const lastEventsByTask = new Map(await Promise.all(eventsRes.results.map(async r => { const e = await sanitizeEventEvidenceUrls(env, p, decodeEvent(r)); return [e.task_id!, e] as const; })));
       const principalNames = new Map(principalsRes.results.map(pr => [pr.id, pr.name]));
       const availByAgent = new Map(availRes.results.map(a => [a.principal_id, a]));
       const unavailable: { id: string; name: string; state: AvailabilityState; until: string | null }[] = [];

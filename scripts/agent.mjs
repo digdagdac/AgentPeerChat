@@ -240,7 +240,17 @@ async function taskCommand() {
   const path = `/tasks/${encodeURIComponent(id)}`;
   const reviewerReadOnly = process.env.AGENTPEERCHAT_REVIEWER_READONLY === '1';
   let pinnedReviewTarget = null;
-  if (process.env.AGENTPEERCHAT_REVIEW_TARGET) {
+  if (process.env.AGENTPEERCHAT_REVIEW_TARGET_FILE) {
+    let rawTarget;
+    try {
+      rawTarget = JSON.parse(await readFile(process.env.AGENTPEERCHAT_REVIEW_TARGET_FILE, 'utf8'));
+    } catch {
+      const err = new Error('Reviewer pinned target state could not be read.');
+      err.code = 'REVIEWER_TARGET_UNREADABLE';
+      throw err;
+    }
+    pinnedReviewTarget = rawTarget && typeof rawTarget === 'object' && Object.hasOwn(rawTarget, 'review_target') ? rawTarget.review_target : rawTarget;
+  } else if (process.env.AGENTPEERCHAT_REVIEW_TARGET) {
     try { pinnedReviewTarget = JSON.parse(process.env.AGENTPEERCHAT_REVIEW_TARGET); } catch { pinnedReviewTarget = null; }
   }
   if (reviewerReadOnly && !['list', 'show', 'assignment', 'review'].includes(action)) {

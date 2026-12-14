@@ -1,4 +1,4 @@
-import type { ApprovalEffectLease, Env, Principal, StaleAttemptAudit, Task, TaskAssignment, TaskHandoff, TaskSubmission } from './types';
+import type { ApprovalEffectLease, Env, Principal, StaleAttemptAudit, Task, TaskAssignment, TaskEvent, TaskHandoff, TaskSubmission } from './types';
 import { hash, id } from './security';
 
 const canonicalValue = (value: unknown): string => JSON.stringify(
@@ -205,6 +205,30 @@ export async function filterAccessibleUrls(env: Env, p: Principal, urls: string[
     }
   }
   return { urls: visible, hiddenCount, firstReason };
+}
+
+export async function sanitizeEventEvidenceUrls(env: Env, p: Principal, event: TaskEvent): Promise<TaskEvent> {
+  const data = event?.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return event;
+  let nextData: Record<string, unknown> | null = null;
+  let totalHidden = 0;
+  let firstReason: EvidenceAccessReason | null = null;
+  for (const field of ['urls', 'result_urls'] as const) {
+    const raw = data[field];
+    if (!Array.isArray(raw) || raw.length === 0) continue;
+    const strs = raw.filter((u): u is string => typeof u === 'string');
+    const filtered = await filterAccessibleUrls(env, p, strs);
+    if (filtered.hiddenCount > 0 || strs.length !== raw.length) {
+      nextData ??= { ...data };
+      nextData[field] = filtered.urls;
+      totalHidden += filtered.hiddenCount + (raw.length - strs.length);
+      if (!firstReason) firstReason = filtered.firstReason ?? 'evidence_access_unknown';
+    }
+  }
+  if (!nextData) return event;
+  nextData.evidence_hidden_count = totalHidden;
+  if (firstReason) nextData.evidence_hold_reason = firstReason;
+  return { ...event, data: nextData };
 }
 
 export async function evaluateTaskHandoffsAccess(
