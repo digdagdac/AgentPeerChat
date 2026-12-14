@@ -13,6 +13,7 @@ export interface Message {
   mentions?: string[];
 }
 export interface NewMessage {
+  image?: { mime_type: string; base64: string };
   id: string; thread_id: string; sender_id: string; type: Message['type'];
   content: unknown; idempotency_key: string; request_hash: string;
   reply_to?: string;

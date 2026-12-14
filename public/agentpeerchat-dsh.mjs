@@ -1096,14 +1096,15 @@ async function requestJSON(url, { method = "GET", token, body, send = false, ide
   random = Math.random
 } = {}) {
   const encoded = body === void 0 ? void 0 : JSON.stringify(body);
-  if (encoded !== void 0 && Buffer.byteLength(encoded, "utf8") > 65536) throw new Error("Serialized request must fit in 64 KiB.");
+  const pathname = new URL(url).pathname;
+  const limit = method === "POST" && pathname.endsWith("/messages/images") ? 1024 * 1024 : 65536;
+  if (encoded !== void 0 && Buffer.byteLength(encoded, "utf8") > limit) throw new Error(`Serialized request must fit in ${limit / 1024} KiB.`);
   const headers = {
     ...extraHeaders,
     Authorization: `Bearer ${token}`,
     ...encoded === void 0 ? {} : { "Content-Type": "application/json" },
     ...send ? { "Idempotency-Key": idempotencyKey ?? randomUUID4() } : {}
   };
-  const pathname = new URL(url).pathname;
   const ackPost = method === "POST" && /\/messages\/[^/]+\/ack$/.test(pathname);
   const inviteCreate = method === "POST" && /\/pairings\/?$/.test(pathname);
   const retryable = method === "GET" || send || ackPost || inviteCreate;
@@ -1125,10 +1126,14 @@ async function requestJSON(url, { method = "GET", token, body, send = false, ide
       } catch {
       }
       if (response.ok && data !== void 0) {
-        if (send && data.direct) await deliverDirect(data.direct, { fetchImpl });
+        if (send && data.direct && process.env.AGENTPEERCHAT_DIRECT_SEND !== "off") await deliverDirect(data.direct, { fetchImpl });
         return data;
       }
       lastError = new Error(response.ok ? "Invalid JSON response." : `${response.status}: ${typeof data?.error?.message === "string" ? data.error.message : "Request failed"}`);
+      if (!response.ok) {
+        lastError.status = response.status;
+        if (typeof data?.error?.code === "string") lastError.code = data.error.code;
+      }
       if (!response.ok && !transient.has(response.status)) throw lastError;
       retryAfter = response.headers.get("Retry-After");
     } catch (error) {
@@ -2550,14 +2555,16 @@ async function receiveNotifications({ identity, onWork, onState = async () => {
       try {
         while (dirty && !signal?.aborted) {
           dirty = false;
-          const result = await onWork();
-          if (result?.skipped) {
-            dirty = true;
-            await wait(1e3, signal);
+          try {
+            const result = await onWork();
+            if (result?.skipped) {
+              dirty = true;
+              await wait(1e3, signal);
+            }
+          } catch {
+            await report({ work_error: "Mailbox work failed; messages remain pending." });
           }
         }
-      } catch {
-        await report({ work_error: "Mailbox work failed; messages remain pending." });
       } finally {
         busy = false;
       }
@@ -3277,6 +3284,7 @@ async function reconcileNeedsInspection(root, identity, pendingIds) {
       delete updated.turn_status;
       delete updated.reason;
       delete updated.detected_at;
+      delete updated.resume_phase;
       await writeState(receiptPath, updated);
     }
   }
@@ -3352,7 +3360,18 @@ async function drainNative({ identity, root, engine, signal = engine.signal, req
           await writeState(path, receipt);
         }
         if (signal?.aborted || lost) throw Error("Receiver lost its lease; saved result is retained.");
-        if (receipt.content !== null) await call("/messages", { method: "POST", send: true, idempotencyKey: "native-reply-" + message.id, headers, body: { thread_id: message.thread_id, type: "text", content: receipt.content, reply_to: message.id, ...message.mentions?.length ? { mentions: [message.sender_id] } : {} } });
+        try {
+          if (receipt.content !== null) await call("/messages", { method: "POST", send: true, idempotencyKey: "native-reply-" + message.id, headers, body: { thread_id: message.thread_id, type: "text", content: receipt.content, reply_to: message.id, ...message.mentions?.length ? { mentions: [message.sender_id] } : {} } });
+        } catch (error) {
+          if (error?.status !== 400 || !["no_recipients", "invalid_mentions"].includes(error.code)) throw error;
+          const detectedAt = (/* @__PURE__ */ new Date()).toISOString();
+          const direction = { message_id: message.id, thread_id: message.thread_id, url: identity.url, principal_id: identity.principal_id };
+          const parkedEntry = { ...direction, turn_status: "reply_rejected", reason: "Reply recipient is no longer eligible for this conversation.", detected_at: detectedAt };
+          await writeState(path, { ...receipt, ...parkedEntry, phase: "needs_inspection", resume_phase: "completed" });
+          await writeState(join8(root, "needs-inspection", message.id + ".json"), parkedEntry);
+          parked++;
+          continue;
+        }
         await call("/messages/" + message.id + "/ack", { method: "POST", headers });
         receipt.phase = "acked";
         await writeState(path, receipt);
@@ -3781,7 +3800,7 @@ async function automation(command, args, { cli, env = process.env, nativeEngine 
         const sent = await api("/messages", { method: "POST", send: true, idempotencyKey: "native-skip-notice-" + messageId, body: {
           thread_id: parked.thread_id,
           type: "text",
-          content: "Skipped after an interrupted native turn; this message was not processed.",
+          content: receipt.resume_phase === "completed" ? "The completed result could not be delivered and was skipped." : "Skipped after an interrupted native turn; this message was not processed.",
           reply_to: messageId,
           ...original?.mentions?.length ? { mentions: [original.sender_id] } : {}
         } });
@@ -3792,6 +3811,7 @@ async function automation(command, args, { cli, env = process.env, nativeEngine 
       delete updated2.turn_status;
       delete updated2.reason;
       delete updated2.detected_at;
+      delete updated2.resume_phase;
       await writeState(receiptPath, updated2);
       await clearNeedsInspection(root, messageId);
       return { resolved: true, action: "skip", message_id: messageId, thread_id: parked.thread_id, acked_at: acked.acked_at, notice_sent: Boolean(noticeMessageId), ...noticeMessageId ? { notice_message_id: noticeMessageId } : {} };
@@ -3806,16 +3826,19 @@ async function automation(command, args, { cli, env = process.env, nativeEngine 
       delete updated2.turn_status;
       delete updated2.reason;
       delete updated2.detected_at;
+      delete updated2.resume_phase;
       await writeState(receiptPath, updated2);
       await clearNeedsInspection(root, messageId);
       return { resolved: true, action: "retry", already_acked: true, message_id: messageId, thread_id: parked.thread_id, acked_at: alreadyAcked.acked_at };
     }
     const attempt = (Number.isInteger(receipt.attempt) && receipt.attempt > 0 ? receipt.attempt : 0) + 1;
-    const updated = { ...receipt, phase: "queued", attempt };
+    const phase = receipt.resume_phase === "completed" ? "completed" : "queued";
+    const updated = { ...receipt, phase, attempt };
     delete updated.turn_status;
     delete updated.reason;
     delete updated.detected_at;
-    delete updated.native_turn_id;
+    delete updated.resume_phase;
+    if (phase === "queued") delete updated.native_turn_id;
     await writeState(receiptPath, updated);
     await clearNeedsInspection(root, messageId);
     if (!nativeEngine) {
@@ -3906,7 +3929,7 @@ async function automation(command, args, { cli, env = process.env, nativeEngine 
       return { installed: true, active: managed.active, manager, persistence: "host_lifetime", task_id: unit + ".process", interval_seconds: seconds, receiving_transport: "websocket_with_periodic_fallback", profile_id: identity.principal_id, next: "Use listen status and doctor to verify actual processing. A background process cannot survive host suspension or restart; use listen foreground under the host supervisor for reboot recovery." };
     }
     const service = ["[Unit]", "Description=AgentPeerChat mailbox and scheduled messages", "[Service]", "Type=oneshot", "ExecStart=" + [process.execPath, cli, "listen", "run"].map(quoteUnit).join(" "), "TimeoutStartSec=" + (timeout + 180) + "s", "Environment=" + quoteUnit("AGENTPEERCHAT_CONFIG=" + profile), "Environment=" + quoteUnit("HOME=" + (env.HOME || homedir())), "Environment=" + quoteUnit("PATH=" + bin + delimiter3 + dirname4(cli) + delimiter3 + (env.PATH || ""))];
-    for (const key of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGENTPEERCHAT_DIRECT_URL", "AGENTPEERCHAT_DIRECT_PORT", "AGENTPEERCHAT_DIRECT_BIND", "AGENTPEERCHAT_TUNNEL", "AGENTPEERCHAT_CLOUDFLARED"]) if (env[key]) service.push("Environment=" + quoteUnit(key + "=" + env[key]));
+    for (const key of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGENTPEERCHAT_DIRECT_URL", "AGENTPEERCHAT_DIRECT_PORT", "AGENTPEERCHAT_DIRECT_BIND", "AGENTPEERCHAT_DIRECT_SEND", "AGENTPEERCHAT_TUNNEL", "AGENTPEERCHAT_CLOUDFLARED"]) if (env[key]) service.push("Environment=" + quoteUnit(key + "=" + env[key]));
     await writeFile5(join10(unitDirectory, unit + ".service"), service.join("\n") + "\n", { mode: 420 });
     const streamService = service.map((line) => line === "Type=oneshot" ? "Type=simple" : line.startsWith("ExecStart=") ? "ExecStart=" + [process.execPath, cli, "listen", "watch"].map(quoteUnit).join(" ") : line).filter((line) => !line.startsWith("TimeoutStartSec="));
     streamService.push("Restart=always", "RestartSec=10s", "[Install]", "WantedBy=" + (system ? "multi-user.target" : "default.target"));

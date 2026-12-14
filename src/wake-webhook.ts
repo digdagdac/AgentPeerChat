@@ -4,11 +4,12 @@ import { hash } from './security';
 // Grok Bot Routines use Bearer authentication and HTTP 200 (not Grok.com's
 // HMAC protocol). Browser registration has a narrower provider allowlist than
 // the legacy operator-owned binding.
-type Target = { provider: 'grokbot'; url: string; token: string };
+type Provider = 'grokbot' | 'generic';
+type Target = { provider: Provider; url: string; token: string };
 interface PrivateConfig { principal_id: string; target: Target | null }
 type State = 'ready' | 'queued' | 'sending' | 'retrying' | 'accepted' | 'idle' | 'failed' | 'invalid' | 'unsupported' | 'disabled' | 'unknown';
 export interface WakeWebhookStatus {
-  provider: 'grokbot'; state: State; attempts: number;
+  provider: Provider; state: State; attempts: number;
   last_attempt_at: string | null; last_accepted_at: string | null;
   next_attempt_at: string | null; last_http_status: number | null;
 }
@@ -22,7 +23,7 @@ const configKey = 'wake-webhook-private-config';
 const maxAttempts = 5;
 const delay = (attempt: number) => 30000 * 2 ** Math.max(0, attempt - 1);
 const queued = (state: State) => ['queued', 'sending', 'retrying'].includes(state);
-const empty = (state: State): WakeWebhookStatus => ({ provider: 'grokbot', state, attempts: 0,
+const empty = (state: State, provider: Provider = 'grokbot'): WakeWebhookStatus => ({ provider, state, attempts: 0,
   last_attempt_at: null, last_accepted_at: null, next_attempt_at: null, last_http_status: null });
 
 // A saved URL can cause server-side requests. Accept only the native provider's
@@ -48,22 +49,24 @@ export function webhookTarget(env: Env, principal: string): Target | null {
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error();
     if (!Object.hasOwn(config, principal)) return null;
     const target = config[principal];
-    if (!target || target.provider !== 'grokbot' || typeof target.url !== 'string' || target.url.length > 2048
+    if (!target || !['grokbot', 'generic'].includes(target.provider) || typeof target.url !== 'string' || target.url.length > 2048
       || typeof target.token !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(target.token)) throw Error();
     const url = new URL(target.url), host = url.hostname.toLowerCase().replace(/\.$/, '');
     // Configuration is trusted operator input. Restrict obvious local targets as
     // defense in depth, and never follow redirects with the routine's credential.
     if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.port
+      || (target.provider === 'generic' && url.search)
       || !host.includes('.') || /[\[\]:]/.test(host) || /^[\d.]+$/.test(host)
       || /(^|\.)(localhost|local|internal|lan)$/.test(host)) throw Error();
-    return { provider: 'grokbot', url: url.href, token: target.token };
+    return { provider: target.provider, url: url.href, token: target.token };
   } catch { throw Error('Invalid wake webhook configuration.'); }
 }
 
 export function webhookAvailability(env: Env, principal: string, active = true): WakeWebhookStatus | null {
   try {
-    if (!webhookTarget(env, principal)) return null;
-    return empty(!active ? 'disabled' : env.NOTIFICATIONS ? 'unknown' : 'unsupported');
+    const target = webhookTarget(env, principal);
+    if (!target) return null;
+    return empty(!active ? 'disabled' : env.NOTIFICATIONS ? 'unknown' : 'unsupported', target.provider);
   } catch { return empty('invalid'); }
 }
 
@@ -116,9 +119,9 @@ export class WakeWebhook {
     let target: Target | null;
     try { target = await this.target(principal); } catch { return empty('invalid'); }
     if (!target) return null;
-    if (!this.env.NOTIFICATIONS) return empty('unsupported');
+    if (!this.env.NOTIFICATIONS) return empty('unsupported', target.provider);
     const record = await this.storage.get<RecordState>(key);
-    if (!record || record.principal_id !== principal || record.fingerprint !== await hash(JSON.stringify(target))) return empty('ready');
+    if (!record || record.principal_id !== principal || record.fingerprint !== await hash(JSON.stringify(target))) return empty('ready', target.provider);
     return publicStatus(record);
   }
   async enqueue(principal: string, force = false): Promise<boolean> {
@@ -130,7 +133,7 @@ export class WakeWebhook {
       const fingerprint = await hash(JSON.stringify(target));
       let record = await this.storage.get<RecordState>(key);
       if (!record || record.fingerprint !== fingerprint || record.principal_id !== principal) {
-        record = { ...empty('ready'), principal_id: principal, fingerprint, accepted_seq: 0,
+        record = { ...empty('ready', target.provider), principal_id: principal, fingerprint, accepted_seq: 0,
           target_seq: 0, next_attempt_at: null, attempt_id: null };
       }
       if (queued(record.state)) {
@@ -155,7 +158,10 @@ export class WakeWebhook {
       catch { record.state = 'invalid'; await this.finish(record); return null; }
       if (!target) { record.state = 'disabled'; await this.finish(record); return null; }
       const fingerprint = await hash(JSON.stringify(target));
-      if (record.fingerprint !== fingerprint) { record.fingerprint = fingerprint; record.attempts = 0; record.accepted_seq = 0; }
+      if (record.fingerprint !== fingerprint) {
+        // A replaced endpoint must not inherit the previous receiver's status.
+        Object.assign(record, empty('queued', target.provider), { fingerprint, accepted_seq: 0, attempt_id: null });
+      }
       const pending = await this.pending(record.principal_id);
       if (!pending?.active || pending.seq === null) {
         record.state = pending?.active ? 'idle' : 'disabled'; await this.finish(record); return null;
@@ -194,7 +200,7 @@ export class WakeWebhook {
       const record = await this.storage.get<RecordState>(key);
       if (!record || record.attempt_id !== attempt.record.attempt_id) return;
       record.last_http_status = status; record.attempt_id = null;
-      if (status === 200) {
+      if (status === 200 || (attempt.target.provider === 'generic' && status !== null && status >= 200 && status < 300)) {
         record.accepted_seq = Math.max(record.accepted_seq, attempt.record.target_seq);
         record.last_accepted_at = new Date(this.clock()).toISOString();
         if (record.target_seq > attempt.record.target_seq) {

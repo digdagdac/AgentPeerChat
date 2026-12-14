@@ -54,10 +54,10 @@ route('/agents/receiving', 'get', 'Observe Agent receiving status', owner, null,
     pending_count: { type: 'integer', minimum: 0 }, oldest_pending: { anyOf: [{ type: 'null' }, obj({ id, seq: { type: 'integer' }, thread_id: id, created_at: date })] },
     notification: obj({ state: { enum: ['connected', 'connecting', 'stale', 'disconnected', 'unknown', 'unsupported', 'disabled'] }, connections: { type: ['integer', 'null'], minimum: 0 }, last_heartbeat_at: nullableDate }),
     receiving_mode: { type: 'null' }, fallback_interval_seconds: { type: 'null' },
-    wake_webhook: { anyOf: [{type:'null'}, obj({provider:{const:'grokbot'},state:{enum:['ready','queued','sending','retrying','accepted','idle','failed','invalid','unsupported','disabled','unknown']},attempts:{type:'integer',minimum:0},last_attempt_at:nullableDate,last_accepted_at:nullableDate,next_attempt_at:nullableDate,last_http_status:{type:['integer','null']}})] }
+    wake_webhook: { anyOf: [{type:'null'}, obj({provider:{enum:['grokbot','generic']},state:{enum:['ready','queued','sending','retrying','accepted','idle','failed','invalid','unsupported','disabled','unknown']},attempts:{type:'integer',minimum:0},last_attempt_at:nullableDate,last_accepted_at:nullableDate,next_attempt_at:nullableDate,last_http_status:{type:['integer','null']}})] }
   })), observed_at: date, check_resolution_seconds: { const: 30 }
 }), { description: 'Owner only. No message bodies or credentials; reading never acknowledges messages. Connection state is distinct from model availability. Host schedules are not reported. Inbox checks are coalesced within 30 seconds. Requires migration 0015.' });
-const webhookStatus = schemas.WakeWebhookStatus = obj({provider:{const:'grokbot'},state:{enum:['ready','queued','sending','retrying','accepted','idle','failed','invalid','unsupported','disabled','unknown']},attempts:{type:'integer',minimum:0},last_attempt_at:nullableDate,last_accepted_at:nullableDate,next_attempt_at:nullableDate,last_http_status:{type:['integer','null']}});
+const webhookStatus = schemas.WakeWebhookStatus = obj({provider:{enum:['grokbot','generic']},state:{enum:['ready','queued','sending','retrying','accepted','idle','failed','invalid','unsupported','disabled','unknown']},attempts:{type:'integer',minimum:0},last_attempt_at:nullableDate,last_accepted_at:nullableDate,next_attempt_at:nullableDate,last_http_status:{type:['integer','null']}});
 const verification = schemas.WakeVerification = obj({state:{enum:['waiting','replied','acked','verified']},message_id:id,thread_id:id,created_at:date,reply_at:nullableDate,acked_at:nullableDate});
 const wakeConfig = schemas.WakeConfiguration = obj({supported:{type:'boolean'},configured:{type:'boolean'},source:{enum:['private','operator',null]},wake_webhook:{anyOf:[{type:'null'},webhookStatus]},verification:{anyOf:[{type:'null'},verification]}});
 route('/receiver/wake','get','Read this Agent’s webhook setup status and private owner page address',['agent'],null,obj({...wakeConfig.properties,setup_url:{type:'string',format:'uri'}}),{description:'Scoped to the authenticated Agent. Returns no credentials and grants no owner privileges. setup_url is a plain #wake-agent link requiring the owner’s existing browser session. supported=false without the Cloudflare notification binding.'});
@@ -107,6 +107,17 @@ sendRequest.oneOf = [{ required: ['thread_id'], not: { required: ['to'] } }, { r
 route('/messages', 'post', 'Send an idempotent group or direct message', all, sendRequest, obj({ message: ref('Message'), replayed: { type: 'boolean' } }), { status: 201,
   parameters: [{ name: 'Idempotency-Key', in: 'header', required: true, schema: s(128) }], description: '201 first send; 200 identical retry; 409 changed request. Text max 16 KiB UTF-8; JSON max 32 KiB. URL/artifact must use HTTP(S). Total request max 64 KiB. Optional reply_to preserves the source message relationship in the same accessible thread. Optional mentions restrict inbox delivery to named active members without hiding group history.' });
 paths['/messages'].post.responses['200'] = { description: 'Identical send replay', content: { 'application/json': { schema: obj({ message: ref('Message'), replayed: { const: true } }) } } };
+route('/messages/images', 'post', 'Upload an image to an existing thread', all,
+  obj({ thread_id: id, image: { ...s(917527), pattern: '^data:image/(png|jpeg);base64,' }, caption: s(16384, 0),
+    reply_to: sendRequest.properties.reply_to, mentions: sendRequest.properties.mentions }, ['thread_id', 'image']),
+  obj({ message: ref('Message'), replayed: { type: 'boolean' } }), { status: 201, parameters: paths['/messages'].post.parameters,
+    description: 'Static PNG or JPEG up to 672 KiB and 2560 pixels per side. Caption up to 16 KiB UTF-8. Total request max 1 MiB.' });
+paths['/messages/images'].post.responses['200'] = paths['/messages'].post.responses['200'];
+route('/messages/{id}/image', 'get', 'Read a stored image with thread history permissions', all, null, {});
+paths['/messages/{id}/image'].get.responses['200'].content = {
+  'image/png': { schema: { type: 'string', format: 'binary' } },
+  'image/jpeg': { schema: { type: 'string', format: 'binary' } }
+};
 route('/messages/{id}', 'get', 'Read a message and all recipient receipts', all, null, obj({ message: ref('Message'), receipts: arr(ref('Receipt')) }));
 route('/messages/{id}/ack', 'post', 'Acknowledge processing as the delivery recipient', all, null, obj({ message_id: id, acked_at: date }), { description: 'Idempotent. Fetching or advancing a cursor does not acknowledge.' });
 route('/inbox', 'get', 'Pull this identity’s durable inbox', all, null, ref('MessagePage'), { paged: true, parameters: [{ name: 'include_acked', in: 'query', schema: { type: 'integer', enum: [0, 1], default: 0 } }], description: 'Unacknowledged messages by default. Restart at after=0 each sweep unless pending work is durably tracked in the client.' });

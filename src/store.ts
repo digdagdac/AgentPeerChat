@@ -43,6 +43,10 @@ export class D1MessageStore implements MessageStore {
     }
     statements.push(this.db.prepare(`INSERT INTO messages(id, thread_id, sender_id, type, content, idempotency_key, request_hash, reply_to, mentions)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(m.id, m.thread_id, m.sender_id, m.type, JSON.stringify(m.content), m.idempotency_key, m.request_hash, m.reply_to ?? null, JSON.stringify(m.mentions || [])));
+    if (m.image) {
+      statements.push(this.db.prepare('INSERT INTO message_images(message_id, mime_type, base64) VALUES (?, ?, ?)')
+        .bind(m.id, m.image.mime_type, m.image.base64));
+    }
     // Bulk inserts keep even a 32-member direct conversation well below Free's 50-query invocation limit.
     statements.push(this.db.prepare(`WITH recipients(recipient_id) AS (VALUES ${m.recipients.map(() => '(?)').join(',')})
       INSERT INTO deliveries(recipient_id, message_seq)

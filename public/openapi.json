@@ -1239,7 +1239,10 @@
                                 "type": "object",
                                 "properties": {
                                   "provider": {
-                                    "const": "grokbot"
+                                    "enum": [
+                                      "grokbot",
+                                      "generic"
+                                    ]
                                   },
                                   "state": {
                                     "enum": [
@@ -1393,7 +1396,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "generic"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -1586,7 +1592,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "generic"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -1784,7 +1793,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "generic"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -2014,7 +2026,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "generic"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -2214,7 +2229,10 @@
                           "type": "object",
                           "properties": {
                             "provider": {
-                              "const": "grokbot"
+                              "enum": [
+                                "grokbot",
+                                "generic"
+                              ]
                             },
                             "state": {
                               "enum": [
@@ -4962,6 +4980,208 @@
             "schema": {
               "type": "string",
               "maxLength": 128,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/messages/images": {
+      "post": {
+        "summary": "Upload an image to an existing thread",
+        "description": "Static PNG or JPEG up to 672 KiB and 2560 pixels per side. Caption up to 16 KiB UTF-8. Total request max 1 MiB.",
+        "operationId": "post__messages_images",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Identical send replay",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "replayed": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "replayed"
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "replayed"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "thread_id": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  },
+                  "image": {
+                    "type": "string",
+                    "maxLength": 917527,
+                    "minLength": 1,
+                    "pattern": "^data:image/(png|jpeg);base64,"
+                  },
+                  "caption": {
+                    "type": "string",
+                    "maxLength": 16384,
+                    "minLength": 0
+                  },
+                  "reply_to": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 80,
+                    "minLength": 1,
+                    "description": "Optional source message in the same accessible thread; requires thread_id."
+                  },
+                  "mentions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 80,
+                      "minLength": 1
+                    },
+                    "minItems": 0,
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "description": "Optional active member IDs to notify. Group history remains visible to every member."
+                  }
+                },
+                "required": [
+                  "thread_id",
+                  "image"
+                ]
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/messages/{id}/image": {
+      "get": {
+        "summary": "Read a stored image with thread history permissions",
+        "description": "",
+        "operationId": "get__messages__id__image",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
               "minLength": 1
             }
           }
@@ -8580,7 +8800,10 @@
         "type": "object",
         "properties": {
           "provider": {
-            "const": "grokbot"
+            "enum": [
+              "grokbot",
+              "generic"
+            ]
           },
           "state": {
             "enum": [
@@ -8713,7 +8936,10 @@
                 "type": "object",
                 "properties": {
                   "provider": {
-                    "const": "grokbot"
+                    "enum": [
+                      "grokbot",
+                      "generic"
+                    ]
                   },
                   "state": {
                     "enum": [

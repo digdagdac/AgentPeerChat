@@ -135,24 +135,37 @@ async function lastTaskSubmitters(env: Env, taskId: string): Promise<string[]> {
   return list;
 }
 
+function enqueueTaskNotifications(env: Env, marker: string, origin: string, groupMarker = marker) {
+  return env.DB.prepare(`INSERT INTO task_notification_outbox(event_seq,mutation,origin)
+    SELECT seq,?,? FROM task_events WHERE json_extract(data,'$.mutation')=? AND (
+      kind IN ('assigned','submitted','changes_requested','approved','rejected','failed','cancelled',
+        'goal_created','goal_planned','goal_done','blocked','done','stalled')
+      OR (kind IN ('reviewer_changed','resumed') AND json_extract(data,'$.notify_review')=1)
+      OR (kind IN ('availability_changed','progress') AND json_extract(data,'$.push')=1)
+    )`).bind(groupMarker, origin, marker);
+}
+
 class Mutation {
   statements: D1PreparedStatement[] = [];
   readonly marker = id('mut');
   readonly timestamp = now();
   replayed = false;
   private constructor(readonly env: Env, readonly p: Principal, readonly key: string, readonly requestHash: string) {}
-  static async begin(request: Request, env: Env, p: Principal, b: Record<string, unknown>) {
+  static async begin(request: Request, env: Env, p: Principal, b: Record<string, unknown>, ctx?: ExecutionContext) {
     const rawKey = request.headers.get('Idempotency-Key');
     const key = rawKey === null ? id('auto') : str(rawKey, 'Idempotency-Key', 128);
     const m = new Mutation(env, p, key, await hash(`${request.method} ${new URL(request.url).pathname}\n${canonical(b)}`));
-    return { mutation: m, replay: await m.replay() };
+    return { mutation: m, replay: await m.replay(ctx) };
   }
-  async replay() {
+  async replay(ctx?: ExecutionContext) {
     const row = await this.env.DB.prepare('SELECT request_hash,response FROM task_mutations WHERE actor_id=? AND idempotency_key=?').bind(this.p.id, this.key).first<{ request_hash: string; response: string }>();
     if (!row) return null;
     if (row.request_hash !== this.requestHash) fail(409, 'idempotency_conflict', 'This key was used for a different request.');
     this.replayed = true;
-    return json(JSON.parse(row.response).payload);
+    const saved = JSON.parse(row.response) as { payload: unknown; notification_marker?: string };
+    if (saved.notification_marker)
+      await drainTaskNotifications(this.env, ctx, { marker: saved.notification_marker, replay: true });
+    return json(saved.payload);
   }
   add(sql: string, ...values: (string | number | null)[]) { this.statements.push(this.env.DB.prepare(sql).bind(...values)); }
   guard(condition: string, ...values: (string | number | null)[]) {
@@ -179,12 +192,13 @@ class Mutation {
     this.add(`UPDATE goals AS g SET status='done',updated_at=? WHERE ${complete}`, this.timestamp);
   }
   async commit(resultSQL: string, status: number, origin: string, ctx?: ExecutionContext) {
-    this.add(`INSERT INTO task_mutations(actor_id,idempotency_key,request_hash,response,created_at) SELECT ?,?,?,json_object('payload',json(${resultSQL}),'origin',?),?`, this.p.id, this.key, this.requestHash, origin, this.timestamp);
+    this.statements.push(enqueueTaskNotifications(this.env, this.marker, origin));
+    this.add(`INSERT INTO task_mutations(actor_id,idempotency_key,request_hash,response,created_at) SELECT ?,?,?,json_object('payload',json(${resultSQL}),'origin',?,'notification_marker',?),?`, this.p.id, this.key, this.requestHash, origin, this.marker, this.timestamp);
     this.add('SELECT response FROM task_mutations WHERE actor_id=? AND idempotency_key=?', this.p.id, this.key);
     let results: D1Result[];
     try { results = await this.env.DB.batch(this.statements); }
     catch (error) {
-      const replay = await this.replay();
+      const replay = await this.replay(ctx);
       if (replay) return replay;
       const message = error instanceof Error ? error.message : '';
       if (message.includes('task_daily_cap')) fail(429, 'daily_cap', 'Daily task start limit reached.');
@@ -193,9 +207,9 @@ class Mutation {
       throw error;
     }
     const response = JSON.parse((results.at(-1)!.results[0] as { response: string }).response).payload;
-    // Mail and push are hints after durable state. A delivery failure cannot undo a committed command.
-    try { await notifyMutation(this.env, ctx, origin, this.marker); }
-    catch { console.warn(JSON.stringify({ code: 'task_notification_deferred' })); }
+    // Don't roll back an already committed state change on a notification failure.
+    // Immediate delivery preserves fast wakeups; durable rows recover independently.
+    await drainTaskNotifications(this.env, ctx, { marker: this.marker });
     return json(response, status);
   }
 }
@@ -382,6 +396,12 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
     case 'resume':
       ownerOnly(m.p); requireState(task, 'paused');
       task.status = task.prev_status!; task.prev_status = null;
+      if (task.status === 'in_review') {
+        if (!task.reviewer_id) fail(409, 'reviewer_required', 'Assign a reviewer before resuming this review.');
+        const changedWhilePaused = await m.env.DB.prepare(`SELECT 1 FROM task_events WHERE task_id=? AND kind='reviewer_changed'
+          AND seq>(SELECT MAX(seq) FROM task_events WHERE task_id=? AND kind='paused') LIMIT 1`).bind(task.id, task.id).first();
+        if (changedWhilePaused) data = { notify_review: true, to: task.reviewer_id };
+      }
       if (['waiting', 'assigned'].includes(task.status)) { task.status = 'waiting'; recheckDependencies = true; }
       event = 'resumed'; break;
     case 'reassign': {
@@ -422,7 +442,9 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       if (b.reviewer_id === undefined) fail(400, 'invalid_field', 'reviewer_id must be a principal ID or null.');
       const newReviewer = b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
       if (newReviewer && newReviewer === task.assignee_id) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
-      if (newReviewer && task.status === 'in_review') {
+      const reviewPending = task.status === 'in_review' || task.status === 'paused' && task.prev_status === 'in_review';
+      if (reviewPending && !newReviewer) fail(409, 'reviewer_required', 'Replace the reviewer instead of clearing an unresolved review.');
+      if (reviewPending && newReviewer) {
         const submitters = await lastTaskSubmitters(m.env, task.id);
         if (submitters.includes(newReviewer)) fail(400, 'reviewer_conflict', 'Reviewer cannot be the submitter of the current submission.');
       }
@@ -576,7 +598,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   }
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) fail(405, 'method_not_allowed', 'Unsupported method.');
   const b = request.body ? await body(request) : {};
-  const { mutation: m, replay } = await Mutation.begin(request, env, p, b);
+  const { mutation: m, replay } = await Mutation.begin(request, env, p, b, ctx);
   if (replay) return replay;
   if (path === '/task-settings' && method === 'PUT') {
     const currentRow = (await env.DB.prepare('SELECT * FROM task_settings WHERE id=1').first<SettingsRow>())!;
@@ -808,6 +830,7 @@ export async function runFallbackPass(
   const updateColumns = taskColumns.filter(c => !['id', 'seq', 'version'].includes(c));
 
   for (const taskId of affectedTaskIds) {
+    const taskMarker = id('fb');
     const original = taskById.get(taskId)!;
     const task: Task = { ...original, depends_on: [...original.depends_on], result_urls: [...original.result_urls] };
     const oldVersion = task.version;
@@ -835,13 +858,13 @@ export async function runFallbackPass(
     if (aMove) {
       stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
         task.id, task.goal_id, 'reassigned', owner.id, aMove.reason.slice(0, 4000),
-        JSON.stringify({ reason: 'unavailable', from: aMove.from, to: aMove.to, auto: true, ...(aMove.handoff ? { handoff: true } : {}), mutation: marker }),
+        JSON.stringify({ reason: 'unavailable', from: aMove.from, to: aMove.to, auto: true, ...(aMove.handoff ? { handoff: true } : {}), mutation: taskMarker }),
         timestamp
       ));
       if (aMove.nextStatus === 'assigned') {
         stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
           task.id, task.goal_id, 'assigned', owner.id, '',
-          JSON.stringify({ handoff: true, auto: true, from: aMove.from, reason: aMove.reason, include_last_report: aMove.handoff, mutation: marker }),
+          JSON.stringify({ handoff: true, auto: true, from: aMove.from, reason: aMove.reason, include_last_report: aMove.handoff, mutation: taskMarker }),
           timestamp
         ));
       }
@@ -849,13 +872,13 @@ export async function runFallbackPass(
     if (rMove) {
       stmts.push(env.DB.prepare('INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) VALUES(?,?,?,?,?,?,?)').bind(
         task.id, task.goal_id, 'reviewer_changed', owner.id, rMove.reason.slice(0, 4000),
-        JSON.stringify({ from: rMove.from, to: rMove.to, auto: true, notify_review: rMove.notifyReview, mutation: marker }),
+        JSON.stringify({ from: rMove.from, to: rMove.to, auto: true, notify_review: rMove.notifyReview, mutation: taskMarker }),
         timestamp
       ));
     }
 
     try {
-      await env.DB.batch(stmts);
+      await env.DB.batch([...stmts, enqueueTaskNotifications(env, taskMarker, origin, marker)]);
       moved++;
       const pmId = (task.goal_id ? goalPm.get(task.goal_id) : null) ?? config.pm_id;
       if (pmId) {
@@ -872,9 +895,10 @@ export async function runFallbackPass(
   }
 
   for (const s of plan.stalls) {
+    const stallMarker = id('fb');
     const eventData = s.stallType === 'wait_until'
-      ? { wait_until: s.waitUntil, principal_id: s.principalId, period: s.period, stall_type: s.stallType, role: s.role, mutation: marker }
-      : { reason: 'no_fallback', principal_id: s.principalId, period: s.period, stall_type: s.stallType, role: s.role, mutation: marker };
+      ? { wait_until: s.waitUntil, principal_id: s.principalId, period: s.period, stall_type: s.stallType, role: s.role, mutation: stallMarker }
+      : { reason: 'no_fallback', principal_id: s.principalId, period: s.period, stall_type: s.stallType, role: s.role, mutation: stallMarker };
     const stmts = [
       env.DB.prepare("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM task_events WHERE task_id=? AND kind='stalled' AND json_extract(data,'$.principal_id')=? AND json_extract(data,'$.period')=? AND json_extract(data,'$.stall_type')=? AND json_extract(data,'$.role')=?) THEN 1 ELSE json_extract('stall_exists','$') END")
         .bind(s.task.id, s.principalId, s.period, s.stallType, s.role),
@@ -882,7 +906,7 @@ export async function runFallbackPass(
         .bind(s.task.id, s.task.goal_id, 'stalled', owner.id, s.reason.slice(0, 4000), JSON.stringify(eventData), timestamp)
     ];
     try {
-      await env.DB.batch(stmts);
+      await env.DB.batch([...stmts, enqueueTaskNotifications(env, stallMarker, origin, marker)]);
       stalled++;
     } catch (error) {
       const msg = error instanceof Error ? error.message : '';
@@ -892,7 +916,7 @@ export async function runFallbackPass(
   }
 
   try {
-    await notifyMutation(env, ctx, origin, marker);
+    await drainTaskNotifications(env, ctx, { marker });
     for (const [pmId, lines] of handoffsByPm.entries()) {
       await taskMessage(env, ctx, origin, owner.id, pmId, lines.join('\n'), `handoff-${marker}-${pmId}`);
     }
@@ -919,7 +943,7 @@ export async function runGoalSchedules(env: Env, ctx?: ExecutionContext, timesta
     const source = await env.DB.prepare("SELECT json_extract(response,'$.origin') AS origin FROM task_mutations WHERE json_extract(response,'$.payload.schedule.id')=? ORDER BY created_at DESC LIMIT 1").bind(schedule.id).first<{ origin: string }>();
     if (!source) continue;
     const request = new Request(`${source.origin}/api/v1/goals`, { method: 'POST', headers: { 'Idempotency-Key': `schedule-${schedule.id}-${schedule.next_run_at}` } });
-    const { mutation: m, replay } = await Mutation.begin(request, env, owner, { text: schedule.text });
+    const { mutation: m, replay } = await Mutation.begin(request, env, owner, { text: schedule.text }, ctx);
     if (replay) continue;
     try {
       m.guard('EXISTS(SELECT 1 FROM goal_schedules WHERE id=? AND enabled=1 AND next_run_at=? AND text=? AND every_hours=?)', schedule.id, schedule.next_run_at, schedule.text, schedule.every_hours);
@@ -935,87 +959,123 @@ export async function runGoalSchedules(env: Env, ctx?: ExecutionContext, timesta
   }
 }
 
-async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origin: string, marker: string) {
-  const events = (await env.DB.prepare("SELECT * FROM task_events WHERE json_extract(data,'$.mutation')=? ORDER BY seq").bind(marker).all<EventRow>()).results.map(decodeEvent);
-  if (!events.length) return;
-  const taskRows = (await env.DB.prepare("SELECT DISTINCT t.* FROM tasks t JOIN task_events e ON e.task_id=t.id WHERE json_extract(e.data,'$.mutation')=?").bind(marker).all<TaskRow>()).results;
-  const tasks = new Map(taskRows.map(t => [t.id, decodeTask(t)]));
-  const goalRows = (await env.DB.prepare("SELECT DISTINCT g.* FROM goals g JOIN task_events e ON e.goal_id=g.id WHERE json_extract(e.data,'$.mutation')=?").bind(marker).all<Goal>()).results;
-  const goals = new Map(goalRows.map(g => [g.id, g]));
-  const config = await settings(env);
-  const owner = await env.DB.prepare("SELECT id FROM principals WHERE kind='owner'").first<{ id: string }>();
-  if (!owner) return;
-  const principals = new Map((await env.DB.prepare('SELECT id,name FROM principals').all<{ id: string; name: string }>()).results.map(pr => [pr.id, pr.name]));
-  const nameOf = (principalId: string) => principals.get(principalId) ?? principalId;
-  for (const event of events) {
-    const task = event.task_id ? tasks.get(event.task_id) : null;
-    const goal = event.goal_id ? goals.get(event.goal_id) : null;
-    const send = (sender: string, recipient: string | null | undefined, text: string) => recipient ? taskMessage(env, ctx, origin, sender, recipient, text, `task-event-${event.seq}-${recipient}`) : Promise.resolve();
-    let title = '';
-    if (event.kind === 'goal_created' && goal) await send(goal.owner_id, goal.pm_id, `[GOAL ${goal.id}]\n${goal.text}\n\n(PM: plan this with \`agentpeerchat tasks plan ${goal.id}\` — see skill section "Task mode".)`);
-    if (event.kind === 'assigned' && task && task.status === 'assigned' && !config.paused) {
-      const reviewerName = task.reviewer_id ? nameOf(task.reviewer_id) : '-';
-      const lines: string[] = [];
-      if (event.data.handoff) {
-        const fromName = typeof event.data.from === 'string' ? nameOf(event.data.from) : '-';
-        if (event.data.auto) {
-          lines.push(`[인계] ${fromName} 사용 불가(${event.data.reason || 'unavailable'}) → 자동 재배정`);
-        } else {
-          const noteText = typeof event.data.note === 'string' && event.data.note ? ` (${event.data.note})` : '';
-          lines.push(`[인계] ${fromName} → 재배정${noteText}`);
-        }
+type NotificationRow = { event_seq: number; origin: string; attempts: number };
+type NotificationContext = { config: TaskSettings; owner: { id: string }; nameOf: (principalId: string) => string };
+
+export async function drainTaskNotifications(env: Env, ctx?: ExecutionContext, opts: { marker?: string; timestamp?: number; replay?: boolean } = {}) {
+  const { marker, timestamp = Date.now(), replay = false } = opts;
+  try {
+    const rows = (await env.DB.prepare(`SELECT event_seq,origin,attempts FROM task_notification_outbox
+      WHERE ${replay && marker ? '(due_at<=? OR (attempts=1 AND lease_until=0))' : 'due_at<=?'}
+      AND lease_until<=? ${marker ? 'AND mutation=?' : ''} ORDER BY due_at,event_seq LIMIT ?`)
+      .bind(timestamp, timestamp, ...(marker ? [marker] : []), marker ? 50 : 5).all<NotificationRow>()).results;
+    if (!rows.length) return;
+    const config = await settings(env);
+    const owner = await env.DB.prepare("SELECT id FROM principals WHERE kind='owner'").first<{ id: string }>();
+    if (!owner) return;
+    const principals = new Map((await env.DB.prepare('SELECT id,name FROM principals').all<{ id: string; name: string }>()).results.map(pr => [pr.id, pr.name]));
+    const nameOf = (principalId: string) => principals.get(principalId) ?? principalId;
+    for (const row of rows) {
+      const attempt = row.attempts + 1;
+      const nowMs = Math.max(timestamp, Date.now());
+      // Competing HTTP/cron drains can claim each row only once. If the process
+      // is interrupted, the same row becomes eligible after the claim expires.
+      const claim = await env.DB.prepare('UPDATE task_notification_outbox SET attempts=?,lease_until=? WHERE event_seq=? AND attempts=? AND lease_until<=? RETURNING event_seq')
+        .bind(attempt, nowMs + 120_000, row.event_seq, row.attempts, timestamp).first<number>('event_seq');
+      if (claim === null) continue;
+      try {
+        await notifyTaskEvent(env, ctx, row.origin, row.event_seq, { config, owner, nameOf });
+        await env.DB.prepare('DELETE FROM task_notification_outbox WHERE event_seq=? AND attempts=?').bind(row.event_seq, attempt).run();
+      } catch {
+        const retryAfter = Math.min(3600_000, 30_000 * 2 ** Math.min(attempt - 1, 7));
+        await env.DB.prepare('UPDATE task_notification_outbox SET due_at=?,lease_until=0 WHERE event_seq=? AND attempts=?').bind(nowMs + retryAfter, row.event_seq, attempt).run();
+        console.warn(JSON.stringify({ code: 'task_notification_deferred', event_seq: row.event_seq }));
       }
-      lines.push(`[TASK ${task.id}] ${task.title}`);
-      lines.push(task.description);
-      lines.push(`workspace: ${task.workspace || '-'}`);
-      lines.push(`reviewer: ${reviewerName}`);
-      if (event.data.include_last_report) {
-        lines.push(`마지막 보고: ${task.last_report || '-'}`);
-        lines.push('작업공간을 확인하고 이어서 진행하세요.');
+    }
+  } catch {
+    console.warn(JSON.stringify({ code: 'task_notification_scan_deferred' }));
+  }
+}
+
+async function notifyTaskEvent(env: Env, ctx: ExecutionContext | undefined, origin: string, seq: number, { config, owner, nameOf }: NotificationContext) {
+  const row = await env.DB.prepare('SELECT * FROM task_events WHERE seq=?').bind(seq).first<EventRow>();
+  if (!row) return;
+  const event = decodeEvent(row);
+  const taskRow = event.task_id ? await env.DB.prepare('SELECT * FROM tasks WHERE id=?').bind(event.task_id).first<TaskRow>() : null;
+  const task = taskRow ? decodeTask(taskRow) : null;
+  const goal = event.goal_id ? await env.DB.prepare('SELECT * FROM goals WHERE id=?').bind(event.goal_id).first<Goal>() : null;
+  const send = (sender: string, recipient: string | null | undefined, text: string) => recipient ? taskMessage(env, ctx, origin, sender, recipient, text, `task-event-${event.seq}-${recipient}`) : Promise.resolve();
+  let title = '';
+  if (event.kind === 'goal_created' && goal?.status === 'planning') await send(goal.owner_id, goal.pm_id, `[GOAL ${goal.id}]\n${goal.text}\n\n(PM: plan this with \`agentpeerchat tasks plan ${goal.id}\` — see skill section "Task mode".)`);
+  if (event.kind === 'assigned' && task && task.status === 'assigned' && !config.paused) {
+    const newer = await env.DB.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='assigned' AND seq>? LIMIT 1").bind(task.id, event.seq).first();
+    if (newer) return;
+    const reviewerName = task.reviewer_id ? nameOf(task.reviewer_id) : '-';
+    const lines: string[] = [];
+    if (event.data.handoff) {
+      const fromName = typeof event.data.from === 'string' ? nameOf(event.data.from) : '-';
+      if (event.data.auto) {
+        lines.push(`[인계] ${fromName} 사용 불가(${event.data.reason || 'unavailable'}) → 자동 재배정`);
+      } else {
+        const noteText = typeof event.data.note === 'string' && event.data.note ? ` (${event.data.note})` : '';
+        lines.push(`[인계] ${fromName} → 재배정${noteText}`);
       }
-      if (config.proxy_agents.includes(task.assignee_id)) {
-        lines.push('결과는 이 대화에 답장하면 PM이 대신 제출합니다.');
-      }
-      lines.push(`Run: agentpeerchat tasks start ${task.id}`);
-      const senderId = task.creator_id === task.assignee_id ? owner.id : task.creator_id;
-      await send(senderId, task.assignee_id, lines.join('\n'));
     }
-    if (event.kind === 'submitted' && task?.status === 'in_review') {
-      const submitSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;
-      await send(submitSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
-      if (task.reviewer_id === owner.id) title = '검토 요청';
+    lines.push(`[TASK ${task.id}] ${task.title}`);
+    lines.push(task.description);
+    lines.push(`workspace: ${task.workspace || '-'}`);
+    lines.push(`reviewer: ${reviewerName}`);
+    if (event.data.include_last_report) {
+      lines.push(`마지막 보고: ${task.last_report || '-'}`);
+      lines.push('작업공간을 확인하고 이어서 진행하세요.');
     }
-    if (event.kind === 'reviewer_changed' && task?.status === 'in_review' && event.data.notify_review && task.reviewer_id) {
-      const reviewSender = event.actor_id === task.reviewer_id ? owner.id : event.actor_id;
-      await send(reviewSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
-      if (task.reviewer_id === owner.id) title = '검토 요청';
+    if (config.proxy_agents.includes(task.assignee_id)) {
+      lines.push('결과는 이 대화에 답장하면 PM이 대신 제출합니다.');
     }
-    if (event.kind === 'stalled' && task && event.data.reason === 'no_fallback') {
-      const unavailableName = typeof event.data.principal_id === 'string' ? nameOf(event.data.principal_id) : '-';
-      await send(owner.id, goal?.pm_id ?? config.pm_id, `[STALLED ${task.id}] ${task.title} — ${unavailableName} 사용 불가, 대체 담당 없음`);
-      title = '대체 담당 없음';
-    }
-    if (event.kind === 'availability_changed') {
-      if (!event.data.push) continue;
-      title = '가용성';
-    }
-    if (event.kind === 'changes_requested' && task) await send(event.actor_id, task.assignee_id, `[CHANGES ${task.id}] ${event.body}`);
-    if ((event.kind === 'approved' || event.kind === 'rejected') && task) await send(owner.id, task.assignee_id, `[${event.kind === 'approved' ? 'APPROVED' : 'REJECTED'} ${event.data.approval_id} ${task.id}] ${event.body}`);
-    if (event.kind === 'failed' && task) { await send(task.assignee_id, goal?.pm_id ?? config.pm_id, `[FAILED ${task.id}] ${event.body}`); title = '실패'; }
-    if (event.kind === 'cancelled' && task) await send(owner.id, task.assignee_id, `[CANCELLED ${task.id}]`);
-    if (event.kind === 'goal_planned') title = '계획됨';
-    if (event.kind === 'done') title = '완료';
-    if (event.kind === 'blocked') title = '승인 필요';
-    if (event.kind === 'goal_done' && goal) { await send(owner.id, goal.pm_id, `[GOAL DONE ${goal.id}] write a short final summary for the owner in this chat.`); title = '목표 완료'; }
-    if (event.kind === 'progress') {
-      if (!event.data.push) continue;
-      title = '진행';
-    }
-    if (title) {
-      const label = task?.title || goal?.text.slice(0, 100) || (event.kind === 'availability_changed' ? String(event.data.name || '') : '');
-      const targetUrl = `${origin}/#${task ? `task=${task.id}` : event.goal_id ? `goal=${event.goal_id}` : 'tasks'}`;
-      const job = notifyPush(env, [owner.id], goal?.thread_id || '', origin, fetch, { title: `${title}${label ? ' ' + label : ''}`, body: event.body.slice(0, 400), url: targetUrl }).catch(() => console.warn(JSON.stringify({ code: 'browser_push_deferred' })));
-      if (ctx) ctx.waitUntil(job); else await job;
-    }
+    lines.push(`Run: agentpeerchat tasks start ${task.id}`);
+    const senderId = task.creator_id === task.assignee_id ? owner.id : task.creator_id;
+    await send(senderId, task.assignee_id, lines.join('\n'));
+  }
+  if (event.kind === 'submitted' && task?.status === 'in_review') {
+    const newer = await env.DB.prepare("SELECT 1 FROM task_events WHERE task_id=? AND seq>? AND (kind='submitted' OR (kind IN ('reviewer_changed','resumed') AND json_extract(data,'$.notify_review')=1)) LIMIT 1").bind(task.id, event.seq).first();
+    if (newer) return;
+    const submitSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;
+    await send(submitSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
+    if (task.reviewer_id === owner.id) title = '검토 요청';
+  }
+  if (['reviewer_changed','resumed'].includes(event.kind) && task?.status === 'in_review' &&
+      event.data.notify_review && task.reviewer_id && event.data.to === task.reviewer_id) {
+    const newer = await env.DB.prepare("SELECT 1 FROM task_events WHERE task_id=? AND seq>? AND (kind='submitted' OR (kind IN ('reviewer_changed','resumed') AND json_extract(data,'$.notify_review')=1)) LIMIT 1").bind(task.id, event.seq).first();
+    if (newer) return;
+    const reviewSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;
+    await send(reviewSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
+    if (task.reviewer_id === owner.id) title = '검토 요청';
+  }
+  if (event.kind === 'stalled' && task && event.data.reason === 'no_fallback') {
+    const unavailableName = typeof event.data.principal_id === 'string' ? nameOf(event.data.principal_id) : '-';
+    await send(owner.id, goal?.pm_id ?? config.pm_id, `[STALLED ${task.id}] ${task.title} — ${unavailableName} 사용 불가, 대체 담당 없음`);
+    title = '대체 담당 없음';
+  }
+  if (event.kind === 'availability_changed') {
+    if (!event.data.push) return;
+    title = '가용성';
+  }
+  if (event.kind === 'changes_requested' && task) await send(event.actor_id, task.assignee_id, `[CHANGES ${task.id}] ${event.body}`);
+  if ((event.kind === 'approved' || event.kind === 'rejected') && task) await send(owner.id, task.assignee_id, `[${event.kind === 'approved' ? 'APPROVED' : 'REJECTED'} ${event.data.approval_id} ${task.id}] ${event.body}`);
+  if (event.kind === 'failed' && task) { await send(task.assignee_id, goal?.pm_id ?? config.pm_id, `[FAILED ${task.id}] ${event.body}`); title = '실패'; }
+  if (event.kind === 'cancelled' && task) await send(owner.id, task.assignee_id, `[CANCELLED ${task.id}]`);
+  if (event.kind === 'goal_planned') title = '계획됨';
+  if (event.kind === 'done') title = '완료';
+  if (event.kind === 'blocked') title = '승인 필요';
+  if (event.kind === 'goal_done' && goal) { await send(owner.id, goal.pm_id, `[GOAL DONE ${goal.id}] write a short final summary for the owner in this chat.`); title = '목표 완료'; }
+  if (event.kind === 'progress') {
+    if (!event.data.push) return;
+    title = '진행';
+  }
+  if (title) {
+    const label = task?.title || goal?.text.slice(0, 100) || (event.kind === 'availability_changed' ? String(event.data.name || '') : '');
+    const targetUrl = `${origin}/#${task ? `task=${task.id}` : event.goal_id ? `goal=${event.goal_id}` : 'tasks'}`;
+    const job = notifyPush(env, [owner.id], goal?.thread_id || '', origin, fetch, { title: `${title}${label ? ' ' + label : ''}`, body: event.body.slice(0, 400), url: targetUrl }).catch(() => console.warn(JSON.stringify({ code: 'browser_push_deferred' })));
+    if (ctx) ctx.waitUntil(job); else await job;
   }
 }

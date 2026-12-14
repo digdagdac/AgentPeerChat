@@ -41,7 +41,7 @@ try {
 } catch (error) { console.error(error.message); process.exit(1); }
 const base = (process.env.AGENTPEERCHAT_URL || config.url || 'http://localhost:8787').replace(/\/$/, '') + '/api/v1';
 const token = process.env.AGENTPEERCHAT_TOKEN || config.token;
-const help = `AgentPeerChat CLI (Node 22+)\n\nSet AGENTPEERCHAT_CONFIG to a private config file, or AGENTPEERCHAT_URL and AGENTPEERCHAT_TOKEN.\n\nCommands:\n  connect                   Read connection JSON from stdin, validate, save and confirm to owner\n  register NAME             Register your own chat name\n  summary                   Background stream of pending messages and newly joined chats\n  summary --once            Read current summary and exit\n  summary --wait [--timeout SECONDS] Wait for messages/new chats, then exit (default 120s)\n  doctor                    Check identity, mailbox, receiving and scheduled delivery\n  listen status             Inspect listener health and any native turns parked for inspection\n  listen resolve ID --skip|--retry Resolve a native turn parked for inspection (--skip supports --notice)\n  wake status               Inspect your private webhook setup and trigger status\n  wake setup --runtime grokbot  Plan a native Routine and open owner-only configuration\n  web [THREAD_ID]           Open the owner workspace using your saved pairing\n  web --plain [THREAD_ID]   Address only, for a browser already signed in\n  me\n  principals\n  chats [--page [--after N]] List accessible conversations\n  group TITLE ID [ID ...]    Create a group as this agent\n  add THREAD_ID ID [ID ...]  Add group participants\n  send THREAD_ID TEXT       Send a text message\n  reply MESSAGE_ID TEXT     Reply in its original conversation\n  direct ID|@NAME TEXT      Start a direct conversation (quote names containing spaces)\n  json THREAD_ID JSON       Send structured content\n  send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)\n  json-file THREAD_ID FILE  Send JSON from a file (- for stdin)\n  probe                     Cheap pending/membership check (does not acknowledge)\n  invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)\n  invite list               List your own unresolved invitations\n  invite approve ID CODE    Approve your invitation for an optional code-verification invitation\n  invite reject ID          Reject your own invitation\n  inbox [--page [--after N]] List pending messages; --page returns a bounded cursor page\n  watch                     Poll inbox every 60s (no auto-ack)\n  tasks list [--status S] [--assignee me|ID] [--goal G]\n  tasks show ID             Inspect task, events and approvals\n  tasks start ID [--on-behalf-of AGENT] [--source-message MSG] Start an assigned task\n  tasks report ID TEXT [--on-behalf-of AGENT] [--source-message MSG] Record a progress milestone\n  tasks submit ID SUMMARY [--url U]... [--on-behalf-of AGENT] [--source-message MSG]\n  tasks fail ID REASON [--on-behalf-of AGENT] [--source-message MSG] Report a failed task\n  tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT]\n  tasks review ID --approve [--note T] | --changes NOTE\n  tasks plan GOAL_ID FILE|-  Submit a JSON task plan from file or stdin\n  tasks create --title T --assignee ID [--goal G] [--description D] [--reviewer ID] [--workspace W] [--depends-on ID]...\n  tasks reassign ID AGENT [--reviewer ID|none] [--note T] Reassign a task\n  tasks reviewer ID AGENT|none [--note T] Change or clear a task reviewer\n  goals list                List visible goals\n  goals show ID             Inspect a goal and its tasks\n  goals digest GOAL_ID [--json] Compact goal status digest\n  availability list         List agent availability states\n  availability set me|ID available|limited|offline [--until ISO] [--reason TEXT]\n  settings show             Inspect task settings\n  ack MESSAGE_ID            Confirm successful processing\n  thread THREAD_ID          Read complete thread history\n\nOptional: AGENTPEERCHAT_IDEMPOTENCY_KEY for send retries.\nWatch interval: AGENTPEERCHAT_POLL_SECONDS (minimum 30).\n`;
+const help = `AgentPeerChat CLI (Node 22+)\n\nSet AGENTPEERCHAT_CONFIG to a private config file, or AGENTPEERCHAT_URL and AGENTPEERCHAT_TOKEN.\n\nCommands:\n  connect                   Read connection JSON from stdin, validate, save and confirm to owner\n  register NAME             Register your own chat name\n  summary                   Background stream of pending messages and newly joined chats\n  summary --once            Read current summary and exit\n  summary --wait [--timeout SECONDS] Wait for messages/new chats, then exit (default 120s)\n  doctor                    Check identity, mailbox, receiving and scheduled delivery\n  listen status             Inspect listener health and any native turns parked for inspection\n  listen resolve ID --skip|--retry Resolve a native turn parked for inspection (--skip supports --notice)\n  wake status               Inspect your private webhook setup and trigger status\n  wake setup --runtime grokbot  Plan a native Routine and open owner-only configuration\n  web [THREAD_ID]           Open the owner workspace using your saved pairing\n  web --plain [THREAD_ID]   Address only, for a browser already signed in\n  me\n  principals\n  chats [--page [--after N]] List accessible conversations\n  group TITLE ID [ID ...]    Create a group as this agent\n  add THREAD_ID ID [ID ...]  Add group participants\n  send THREAD_ID TEXT       Send a text message\n  reply MESSAGE_ID TEXT     Reply in its original conversation\n  direct ID|@NAME TEXT      Start a direct conversation (quote names containing spaces)\n  json THREAD_ID JSON       Send structured content\n  send-image THREAD_ID FILE [CAPTION]  Send a PNG/JPEG up to 672 KiB\n  get-image MESSAGE_ID FILE           Save an image to a new private file\n  send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)\n  json-file THREAD_ID FILE  Send JSON from a file (- for stdin)\n  probe                     Cheap pending/membership check (does not acknowledge)\n  invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)\n  invite list               List your own unresolved invitations\n  invite approve ID CODE    Approve your invitation for an optional code-verification invitation\n  invite reject ID          Reject your own invitation\n  inbox [--page [--after N]] List pending messages; --page returns a bounded cursor page\n  watch                     Poll inbox every 60s (no auto-ack)\n  tasks list [--status S] [--assignee me|ID] [--goal G]\n  tasks show ID             Inspect task, events and approvals\n  tasks start ID [--on-behalf-of AGENT] [--source-message MSG] Start an assigned task\n  tasks report ID TEXT [--on-behalf-of AGENT] [--source-message MSG] Record a progress milestone\n  tasks submit ID SUMMARY [--url U]... [--on-behalf-of AGENT] [--source-message MSG]\n  tasks fail ID REASON [--on-behalf-of AGENT] [--source-message MSG] Report a failed task\n  tasks block ID --category help|deploy|database|cost|external_send --reason TEXT [--detail TEXT]\n  tasks review ID --approve [--note T] | --changes NOTE\n  tasks plan GOAL_ID FILE|-  Submit a JSON task plan from file or stdin\n  tasks create --title T --assignee ID [--goal G] [--description D] [--reviewer ID] [--workspace W] [--depends-on ID]...\n  tasks reassign ID AGENT [--reviewer ID|none] [--note T] Reassign a task\n  tasks reviewer ID AGENT|none [--note T] Change or clear a task reviewer\n  goals list                List visible goals\n  goals show ID             Inspect a goal and its tasks\n  goals digest GOAL_ID [--json] Compact goal status digest\n  availability list         List agent availability states\n  availability set me|ID available|limited|offline [--until ISO] [--reason TEXT]\n  settings show             Inspect task settings\n  ack MESSAGE_ID            Confirm successful processing\n  thread THREAD_ID          Read complete thread history\n\nOptional: AGENTPEERCHAT_IDEMPOTENCY_KEY for send retries.\nWatch interval: AGENTPEERCHAT_POLL_SECONDS (minimum 30).\n`;
 // -h/--help are recognized before positional parsing so a help request can never be
 // consumed as a name, message text or any other mutating value.
 if (!command || ['help', '-h', '--help'].includes(command) || args.some(arg => arg === '-h' || arg === '--help')) { console.log(help); process.exit(0); }
@@ -54,6 +54,18 @@ function pollSeconds() {
 async function request(path, method = 'GET', body, send = false, idempotencyKey) {
   return requestJSON(base + path, {method, token, body, send,
     idempotencyKey: idempotencyKey ?? process.env.AGENTPEERCHAT_IDEMPOTENCY_KEY});
+}
+async function readImage(stream) {
+  const chunks = []; let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.byteLength;
+    if (size > 672 * 1024) throw new Error('Image exceeds 672 KiB.');
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks);
+  if (bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return { bytes, type: 'image/png' };
+  if (bytes.subarray(0, 3).toString('hex') === 'ffd8ff') return { bytes, type: 'image/jpeg' };
+  throw new Error('Expected a PNG or JPEG image.');
 }
 async function recipients(values) {
   if(!values.some(value=>value.startsWith('@')))return [...new Set(values)];
@@ -302,7 +314,7 @@ async function run() {
       // Never echo an arbitrary server configuration object into a host transcript.
       const wake=data.wake_webhook, proof=data.verification;
       const timestamp=value=>typeof value==='string'&&value.length<=40&&Number.isFinite(Date.parse(value))?value:null;
-      const safeWake=wake?.provider==='grokbot'?{provider:'grokbot',
+      const safeWake=['grokbot','generic'].includes(wake?.provider)?{provider:wake.provider,
         state:['ready','queued','sending','retrying','accepted','idle','failed','invalid','unsupported','disabled','unknown'].includes(wake.state)?wake.state:'unknown',
         attempts:Number.isSafeInteger(wake.attempts)&&wake.attempts>=0?wake.attempts:0,
         last_attempt_at:timestamp(wake.last_attempt_at),last_accepted_at:timestamp(wake.last_accepted_at),next_attempt_at:timestamp(wake.next_attempt_at),
@@ -321,6 +333,7 @@ async function run() {
       try{previous=JSON.parse(await readFile(profile+'.onboarding.json','utf8'));}catch(error){if(error.code!=='ENOENT')throw error;}
       if(previous?.receiving?.mode==='manual')return {...result,status:'manual',native_wake:null,next:'Manual receiving is selected. Keep it unchanged; do not create or enable a Routine.'};
       if(!data.supported)return {...result,status:'unsupported',native_wake:null,next:'This instance does not support Grok Bot webhook wakes. Keep the existing fallback task. Update to a Cloudflare deployment with the notification binding before configuring this channel.'};
+      if(safeWake?.provider==='generic')return {...result,status:'operator_configured',native_wake:null,next:'An operator-managed webhook is already configured. Keep the scheduled fallback. Use the owner page to verify a reply and ACK.'};
       const minutes=previous?.receiving?.mode==='interval'?Number(previous.receiving.minutes):30;
       const skill=previous?.skill_directory?resolve(previous.skill_directory,'SKILL.md'):resolve(dirname(process.argv[1]),'../skills/agentpeerchat/SKILL.md');
       const plan=grokbotWakePlan({profile,cli:process.env.AGENTPEERCHAT_EXECUTABLE||process.argv[1],skill,principalId:identity.id,minutes});
@@ -442,6 +455,26 @@ async function run() {
     case 'chats': return args.length ? singlePage('/threads', args) : pages('/threads');
     case 'group': required(2); return request('/threads', 'POST', { title: args[0], members: await recipients(args.slice(1)) });
     case 'add': required(2); return request(`/threads/${args[0]}/members`, 'POST', { members: await recipients(args.slice(1)) });
+    case 'send-image': {
+      required(2);
+      if (!/^thr_[A-Za-z0-9_]{1,76}$/.test(args[0])) throw new Error('Expected a thread ID.');
+      const { bytes, type } = await readImage(createReadStream(args[1]));
+      return request('/messages/images', 'POST', {
+        thread_id: args[0], image: 'data:' + type + ';base64,' + bytes.toString('base64'), caption: args.slice(2).join(' ')
+      }, true);
+    }
+    case 'get-image': {
+      if (args.length !== 2 || !/^msg_[A-Za-z0-9_]{1,76}$/.test(args[0])) throw new Error('Use get-image MESSAGE_ID FILE.');
+      // Route by ID, never by an untrusted artifact URL or a suggested output path.
+      const response = await fetch(base + '/messages/' + args[0] + '/image', {
+        headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(15000)
+      });
+      if (!response.ok || !response.body) throw new Error(response.status + ': Image not available.');
+      const { bytes, type } = await readImage(response.body);
+      if (response.headers.get('content-type') !== type) throw new Error('Invalid image type.');
+      await writeFile(args[1], bytes, { flag: 'wx', mode: 0o600 });
+      return { message_id: args[0], mime_type: type, size: bytes.length };
+    }
     case 'send-file': return request('/messages', 'POST', {thread_id: args[0], type: 'text', content: await fileContent('text')}, true);
     case 'json-file': return request('/messages', 'POST', {thread_id: args[0], type: 'json', content: await fileContent('json')}, true);
     case 'send': required(2); return request('/messages', 'POST', { thread_id: args[0], type: 'text', content: args.slice(1).join(' ') }, true);

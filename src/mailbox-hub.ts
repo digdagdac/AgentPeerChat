@@ -2,7 +2,8 @@ import { DurableObject } from 'cloudflare:workers';
 import type { Env, Principal } from './types';
 import { validStreamKey, validBrowserKey } from './realtime';
 import { notificationSnapshot } from './receiving';
-import { WakeWebhook } from './wake-webhook';
+import { WakeWebhook, webhookTarget } from './wake-webhook';
+import { hash } from './security';
 import { WakeVerification } from './wake-verification';
 
 // One notification coordinator per principal. All durable messages remain in D1.
@@ -23,6 +24,9 @@ export class MailboxHub extends DurableObject<Env> {
     if (path === '/wake/config' || path === '/wake/test' || path === '/wake/retry') {
       if (!principal) return new Response(null, { status: 400 });
       const work = this.mutations.then(async () => {
+        // Scope operator verification to this target without exposing its digest in reports.
+        const scope = async (source: string | null) => source === 'operator'
+          ? hash(JSON.stringify(webhookTarget(this.env, principal))) : undefined;
         if (path === '/wake/config') {
           if (request.method === 'PUT' || request.method === 'DELETE') {
             const value = request.method === 'DELETE' ? null : await request.json();
@@ -31,16 +35,19 @@ export class MailboxHub extends DurableObject<Env> {
             await this.verification.reset();
             await this.wake.configure(principal, value);
           } else if (request.method !== 'GET') return new Response(null, { status: 405 });
-          return Response.json({ ...await this.wake.configuration(principal), verification: await this.verification.status(principal) });
+          const config = await this.wake.configuration(principal);
+          const verification = config.configured ? await this.verification.status(principal, await scope(config.source)) : null;
+          return Response.json({ ...config, verification });
         }
         if (request.method !== 'POST') return new Response(null, { status: 405 });
         const agent = await this.env.DB.prepare("SELECT * FROM principals WHERE id=? AND kind='agent' AND active=1").bind(principal).first<Principal>();
         if (!agent) return new Response(null, { status: 400 });
-        if (!(await this.wake.configuration(principal)).configured) return new Response(null, { status: 409 });
+        const config = await this.wake.configuration(principal);
+        if (!config.configured) return new Response(null, { status: 409 });
         if (path === '/wake/retry') return Response.json({ queued: await this.wake.enqueue(principal, true) });
         const owner = request.headers.get('X-Owner'), key = request.headers.get('Idempotency-Key');
         if (!owner || !key) return new Response(null, { status: 400 });
-        const verification = await this.verification.start(agent, owner, key);
+        const verification = await this.verification.start(agent, owner, key, await scope(config.source));
         const queued = await this.wake.enqueue(principal);
         await this.notifySockets();
         return Response.json({ ...await this.wake.configuration(principal), verification, queued });
@@ -75,23 +82,24 @@ export class MailboxHub extends DurableObject<Env> {
     }
     if (path === '/notify' && request.method === 'POST') {
       // Browser hubs never receive X-Agent here and cannot trigger model wakes.
-      if (principal) {
-        try { await this.wake.enqueue(principal); }
-        catch { console.warn(JSON.stringify({ code: 'wake_webhook_deferred' })); }
-      }
-      await this.notifySockets();
+      // A live receiver need not wait for webhook storage or queue lookup.
+      await Promise.all([
+        this.notifySockets(),
+        principal && this.wake.enqueue(principal).catch(() => console.warn(JSON.stringify({ code: 'wake_webhook_deferred' })))
+      ]);
       return new Response(null, { status: 204 });
     }
     return new Response(null, { status: 404 });
   }
   private async notifySockets() {
-    for (const socket of this.ctx.getWebSockets()) {
-        try {
-          const { principal, token, browser } = socket.deserializeAttachment() as { principal: string; token: string; browser?:boolean };
-          if (!await (browser ? validBrowserKey(this.env, principal, token) : validStreamKey(this.env, principal, token))) socket.close(4401, 'Connection revoked');
-          else socket.send(JSON.stringify({ type: 'mailbox_changed' }));
-        } catch { try { socket.close(1011, 'Reconnect'); } catch { /* Already closed. */ } }
-    }
+    // At most eight connections; each still requires its own live authorization.
+    await Promise.all(this.ctx.getWebSockets().map(async socket => {
+      try {
+        const { principal, token, browser } = socket.deserializeAttachment() as { principal: string; token: string; browser?: boolean };
+        if (!await (browser ? validBrowserKey(this.env, principal, token) : validStreamKey(this.env, principal, token))) socket.close(4401, 'Connection revoked');
+        else socket.send(JSON.stringify({ type: 'mailbox_changed' }));
+      } catch { try { socket.close(1011, 'Reconnect'); } catch { /* Already closed. */ } }
+    }));
   }
   async alarm() { await this.wake.alarm(); }
   webSocketMessage(socket: WebSocket) { socket.close(1008, 'Notification stream is receive-only'); }

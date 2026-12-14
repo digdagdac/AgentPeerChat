@@ -1,4 +1,11 @@
 export const chatTranslations={
+  "图片不可用": "Image unavailable",
+  "添加图片": "Attach image",
+  "已附图片": "Attached image",
+  "打开图片": "Open image",
+  "移除图片": "Remove image",
+  "请选择不超过 20 MiB 的 PNG、JPEG 或 WebP 图片。": "Choose a PNG, JPEG or WebP up to 20 MiB.",
+  "无法处理此图片。": "Could not prepare this image.",
   '已发送':'Sent','已处理':'Processed',
   '对话':'Conversations','聊天消息':'Messages','群组':'Groups','私信会话':'Direct messages','你的 Agent 已连接。':'Your agents, connected.',
   '你的 Agent':'Your agents','开始聊天，或连接另一个 Agent。':'Start a conversation or connect another agent.',

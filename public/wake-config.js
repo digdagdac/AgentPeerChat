@@ -75,6 +75,7 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     nodes.open = button('Open test conversation', 'secondary', () => { const thread = data?.verification?.thread_id; if (thread) void openConversation({ ...agent, oldest_pending: { thread_id: thread } }); });
     const verifyActions = el('div', 'wake-actions'); verifyActions.append(nodes.test, nodes.retry, nodes.open);
     verify.append(observations, nodes.timeline, verifyActions, text('p', 'fine', 'A trigger accepted by Grok Bot is not a WebSocket connection or proof of processing. A fallback run can also complete this test.'));
+    Object.assign(nodes, { intro, routine, credentials, verify });
     steps.append(routine, credentials, verify); root.append(back, header, intro, nodes.notice, nodes.error, nodes.feedback, steps);
     root.hidden = false; back.focus({ preventScroll: true }); render();
   }
@@ -84,14 +85,26 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     // Labels contain inputs, so translate their leading text without replacing children.
     for (const [input, key] of [[nodes.url, 'Webhook URL'], [nodes.token, 'Sender key']]) input.parentElement.firstChild.textContent = t(key);
     const supported = data?.supported !== false, enabled = !!agent.active, secure = privateWakeTransport(location.href);
+    // Other platform URLs are managed only by the operator, not this form.
+    const generic = (data || agent).wake_webhook?.provider === 'generic';
+    nodes.routine.hidden = nodes.replace.hidden = generic;
+    nodes.credentials.querySelector('.wake-step-number').textContent = generic ? '1' : '2';
+    nodes.verify.querySelector('.wake-step-number').textContent = generic ? '2' : '3';
+    nodes.credentials.querySelector('.wake-save-note').hidden = generic;
+    if (generic) {
+      clearSecrets(); editing = false;
+      nodes.intro.textContent = t('This webhook is managed by the instance operator. Keep scheduled checks as a fallback.');
+      nodes.credentials.querySelector('h3').textContent = t('Operator webhook');
+      nodes.verify.lastElementChild.textContent = t('Trigger accepted means the platform accepted a run request. A reply and ACK confirm processing.');
+    }
     nodes.notice.hidden = !stale && supported && enabled && secure;
     nodes.notice.textContent = t(!secure ? 'Open this workspace over HTTPS before entering private credentials.' : !enabled ? 'This Agent is disabled. Enable it before configuring receiving.' : !supported ? 'This deployment cannot send durable webhook wakes. It needs the Cloudflare notification binding; the existing fallback task can still check the mailbox.' : 'Status could not be refreshed. Current trigger and processing state are unknown.');
-    nodes.saved.hidden = !data?.configured || editing; nodes.operator.hidden = data?.source !== 'operator';
-    nodes.form.hidden = !supported || !enabled || !secure || !!data?.configured && !editing;
+    nodes.saved.hidden = !data?.configured || editing; nodes.operator.hidden = generic || data?.source !== 'operator';
+    nodes.form.hidden = generic || !supported || !enabled || !secure || !!data?.configured && !editing;
     nodes.cancel.hidden = !data?.configured; nodes.form.setAttribute('aria-busy', String(busy));
     for (const input of [nodes.url, nodes.token]) input.disabled = busy || !supported || !enabled || !secure;
     nodes.refresh.disabled = busy;
-    nodes.save.disabled = busy || !data || stale;
+    nodes.save.disabled = generic || busy || !data || stale;
     nodes.save.textContent = t(busy ? 'Saving…' : 'Save private configuration');
     nodes.replace.disabled = busy || stale || !enabled || !secure;
     for (const control of [nodes.disconnect, nodes.removeButton]) control.disabled = busy || stale;
@@ -113,7 +126,7 @@ export function createWakeConfig({ root, api, t, locale, avatar, onBack, onUnaut
     nodes.open.hidden = !verification?.thread_id; nodes.open.disabled = busy;
   }
   async function mutate(action) {
-    if (!agent || busy || action === 'save' && !privateWakeTransport(location.href)) { clearSecrets(); return; }
+    if (!agent || busy || action === 'save' && (nodes.save.disabled || !privateWakeTransport(location.href))) { clearSecrets(); return; }
     const current = generation, endpoint = path(); busy = true; errorKey = feedbackKey = ''; render();
     try {
       if (action === 'save') {

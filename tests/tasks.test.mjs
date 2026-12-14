@@ -610,3 +610,94 @@ test('v2 PM digest returns authoritative state, next rules, unavailable agents, 
     await post(`/goals/${goal.id}/cancel`);
   }
 });
+
+test('a failed task mailbox write defers only that notification, then recovers exactly once', { skip: !sqlite }, async () => {
+  const goal = await createGoal();
+  const batch = db.batch.bind(db);
+  let injected = 0;
+  db.batch = statements => {
+    if (!injected && statements.some(s => s.sql.includes('INSERT INTO messages'))) {
+      injected++;
+      throw new Error('Temporary mailbox storage failure.');
+    }
+    return batch(statements);
+  };
+  const key = 'task-notification-write-fixture';
+  const body = { tasks: [
+    taskInput({ ref: '#1', title: 'Deferred task mailbox fixture' }),
+    taskInput({ ref: '#2', title: 'Unrelated task mailbox fixture', assignee_id: reviewer.id })
+  ] };
+  let plan;
+  try {
+    plan = await post(`/goals/${goal.id}/plan`, body, pm.key, key);
+  } finally {
+    db.batch = batch;
+  }
+  assert.equal(plan.status, 201);
+  assert.equal(injected, 1);
+  const [first, next] = plan.data.tasks;
+  assert.equal((await messagesFor(builder, `[TASK ${first.id}]`)).length, 0);
+  assert.equal((await messagesFor(reviewer, `[TASK ${next.id}]`)).length, 1);
+  const { seq } = await db.prepare("SELECT seq FROM task_events WHERE task_id=? AND kind='assigned'").bind(first.id).first();
+  const recover = () => worker.scheduled({ scheduledTime: Date.now() + 100_000 }, env(), { waitUntil() {} });
+  assert.equal((await db.prepare('SELECT attempts FROM task_notification_outbox WHERE event_seq=?').bind(seq).first()).attempts, 1);
+  await Promise.all([recover(), recover()]);
+  const replay = await post(`/goals/${goal.id}/plan`, body, pm.key, key);
+  assert.deepEqual(replay.data.tasks.map(t => t.id), [first.id, next.id]);
+  await recover();
+  assert.equal((await messagesFor(builder, `[TASK ${first.id}]`)).length, 1);
+  assert.equal((await messagesFor(reviewer, `[TASK ${next.id}]`)).length, 1);
+  assert.equal(await db.prepare('SELECT attempts FROM task_notification_outbox WHERE event_seq=?').bind(seq).first(), null);
+});
+
+test('a deferred assignment never delivers a stale message after reassignment', { skip: !sqlite }, async () => {
+  const batch = db.batch.bind(db);
+  db.batch = statements => {
+    if (statements.some(s => s.sql.includes('INSERT INTO messages'))) throw new Error('Temporary mailbox storage failure.');
+    return batch(statements);
+  };
+  let task;
+  try { task = await createTask(); } finally { db.batch = batch; }
+  assert.equal((await messagesFor(builder, `[TASK ${task.id}]`)).length, 0);
+  assert.equal((await act(task, 'reassign', { assignee_id: reviewer.id }, ownerKey)).status, 200);
+  await worker.scheduled({ scheduledTime: Date.now() + 100_000 }, env(), { waitUntil() {} });
+  assert.equal((await messagesFor(builder, `[TASK ${task.id}]`)).length, 0);
+  const reassignments = (await inbox(reviewer)).filter(m => typeof m.content === 'string' && m.content.includes(`[TASK ${task.id}]`));
+  assert.equal(reassignments.length, 1);
+});
+
+test('a pending review keeps an eligible reviewer across pause, replacement and resume', async () => {
+  const task = await createTask({ reviewer_id: reviewer.id });
+  assert.equal((await act(task, 'start')).status, 200);
+  assert.equal((await act(task, 'submit', { summary: 'Ready to review' })).data.task.status, 'in_review');
+  const clear = () => act(task, 'reviewer', { reviewer_id: null }, ownerKey);
+  assert.equal((await clear()).data.error.code, 'reviewer_required');
+  assert.equal((await act(task, 'pause', {}, ownerKey)).data.task.status, 'paused');
+  assert.equal((await clear()).data.error.code, 'reviewer_required');
+  assert.equal((await act(task, 'reviewer', { reviewer_id: pm.id }, ownerKey)).status, 200);
+  assert.equal((await messagesFor(pm, `[REVIEW ${task.id}]`)).length, 0);
+  assert.equal((await act(task, 'resume', {}, ownerKey)).data.task.status, 'in_review');
+  assert.equal((await messagesFor(pm, `[REVIEW ${task.id}]`)).length, 1);
+  assert.equal((await act(task, 'review', { decision: 'approve' }, pm.key)).data.task.status, 'done');
+});
+
+test('same-key replay promptly delivers a failed assignment without waiting for cron', { skip: !sqlite }, async () => {
+  const batch = db.batch.bind(db);
+  let failWrite = true;
+  db.batch = statements => {
+    if (failWrite && statements.some(s => s.sql.includes('INSERT INTO messages'))) {
+      failWrite = false;
+      throw new Error('Temporary mailbox storage failure.');
+    }
+    return batch(statements);
+  };
+  const key = 'pending-mail-replay', data = taskInput();
+  let task;
+  try { task = (await post('/tasks', data, ownerKey, key)).data.task; }
+  finally { db.batch = batch; }
+  assert.equal((await messagesFor(builder, `[TASK ${task.id}]`)).length, 0);
+  const replay = await post('/tasks', data, ownerKey, key);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.data.task.id, task.id);
+  assert.equal((await messagesFor(builder, `[TASK ${task.id}]`)).length, 1);
+});

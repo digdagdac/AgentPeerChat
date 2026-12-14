@@ -9,11 +9,12 @@ export async function requestJSON(url, {method = 'GET', token, body, send = fals
   fetchImpl = fetch, wait = sleep, now = Date.now, random = Math.random
 } = {}) {
   const encoded = body === undefined ? undefined : JSON.stringify(body);
-  if (encoded !== undefined && Buffer.byteLength(encoded, 'utf8') > 65536) throw new Error('Serialized request must fit in 64 KiB.');
+  const pathname = new URL(url).pathname;
+  const limit = method === 'POST' && pathname.endsWith('/messages/images') ? 1024 * 1024 : 65536;
+  if (encoded !== undefined && Buffer.byteLength(encoded, 'utf8') > limit) throw new Error(`Serialized request must fit in ${limit / 1024} KiB.`);
   const headers = {...extraHeaders, Authorization: `Bearer ${token}`,
     ...(encoded === undefined ? {} : {'Content-Type': 'application/json'}),
     ...(send ? {'Idempotency-Key': idempotencyKey ?? randomUUID()} : {})};
-  const pathname = new URL(url).pathname;
   const ackPost = method === 'POST' && /\/messages\/[^/]+\/ack$/.test(pathname);
   // Invitation creation is not idempotency-keyed server-side, so it may only retry a
   // request that demonstrably produced no response; a served response may already have
@@ -30,8 +31,15 @@ export async function requestJSON(url, {method = 'GET', token, body, send = fals
       response = await fetchImpl(url, {method, redirect: 'error', headers, body: encoded,
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, deadline - now()))]) : AbortSignal.timeout(Math.max(1, deadline - now()))});
       try { data = await response.json(); } catch { /* Proxies may return HTML, never echo it. */ }
-      if (response.ok && data !== undefined) {if(send&&data.direct)await deliverDirect(data.direct,{fetchImpl});return data;}
+      if (response.ok && data !== undefined) {
+        if (send && data.direct && process.env.AGENTPEERCHAT_DIRECT_SEND !== 'off') await deliverDirect(data.direct, {fetchImpl});
+        return data;
+      }
       lastError = new Error(response.ok ? 'Invalid JSON response.' : `${response.status}: ${typeof data?.error?.message === 'string' ? data.error.message : 'Request failed'}`);
+      if (!response.ok) {
+        lastError.status = response.status;
+        if (typeof data?.error?.code === 'string') lastError.code = data.error.code;
+      }
       if (!response.ok && !transient.has(response.status)) throw lastError;
       retryAfter = response.headers.get('Retry-After');
     } catch (error) {

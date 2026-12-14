@@ -3,14 +3,14 @@ import { readFile, mkdir, chmod } from 'node:fs/promises';
 import { resolve, dirname, join } from 'node:path';
 import { SQLiteDatabase } from './sqlite.mjs';
 const types = { '.tgz': 'application/gzip', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.webmanifest':'application/manifest+json; charset=utf-8', '.png':'image/png', '.md': 'text/plain; charset=utf-8' };
-function readBody(request) {
+function readBody(request, limit) {
   return new Promise((resolveBody, reject) => {
     const chunks = []; let size = 0;
-    const data = chunk => { size += chunk.length; if (size > 65536) { request.off('data', data); request.resume(); reject(Object.assign(new Error('Request is too large.'), { status: 413 })); } else chunks.push(chunk); };
+    const data = chunk => { size += chunk.length; if (size > limit) { request.off('data', data); request.resume(); reject(Object.assign(new Error('Request is too large.'), { status: 413 })); } else chunks.push(chunk); };
     request.on('data', data); request.once('end', () => resolveBody(Buffer.concat(chunks))); request.once('error', reject);
   });
 }
-export async function createApplication({ worker, databasePath, setupSecret, publicUrl, assetsDirectory, migrationsDirectory }) {
+export async function createApplication({ worker, databasePath, setupSecret, publicUrl, assetsDirectory, migrationsDirectory, recoverTaskNotifications }) {
   const origin = new URL(publicUrl);
   if (origin.pathname !== '/' || origin.username || origin.password || origin.search || origin.hash || !['http:', 'https:'].includes(origin.protocol)) throw new Error('AGENTPEERCHAT_PUBLIC_URL must be an HTTP(S) origin without a path or credentials.');
   if (origin.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) throw new Error('Use HTTPS for a public server; terminate TLS at your reverse proxy.');
@@ -36,8 +36,9 @@ export async function createApplication({ worker, databasePath, setupSecret, pub
     try {
       if (!incoming.url?.startsWith('/') || incoming.url.startsWith('//')) throw Object.assign(new Error('Invalid request URL.'), { status: 400 });
       const url = new URL(incoming.url, origin); if (url.origin !== origin.origin) throw Object.assign(new Error('Invalid request URL.'), { status: 400 });
-      if (Number(incoming.headers['content-length']) > 65536) { incoming.resume(); throw Object.assign(new Error('Request is too large.'), { status: 413 }); }
-      const bytes = await readBody(incoming);
+      const limit = incoming.method === 'POST' && /^\/api\/v1\/messages\/images\/?$/.test(url.pathname) ? 1024 * 1024 : 65536;
+      if (Number(incoming.headers['content-length']) > limit) { incoming.resume(); throw Object.assign(new Error('Request is too large.'), { status: 413 }); }
+      const bytes = await readBody(incoming, limit);
       const headers = new Headers(); for (const [name, value] of Object.entries(incoming.headers)) if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
       const request = new Request(url, { method: incoming.method, headers, body: ['GET', 'HEAD'].includes(incoming.method) || !bytes.length ? undefined : bytes });
       const response = await worker.fetch(request, environment);
@@ -53,5 +54,19 @@ export async function createApplication({ worker, databasePath, setupSecret, pub
     }
   });
   server.requestTimeout = 30000; server.headersTimeout = 15000;
-  return { server, database, async close() { await new Promise((resolveClose, reject) => server.close(error => error ? reject(error) : resolveClose())); database.close(); } };
+  let recovery, recoveryTimer;
+  if (recoverTaskNotifications) {
+    const recover = () => {
+      if (!recovery) recovery = recoverTaskNotifications(environment).catch(() => {
+        console.warn(JSON.stringify({ code: 'task_notification_scan_deferred' }));
+      }).finally(() => { recovery = undefined; });
+    };
+    server.once('listening', () => { recover(); recoveryTimer = setInterval(recover, 60_000); recoveryTimer.unref(); });
+  }
+  return { server, database, async close() {
+    clearInterval(recoveryTimer);
+    await new Promise((resolveClose, reject) => server.close(error => error ? reject(error) : resolveClose()));
+    await recovery;
+    database.close();
+  } };
 }

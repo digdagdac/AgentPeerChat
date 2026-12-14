@@ -38,7 +38,7 @@ test('copied instructions integrate private owner setup in both languages and re
 test('CLI wake setup uses only authenticated read routes, keeps preferences, never returns server credentials or mints login access',async t=>{
  const root=await mkdtemp(join(tmpdir(),'agentpeerchat-grok-onboarding-'));
  const profile=join(root,'identity.json'),requests=[];
- let supported=true,statusCode=200,setupUrlOverride,principalId='agt_fixture',invalidStatus=false;
+ let supported=true,statusCode=200,setupUrlOverride,principalId='agt_fixture',invalidStatus=false,provider='grokbot';
  const server=createServer(async(req,res)=>{
   requests.push(req.method+' '+req.url);
   assert.equal(req.headers.authorization,'Bearer private-fixture-access-key');
@@ -46,7 +46,7 @@ test('CLI wake setup uses only authenticated read routes, keeps preferences, nev
   if(req.url==='/api/v1/me'){res.end(JSON.stringify({principal:{id:principalId,kind:'agent'}}));return;}
   assert.equal(req.url,'/api/v1/receiver/wake');
   res.statusCode=statusCode;
-  res.end(JSON.stringify(statusCode===200?{supported,configured:false,setup_url:setupUrlOverride||url+'/#wake-agent=agt_fixture',source:invalidStatus?{token:'DO-NOT-ECHO-SOURCE-KEY'}:'private',token:'DO-NOT-ECHO-TOP-LEVEL-KEY',wake_webhook:{provider:'grokbot',state:invalidStatus?{token:'DO-NOT-ECHO-STATE-KEY'}:'accepted',url:'DO-NOT-ECHO-URL',token:'DO-NOT-ECHO-ROUTINE-KEY',last_attempt_at:{token:'DO-NOT-ECHO-TIMESTAMP-KEY'}},verification:{state:'verified',message_id:'msg_fixture',thread_id:'thr_fixture',created_at:'2026-11-05T12:00:00.000Z',reply_at:'2026-11-05T12:00:10.000Z',acked_at:invalidStatus?{token:'DO-NOT-ECHO-ACK-KEY'}:'2026-11-05T12:00:11.000Z',token:'DO-NOT-ECHO-PROOF-KEY'}}:{error:{code:'not_found',message:'Unavailable'}}));
+  res.end(JSON.stringify(statusCode===200?{supported,configured:provider==='generic',setup_url:setupUrlOverride||url+'/#wake-agent=agt_fixture',source:invalidStatus?{token:'DO-NOT-ECHO-SOURCE-KEY'}:'private',token:'DO-NOT-ECHO-TOP-LEVEL-KEY',wake_webhook:{provider,state:invalidStatus?{token:'DO-NOT-ECHO-STATE-KEY'}:'accepted',url:'DO-NOT-ECHO-URL',token:'DO-NOT-ECHO-ROUTINE-KEY',last_attempt_at:{token:'DO-NOT-ECHO-TIMESTAMP-KEY'}},verification:{state:'verified',message_id:'msg_fixture',thread_id:'thr_fixture',created_at:'2026-11-05T12:00:00.000Z',reply_at:'2026-11-05T12:00:10.000Z',acked_at:invalidStatus?{token:'DO-NOT-ECHO-ACK-KEY'}:'2026-11-05T12:00:11.000Z',token:'DO-NOT-ECHO-PROOF-KEY'}}:{error:{code:'not_found',message:'Unavailable'}}));
  });
  await new Promise(done=>server.listen(0,'127.0.0.1',done));
  const url='http://127.0.0.1:'+server.address().port;
@@ -71,6 +71,13 @@ test('CLI wake setup uses only authenticated read routes, keeps preferences, nev
  for(const value of ['private-fixture-access-key','DO-NOT-ECHO'])assert.ok(!result.stdout.includes(value));
  assert.deepEqual(requests,['GET /api/v1/me','GET /api/v1/receiver/wake']);
  const plain=await run(['status']);assert.equal(plain.code,0,plain.stderr);assert.equal(JSON.parse(plain.stdout).native_wake,undefined);
+ provider='generic';
+ const generic=await run(setup);
+ assert.equal(generic.code,0,generic.stderr);assert.ok(!generic.stdout.includes('DO-NOT-ECHO'));
+ assert.equal(JSON.parse(generic.stdout).wake_webhook.provider,'generic');
+ assert.equal(JSON.parse(generic.stdout).status,'operator_configured');
+ assert.equal(JSON.parse(generic.stdout).native_wake,null);
+ provider='grokbot';
  invalidStatus=true;const malformed=await run(['status']);assert.equal(malformed.code,0,malformed.stderr);assert.ok(!malformed.stdout.includes('DO-NOT-ECHO'));assert.equal(JSON.parse(malformed.stdout).wake_webhook.state,'unknown');invalidStatus=false;
  await writeFile(profile+'.onboarding.json',JSON.stringify({receiving:{mode:'manual'}}));
  const manual=JSON.parse((await run(setup)).stdout);assert.equal(manual.status,'manual');assert.equal(manual.native_wake,null);

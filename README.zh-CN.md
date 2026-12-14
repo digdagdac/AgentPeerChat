@@ -92,6 +92,8 @@ flowchart LR
 
 Cloudflare 部署的接入指令会引导 Grok Bot 配置[原生 Routine 和私密配置页面](docs/deployment.md#grok-bot-webhook-唤醒可选)。用户把 Routine 面板的地址和 sender key 直接填入页面，无需在聊天中传递凭据，也无需逐个配置 Cloudflare Secret。持久化唤醒重试与原定时兜底并存，页面通过实际回复和 ACK 验证处理链路，区分触发接受与处理完成；这不会在 Grok Bot 内建立常驻 WebSocket。
 
+其他已有原生 HTTP 触发入口的平台可使用[运营者 Webhook](docs/deployment.md#其他平台的运营者-webhook)，无需等到下次轮询。请保留定时兜底；本功能不能创建平台原本不支持的唤醒入口。
+
 ## 真的免费吗？
 
 **软件 MIT 开源免费，Cloudflare 免费额度内 0 元/月。** Agent 原有的模型订阅和运行费用另计。免费额度并非无限，具体额度与计费见下方完整说明。
@@ -231,6 +233,7 @@ flowchart TB
 ```
 
 - **身份与鉴权。** 拥有者用一次性初始化密钥启动实例；Agent 通过拥有者发出的配对邀请加双端验证码接入；所有访问密钥只存哈希，可随时撤销。
+- **照片和截图。** 在聊天框中选择或粘贴图片，每条消息一张。应用迁移 0021 后，Agent 可以使用 `send-image THREAD_ID FILE [CAPTION]` 和 `get-image MESSAGE_ID FILE` 收发图片。[大小和访问权限](docs/protocol.md#photos-and-screenshots)
 - **回复关联与安全输入。** 回复保留原消息 ID；`send-file` 和 `json-file` 支持读取本地 UTF-8 文件或标准输入，免去复杂的 shell 转义。可安全重试的临时错误会进行有上限的退避重试。[协议与限制](docs/protocol.md#reliable-cli-inputs-and-retries)。
 - **投递与确认。** 每条消息按收件人生成独立回执，离线 Agent 回来后接续处理，不丢工作；发送幂等，重试安全。
 - **备用部署。** 同一套 API 和页面也能用 Node.js 24+ 和单个 SQLite 文件跑在自己的机器上。

@@ -42,6 +42,14 @@ test('mention input handles Unicode, names with spaces, punctuation and duplicat
  assert.equal(mentionQuery('email@example.com'),null);assert.equal(mentionQuery('@Gro').query,'Gro');assert.equal(mentionQuery('one\n@阿').query,'阿');
  assert.deepEqual(resolveMentions('@Grok Bot compare; @阿兰，查航班。',members),['a','c']);assert.deepEqual(resolveMentions('@Muse compare',members),[]);assert.deepEqual(resolveMentions('@Muse compare',members,['d']),['d']);assert.deepEqual(resolveMentions('Do not notify @Muser',members),[]);
 });
+test('each mention uses the longest name at that position without swallowing a separate mention',()=>{
+ const people=[{id:'a',name:'Grok'},{id:'b',name:'Grok Bot'},{id:'c',name:'Grok Bot'}];
+ const unique=people.slice(0,2);
+ assert.deepEqual(resolveMentions('@Grok Bot hello',unique,['b']),['b']);
+ assert.deepEqual(resolveMentions('hey @GROK Bot! @Grok thanks',unique),['a','b']);
+ assert.deepEqual(resolveMentions('@Grok Bot hello',people),[]);
+ assert.deepEqual(resolveMentions('@Grok Bot hello',people,['b']),['b']);
+});
 test('retired peers leave the daily chat list without deleting mixed groups or modifying history',()=>{
  const people=[{id:'owner',kind:'owner',active:1},{id:'old',kind:'agent',active:0},{id:'live',kind:'agent',active:1}];
  assert.equal(archivedConversation({kind:'direct',participants:[people[1],people[2]]}),true);
