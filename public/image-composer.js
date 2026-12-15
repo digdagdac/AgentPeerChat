@@ -122,6 +122,7 @@ export function imageComposer({ form, input, submit, update, toast, resetCaption
     strip.classList.toggle('photo-failed', failed);
     progress.hidden = !encoding && !uploading;
     preview.hidden = encoding;
+    preview.alt = t('Staged photo preview');
     if (staged.previewUrl) preview.src = staged.previewUrl;
     else preview.removeAttribute('src');
     title.textContent = encoding ? t('Preparing photo and stripping metadata…') :

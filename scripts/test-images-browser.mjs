@@ -48,6 +48,14 @@ async function screenshots(width, height, variant) {
   const error = page.locator('#compose-error'), ready = page.locator('#composer-image-preview[src^="blob:"]');
   const shot = async id => {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, id);
+    // The composer error sits in normal flow inside the form and never covers the reply-limit bar.
+    const overlap = await page.evaluate(() => {
+      const error = document.querySelector('#compose-error'), limit = document.querySelector('#reply-limit');
+      if (!error?.textContent || !limit || limit.hidden) return false;
+      const a = error.getBoundingClientRect(), b = limit.getBoundingClientRect();
+      return getComputedStyle(error).position !== 'static' || (a.top < b.bottom && a.bottom > b.top && a.left < b.right && a.right > b.left);
+    });
+    assert.equal(overlap, false, id + ' compose error overlaps the reply-limit bar');
     await page.screenshot({ path: join(shotDir, variant + '-' + id + '.png'), animations: 'disabled' });
   };
   const api = async (path, init = {}) => {
@@ -128,6 +136,7 @@ async function screenshots(width, height, variant) {
     await caption.fill('레이아웃 확인용 사진입니다. 별도 텍스트로 작업을 요청할게요.');
     assert.equal(await page.locator('#workroom-non-transition-hint').isVisible(), false);
     assert.equal(await counter.isVisible(), true);
+    assert.equal(await page.locator('#composer-image-preview').getAttribute('alt'), '첨부 예정 사진 미리보기');
     assert.equal(await page.evaluate(() => Object.values(localStorage).some(value => /레이아웃 확인용|original-filename-private|blob:/.test(value))), false);
     await shot('V02');
     await caption.fill('한'.repeat(167));
@@ -194,6 +203,7 @@ async function screenshots(width, height, variant) {
       await shot(label);
     }
     await page.waitForFunction(() => !document.querySelector('#composer-image-retry').disabled);
+    await caption.fill('재시도 중에 입력한 사진 설명입니다. 같은 사진과 설명으로 중복 없이 복구됩니다.');
     let firstKey, secondKey;
     await page.route(uploadPath, async route => {
       firstKey = route.request().headers()['idempotency-key'];
@@ -267,6 +277,8 @@ async function screenshots(width, height, variant) {
     await card(denied.id).locator('.message-image-placeholder').filter({ hasText: '불러올 수 없습니다' }).waitFor();
     assert.equal(await card(expired.id).locator('.message-photo-content img').count(), 0);
     assert.equal(await card(denied.id).locator('.message-photo-content img').count(), 0);
+    for (const id of [expired.id, denied.id, showLandscape.id])
+      assert.equal(await card(id).locator('[data-photo-content]:visible').count(), 0, 'photo-only actions stay hidden on unavailable cards');
     assert.equal(await page.evaluate(async () => (await Promise.all((await caches.keys()).map(async key => (await (await caches.open(key)).keys()).map(req => req.url)))).flat().some(url => url.includes('/api/'))), false);
     await shot('V09');
     const locale = page.locator('select[data-language-switch]').first();
