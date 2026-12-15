@@ -32,5 +32,10 @@
         "MailboxHub"
       ]
     }
-  ]
+  ],
+  "triggers": {
+    "crons": [
+      "*/15 * * * *"
+    ]
+  }
 }
