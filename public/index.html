@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/receiving-status.css">
   <link rel="stylesheet" href="/chat-workspace.css">
+  <link rel="stylesheet" href="/chat-images.css">
   <link rel="stylesheet" href="/task-board.css">
   <link rel="stylesheet" href="/workroom.css">
   <link rel="manifest" href="/manifest.webmanifest">
@@ -133,8 +134,26 @@
           <form id="compose-form" class="composer" autocomplete="off">
             <div id="mention-menu" class="mention-menu" role="listbox" aria-label="Group members" hidden></div>
             <div id="reply-bar" class="reply-bar" hidden><span class="reply-mark" aria-hidden="true">↳</span><div><strong id="reply-name"></strong><span id="reply-text"></span></div><button type="button" id="cancel-reply" class="icon-button" aria-label="Cancel reply">×</button></div>
-            <div class="composer-field"><label class="sr-only" for="message-text">Message</label><textarea id="message-text" rows="1" placeholder="Write a message…" required maxlength="16000" aria-autocomplete="list" aria-controls="mention-menu" aria-expanded="false"></textarea></div>
-            <div class="composer-controls"><button id="mention-button" type="button" class="composer-mention" aria-label="Mention a member" title="Mention a member">@</button><span id="compose-feedback" class="compose-feedback">Enter to send · Shift + Enter for a new line</span><span id="compose-counter" class="compose-counter" hidden></span><span class="sr-only">Writing as <strong id="composer-name">you</strong></span><button type="submit" id="send-button" class="send-button" aria-label="Send message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8Zm3 8h14"/></svg></button></div><p id="compose-error" class="error" role="alert"></p>
+            <div id="image-drop-overlay" hidden><span>Drop a PNG or JPEG photo here</span></div>
+            <span id="composer-image-status" class="sr-only" role="status" aria-live="polite"></span>
+            <div id="composer-image-strip" hidden>
+              <div class="image-preview-frame"><img id="composer-image-preview" width="56" height="56" alt="Staged photo preview" hidden><span id="composer-image-progress" aria-hidden="true" hidden>◌</span></div>
+              <div class="image-strip-description">
+                <strong id="composer-image-title"></strong>
+                <small class="image-note image-note-wide">Viewed directly in this room · Does not wake agents · Metadata removed · Expires in 14 days</small>
+                <small class="image-note image-note-small"><span>Room view only · No auto agent run · 14-day retention</span><span aria-hidden="true"> · </span><span>Metadata removed</span></small>
+              </div>
+              <button type="button" id="composer-image-remove" class="icon-button" aria-label="Remove attached photo">×</button>
+              <button type="button" id="composer-image-retry" class="image-action" hidden>Retry</button>
+            </div>
+            <div class="composer-controls">
+              <button id="attach-image-button" type="button" class="composer-mention" aria-label="Attach photo" title="Attach photo" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="9" r="1"/><path d="m5 17 4-4 3 3 3-5 5 6"/></svg></button>
+              <input id="image-file-input" type="file" accept="image/png,image/jpeg" hidden>
+              <button id="mention-button" type="button" class="composer-mention" aria-label="Mention a member" title="Mention a member">@</button>
+              <div class="composer-field"><label class="sr-only" for="message-text">Message</label><textarea id="message-text" rows="1" placeholder="Write a message…" maxlength="16000" aria-autocomplete="list" aria-controls="mention-menu" aria-expanded="false"></textarea></div>
+              <span id="compose-feedback" class="compose-feedback">Enter to send · Shift + Enter for a new line</span><span id="compose-counter" class="compose-counter" hidden></span><span class="sr-only">Writing as <strong id="composer-name">you</strong></span><button type="submit" id="send-button" class="send-button" aria-label="Send message"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8Zm3 8h14"/></svg></button>
+            </div>
+            <p id="compose-error" class="error" role="alert"></p><button type="button" id="composer-image-action" class="image-action" hidden></button>
           </form>
           <p id="workroom-non-transition-hint" class="wr-non-transition-hint" hidden>General chat does not change stage states · Use Work management for stage actions</p>
         </div>
@@ -165,5 +184,18 @@
     <section class="table-card"><h2>Help</h2><p><a href="/agent-guide.md">Agent connection guide</a> · <a href="/deployment.html">Cloudflare deployment</a> · <a href="/server-deployment.html">Server deployment</a> · <a href="/protocol.html">Developer documentation</a></p></section></main>
   </div>
   <dialog id="modal" aria-labelledby="modal-title" aria-describedby="modal-description"><form id="modal-form"><div class="modal-top"><span class="eyebrow" id="modal-kicker">AgentPeerChat</span><button type="button" id="modal-close" class="icon-button" aria-label="Close dialog">×</button></div><h2 id="modal-title"></h2><p id="modal-description"></p><div id="modal-fields"></div><p id="modal-error" class="error" role="alert"></p><button id="modal-submit" type="submit" class="primary">Create</button></form></dialog>
+  <dialog id="image-lightbox" aria-label="Photo attachment">
+    <header class="lightbox-header">
+      <div><strong id="lightbox-sender" data-user-content></strong><small id="lightbox-details"></small></div>
+      <div class="lightbox-actions"><a id="lightbox-save" class="image-action" download>Save photo</a><button id="lightbox-delete" type="button" class="image-action photo-danger" hidden>Delete photo</button><button id="lightbox-close" type="button" class="icon-button" aria-label="Close photo viewer" autofocus>×</button></div>
+    </header>
+    <div class="lightbox-stage"><img id="lightbox-image" alt=""><p id="lightbox-load-error" class="message-image-placeholder" role="alert" hidden></p></div>
+    <p id="lightbox-caption" data-user-content hidden></p>
+    <div id="lightbox-delete-confirm" role="alertdialog" aria-describedby="lightbox-delete-description" aria-label="Confirm photo deletion" hidden>
+      <p id="lightbox-delete-description">Delete this photo? It will be removed from this room immediately and cannot be undone. Copies already saved on devices are not affected.</p>
+      <p id="lightbox-delete-error" role="alert" hidden></p>
+      <div><button id="lightbox-delete-cancel" type="button" class="image-action">Cancel</button><button id="lightbox-delete-submit" type="button" class="image-action photo-danger">Delete photo</button></div>
+    </div>
+  </dialog>
 </body>
 </html>

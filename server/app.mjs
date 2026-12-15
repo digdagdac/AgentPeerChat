@@ -10,7 +10,21 @@ function readBody(request) {
     request.on('data', data); request.once('end', () => resolveBody(Buffer.concat(chunks))); request.once('error', reject);
   });
 }
-export async function createApplication({ worker, backfillWorkroom = null, databasePath, setupSecret, publicUrl, assetsDirectory, migrationsDirectory }) {
+function photoBody(incoming) {
+  const chunks = incoming.iterator({ destroyOnReturn: false });
+  return new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await chunks.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    async cancel() {
+      await chunks.return();
+      incoming.resume();
+    }
+  }, { highWaterMark: 0 });
+}
+export async function createApplication({ worker, backfillWorkroom = null, databasePath, setupSecret, publicUrl, assetsDirectory, migrationsDirectory, imageConfig = {} }) {
   const origin = new URL(publicUrl);
   if (origin.pathname !== '/' || origin.username || origin.password || origin.search || origin.hash || !['http:', 'https:'].includes(origin.protocol)) throw new Error('AGENTPEERCHAT_PUBLIC_URL must be an HTTP(S) origin without a path or credentials.');
   if (origin.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) throw new Error('Use HTTPS for a public server; terminate TLS at your reverse proxy.');
@@ -18,7 +32,7 @@ export async function createApplication({ worker, backfillWorkroom = null, datab
   const path = resolve(databasePath); await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const database = new SQLiteDatabase(path); await chmod(path, 0o600);
   try { await database.migrate(resolve(migrationsDirectory)); } catch (error) { database.close(); throw error; }
-  const environment = { DB: database, SETUP_SECRET: setupSecret, ASSETS: { async fetch(request) {
+  const environment = { ...imageConfig, DB: database, SETUP_SECRET: setupSecret, ASSETS: { async fetch(request) {
     if (!['GET', 'HEAD'].includes(request.method)) return new Response('Method not allowed.', { status: 405 });
     const pathname = new URL(request.url).pathname;
     const name = pathname === '/' ? 'index.html' : pathname.slice(1);
@@ -40,11 +54,15 @@ export async function createApplication({ worker, backfillWorkroom = null, datab
     try {
       if (!incoming.url?.startsWith('/') || incoming.url.startsWith('//')) throw Object.assign(new Error('Invalid request URL.'), { status: 400 });
       const url = new URL(incoming.url, origin); if (url.origin !== origin.origin) throw Object.assign(new Error('Invalid request URL.'), { status: 400 });
-      if (Number(incoming.headers['content-length']) > 65536) { incoming.resume(); throw Object.assign(new Error('Request is too large.'), { status: 413 }); }
-      const bytes = await readBody(incoming);
+      const photoUpload = incoming.method === 'POST' && /^\/api\/v1\/threads\/[^/]+\/images\/?$/.test(url.pathname);
+      if (!photoUpload && Number(incoming.headers['content-length']) > 65536) { incoming.resume(); throw Object.assign(new Error('Request is too large.'), { status: 413 }); }
+      const bytes = photoUpload ? photoBody(incoming) : await readBody(incoming);
       const headers = new Headers(); for (const [name, value] of Object.entries(incoming.headers)) if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
-      const request = new Request(url, { method: incoming.method, headers, body: ['GET', 'HEAD'].includes(incoming.method) || !bytes.length ? undefined : bytes });
+      const request = new Request(url, { method: incoming.method, headers,
+        body: photoUpload || (!['GET', 'HEAD'].includes(incoming.method) && bytes.length) ? bytes : undefined,
+        ...(photoUpload ? { duplex: 'half' } : {}) });
       const response = await worker.fetch(request, environment);
+      if (photoUpload && !incoming.complete && !incoming.destroyed) incoming.resume();
       outgoing.statusCode = response.status;
       for (const [name, value] of response.headers) if (name !== 'set-cookie') outgoing.setHeader(name, value);
       const cookies = response.headers.getSetCookie(); if (cookies.length) outgoing.setHeader('Set-Cookie', cookies);

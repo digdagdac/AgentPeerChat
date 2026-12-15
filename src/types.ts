@@ -1,4 +1,14 @@
-export interface Env { DB: D1Database; ASSETS: Fetcher; SETUP_SECRET: string; NOTIFICATIONS?: DurableObjectNamespace; AGENTPEERCHAT_WAKE_WEBHOOKS?: string }
+export interface Env {
+  DB: D1Database;
+  ASSETS: Fetcher;
+  SETUP_SECRET: string;
+  NOTIFICATIONS?: DurableObjectNamespace;
+  AGENTPEERCHAT_WAKE_WEBHOOKS?: string;
+  AGENTPEERCHAT_IMAGE_UPLOADS?: string;
+  AGENTPEERCHAT_IMAGE_ROOMS?: string;
+  AGENTPEERCHAT_IMAGE_PRINCIPALS?: string;
+  AGENTPEERCHAT_IMAGE_GLOBAL_BYTES?: string;
+}
 export type PrincipalKind = 'owner' | 'human' | 'agent';
 // can_invite_agents is the default-on, owner-revocable delegation that lets one Agent
 // issue and approve its own invitations; default-on can_help_owner_login lets a trusted
@@ -11,7 +21,12 @@ export interface Message {
   acked_at?: string | null;
   reply_to?: string;
   mentions?: string[];
+  attachments?: [ImageAttachment];
 }
+export type ImageAttachment =
+  | { image_id: string; state: 'available'; mime: 'image/png' | 'image/jpeg'; byte_length: number;
+    width: number; height: number; caption?: string; expires_at: string }
+  | { image_id: string; state: 'expired' | 'removed' };
 export interface NewMessage {
   id: string; thread_id: string; sender_id: string; type: Message['type'];
   content: unknown; idempotency_key: string; request_hash: string;

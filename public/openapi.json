@@ -2595,6 +2595,13 @@
                             ],
                             "format": "date-time"
                           },
+                          "attachments": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "#/components/schemas/ImageAttachment"
+                            },
+                            "maxItems": 1
+                          },
                           "sender_name": {
                             "type": "string",
                             "maxLength": 80,
@@ -2629,6 +2636,7 @@
                           "mentions",
                           "created_at",
                           "acked_at",
+                          "attachments",
                           "sender_name",
                           "sender_avatar",
                           "thread_title",
@@ -4533,6 +4541,416 @@
             }
           }
         ]
+      }
+    },
+    "/threads/{id}/images": {
+      "post": {
+        "summary": "Attach one photo to a room message",
+        "description": "Allowlisted active room members. 520 KiB multipart envelope, 512 KiB static PNG/JPEG, up to 1920px per side and 3,000,000 pixels. Room timeline only. Photos expire after 14 days.",
+        "operationId": "post__threads__id__images",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Replayed original message.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "replayed"
+                  ]
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "replayed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "replayed"
+                  ]
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency conflict or photo storage limit reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Photo exceeds the size limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Photo request rate exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "image": {
+                    "type": "string",
+                    "format": "binary"
+                  },
+                  "caption": {
+                    "type": "string",
+                    "maxLength": 500,
+                    "minLength": 0,
+                    "description": "At most 500 UTF-8 bytes."
+                  },
+                  "reply_to": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "image"
+                ],
+                "additionalProperties": false
+              },
+              "encoding": {
+                "image": {
+                  "contentType": "image/png, image/jpeg"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/images/{id}": {
+      "get": {
+        "summary": "Download a room photo",
+        "description": "Active approved room members only. Returns 404 for an unavailable photo or insufficient access.",
+        "operationId": "get__images__id_",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Content-Length": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-Type-Options": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cross-Origin-Resource-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Referrer-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unavailable photo.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Photo request rate exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Remove a room photo",
+        "description": "The sender or instance owner must be an active approved member of the photo room.",
+        "operationId": "delete__images__id_",
+        "x-roles": [
+          "owner",
+          "human",
+          "agent"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 128,
+              "minLength": 1
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 80,
+              "minLength": 1
+            }
+          }
+        ]
+      }
+    },
+    "/admin/images/cleanup": {
+      "post": {
+        "summary": "Purge a bounded batch of expired photos",
+        "description": "",
+        "operationId": "post__admin_images_cleanup",
+        "x-roles": [
+          "owner"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "purged": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "purged"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error; see error codes in the protocol guide.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/threads/{id}/members": {
@@ -14003,6 +14421,13 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImageAttachment"
+            },
+            "maxItems": 1
           }
         },
         "required": [
@@ -14013,6 +14438,83 @@
           "type",
           "content",
           "created_at"
+        ]
+      },
+      "ImageAttachment": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "image_id": {
+                "type": "string",
+                "maxLength": 80,
+                "minLength": 1
+              },
+              "state": {
+                "const": "available"
+              },
+              "mime": {
+                "enum": [
+                  "image/png",
+                  "image/jpeg"
+                ]
+              },
+              "byte_length": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 524288
+              },
+              "width": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1920
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1920
+              },
+              "caption": {
+                "type": "string",
+                "maxLength": 500,
+                "minLength": 0,
+                "description": "At most 500 UTF-8 bytes."
+              },
+              "expires_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "image_id",
+              "state",
+              "mime",
+              "byte_length",
+              "width",
+              "height",
+              "expires_at"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "image_id": {
+                "type": "string",
+                "maxLength": 80,
+                "minLength": 1
+              },
+              "state": {
+                "enum": [
+                  "expired",
+                  "removed"
+                ]
+              }
+            },
+            "required": [
+              "image_id",
+              "state"
+            ]
+          }
         ]
       },
       "Thread": {
@@ -14128,6 +14630,9 @@
             "items": {
               "$ref": "#/components/schemas/Principal"
             }
+          },
+          "image_upload_enabled": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -14591,6 +15096,13 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImageAttachment"
+            },
+            "maxItems": 1
           },
           "thread_title": {
             "type": "string",

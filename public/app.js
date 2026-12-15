@@ -14,6 +14,7 @@ import { createTaskBoardHost } from './task-board-loader.js';
 import { createRoomWork } from './room-work.js';
 import { createWorkroomUI, formatThreadPreview } from './workroom.js';
 import { createReplyLimitStrip } from './reply-limit.js';
+import { createImageViewer } from './image-viewer.js';
 initLanguage();
 const $ = selector => document.querySelector(selector);
 const appBase = document.querySelector('meta[name="agentpeerchat-base"]')?.content ?? document.querySelector('meta[name="agentgram-base"]')?.content ?? '';
@@ -29,7 +30,22 @@ $('#chat-back').addEventListener('click', () => { $('#conversations').classList.
 const humanName = id => state.principals.find(p => p.id === id)?.name ?? id;
 const time = value => new Date(value).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' });
 const date = value => new Date(value).toLocaleDateString(getLocale(), { month: 'short', day: 'numeric' });
-const composer=createComposer({input:$('#message-text'),form:$('#compose-form'),popup:$('#mention-menu'),mentionButton:$('#mention-button'),replyBar:$('#reply-bar'),replyName:$('#reply-name'),replyText:$('#reply-text'),cancelReply:$('#cancel-reply'),feedback:$('#compose-feedback'),counter:$('#compose-counter'),getMembers:()=>state.members,getMe:()=>state.me,onSubmit:sendMessage});
+const composer=createComposer({input:$('#message-text'),form:$('#compose-form'),popup:$('#mention-menu'),mentionButton:$('#mention-button'),replyBar:$('#reply-bar'),replyName:$('#reply-name'),replyText:$('#reply-text'),cancelReply:$('#cancel-reply'),feedback:$('#compose-feedback'),counter:$('#compose-counter'),getMembers:()=>state.members,getMe:()=>state.me,onSubmit:sendMessage,toast,refresh,
+  viewOlder:()=>$('#message-list .message-photo')?.scrollIntoView({block:'center'})});
+const canDeletePhoto = message => message.attachments?.[0]?.state === 'available' &&
+  state.members.some(member => member.id === state.me?.id) &&
+  (state.me?.id === message.sender_id || state.me?.kind === 'owner');
+const photos = createImageViewer({ base: appBase, toast, openModal, canDelete: canDeletePhoto, name: humanName, time,
+  removePhoto: (id, key) => api('/images/' + encodeURIComponent(id), { method: 'DELETE', key }),
+  onRemoved(message) {
+    if (state.selected !== message.thread_id) return;
+    const current = state.messages.find(item => item.id === message.id);
+    if (current?.attachments?.length) {
+      current.attachments = [{ image_id: current.attachments[0].image_id, state: 'removed' }];
+      renderMessages();
+    }
+  }
+});
 const roomWork=createRoomWork({api:(path,options)=>api(path,options),t,root:$('#room-work'),me:()=>state.me,nameOf:humanName,openTask:id=>{state.pendingTask=id;void consumePendingTask();},onChange:()=>{if(state.messages.length)renderMessages(false);}});
 const workroom=createWorkroomUI({
   api:(path,options)=>api(path,options),
@@ -62,12 +78,12 @@ $('#show-archived').addEventListener('change',renderThreads);
 
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $('#toast').hidden = true; }, 4500); }
 async function api(path, options = {}) {
-  const { method = 'GET', data, key } = options;
+  const { method = 'GET', data, key, formData } = options;
   const headers = { ...(data === undefined ? {} : { 'Content-Type': 'application/json' }), ...(key ? { 'Idempotency-Key': key } : {}) };
-  const response = await fetch(`${appBase}/api/v1${path}`, { method, headers, body: data === undefined ? undefined : JSON.stringify(data), credentials: 'same-origin',signal:AbortSignal.timeout?.(15000) });
+  const response = await fetch(`${appBase}/api/v1${path}`, { method, headers, body: formData ?? (data === undefined ? undefined : JSON.stringify(data)), credentials: 'same-origin',signal:AbortSignal.timeout?.(15000) });
   let result = {};
   try { result = await response.json(); } catch {}
-  if (!response.ok) { const error = new Error(result.error?.message ?? t("Request failed.")); error.status = response.status; error.code = result.error?.code; throw error; }
+  if (!response.ok) { const error = new Error(result.error?.message ?? t("Request failed.")); error.status = response.status; error.code = result.error?.code; error.retryAfter = Number(response.headers.get('Retry-After')); throw error; }
   return result;
 }
 async function allPages(path, initial = '0') {
@@ -77,6 +93,8 @@ async function allPages(path, initial = '0') {
 }
 function authMode(mode) {
   chatSync.stop();
+  composer.reset();
+  photos.clear();
   receivingPage.reset();taskBoard.reset();workroom.clear();browserEvents.stop();notifications.stop();state.presence.clear();state.presenceAt=0;state.presenceAttempt=0;
   state.authMode = mode;
   $('.skip-link').href = '#onboarding'; $('#menu-toggle').hidden = true; $('#onboarding').hidden = false; $('#shell').hidden = true; $('#auth-error').textContent = '';
@@ -306,6 +324,7 @@ window.addEventListener('offline', receivingPage.availabilityChanged);
 window.addEventListener('online', taskBoard.availabilityChanged);
 window.addEventListener('offline', taskBoard.availabilityChanged);
 window.addEventListener('online', chatSync.availabilityChanged);
+window.addEventListener('online', composer.update);
 window.addEventListener('pagehide',()=>{composer.save();receivingPage.clearSecrets();});
 window.addEventListener('offline',()=>{state.presenceAt=0;if(state.me){renderThreads();renderPrincipals();renderMembers();renderChatPresence();}composer.update();chatSync.availabilityChanged();});
 $('#logout').addEventListener('click', async () => {
@@ -346,6 +365,7 @@ function renderThreads() {
 }
 async function selectThread(threadId) {
   $('#conversations').classList.add('chat-open');
+  photos.clear();
   composer.select(threadId); $('#jump-latest').hidden=true;
   try{localStorage.setItem('agentpeerchat.last-thread.'+state.me.id,threadId);}catch{}
   history.replaceState(null,'',location.pathname+location.search+'#thread='+encodeURIComponent(threadId));
@@ -361,7 +381,8 @@ async function selectThread(threadId) {
 }
 async function loadMessages(forceScroll = false) {
   const threadId = state.selected, cursor = state.cursor, me = state.me;
-  const result = await allPages(`/threads/${threadId}`, cursor);
+  const revalidatePhotos = state.messages.some(message => message.attachments?.[0]?.state === 'available');
+  const result = await allPages(`/threads/${threadId}`, revalidatePhotos ? '0' : cursor);
   if (state.me !== me || state.selected !== threadId || state.cursor !== cursor) return;
   $('#chat-title').textContent = chatName(result.last.thread,state.me.id);
   $('#chat-members').textContent = conversationSubtitle(result.last.thread);
@@ -377,9 +398,16 @@ async function loadMessages(forceScroll = false) {
   $('#add-members').hidden = result.last.thread.kind === 'direct';
   notifications.read(result.last.thread,{force:forceScroll});renderThreads();
   renderMembers();renderChatPresence();
-  if (result.items.length || forceScroll) {
-    state.messages.push(...result.items); state.cursor = result.next_cursor;
-    renderMessages(forceScroll);
+  if (result.items.length || forceScroll || revalidatePhotos) {
+    if (revalidatePhotos) {
+      const prior = JSON.stringify(state.messages);
+      state.messages = result.items;
+      state.cursor = result.next_cursor;
+      if (prior !== JSON.stringify(result.items)) renderMessages(forceScroll);
+    } else {
+      state.messages.push(...result.items); state.cursor = result.next_cursor;
+      renderMessages(forceScroll);
+    }
   }
   await loadActivity(threadId);
 }
@@ -460,33 +488,90 @@ async function messageReceipts(message) {
 }
 function renderMessages(forceScroll=false) {
   if(!state.currentThread)return;
+  photos.retain(state.messages);
   const list=$('#message-list'),scroll=list.scrollTop,atBottom=list.scrollHeight-scroll-list.clientHeight<100;
   const previousCount=list.querySelectorAll('.message').length;list.replaceChildren();
-  if(!state.messages.length){const empty=el('div','conversation-start');empty.append(conversationAvatar(state.currentThread),el('h2','',chatName(state.currentThread,state.me.id)),el('p','',t('A fresh conversation. Send the first message.')));list.append(empty);}
+  if(!state.messages.length){const empty=el('div','conversation-start');empty.append(conversationAvatar(state.currentThread),el('h2','',chatName(state.currentThread,state.me.id)),el('p','',t(state.currentThread.image_upload_enabled === true ? 'Start the conversation with a text message or a PNG or JPEG photo.' : 'A fresh conversation. Send the first message.')));list.append(empty);}
   let previousDay,previous;
   const byId=new Map(state.messages.map(message=>[message.id,message]));
   for(const message of state.messages){
     const day=new Date(message.created_at).toLocaleDateString(getLocale()),continued=day===previousDay&&previous?.sender_id===message.sender_id&&!message.reply_to&&new Date(message.created_at)-new Date(previous.created_at)<300000;
     if(day!==previousDay){const separator=el('div','date-separator');separator.append(el('span','',date(message.created_at)));list.append(separator);previousDay=day;}
     const person=state.principals.find(p=>p.id===message.sender_id),name=person?.name||message.sender_id;
+    const photo = message.attachments?.[0];
     const article=el('article','message'+(continued?' message-continued':'')+(message.sender_id===state.me?.id?' message-own':'')+(message.mentions?.includes(state.me?.id)?' message-addressed':''));article.dataset.messageId=message.id;article.tabIndex=0;
+    if (photo) article.classList.add('message-photo');
     const avatar=personAvatar(person||{id:message.sender_id,name});avatar.setAttribute('aria-hidden','true');article.append(avatar);
     const body=el('div','message-body'),meta=el('div','message-meta');meta.append(el('strong','',name));
     if(person?.kind==='agent')meta.append(el('span','agent-label',t('Agent')));
     const timestamp=el('time','',time(message.created_at));timestamp.title=new Date(message.created_at).toLocaleString(getLocale());timestamp.dateTime=message.created_at;meta.append(timestamp);body.append(meta);
     if(message.reply_to){const original=byId.get(message.reply_to),quote=el('button','message-quote');quote.type='button';quote.append(el('span','quote-arrow','↳'),el('strong','',original?humanName(original.sender_id):t('Reply')),el('span','',original?(typeof original.content==='string'?original.content:JSON.stringify(original.content)):t('View original message')));quote.addEventListener('click',()=>{const target=list.querySelector(`[data-message-id="${message.reply_to}"]`);target?.scrollIntoView({behavior:'smooth',block:'center'});target?.classList.add('message-highlight');setTimeout(()=>target?.classList.remove('message-highlight'),1400);});body.append(quote);}
     const bubble=el('div','bubble');
-    if(message.type==='text')bubble.append(renderText(message.content,message.mentions,state.principals));
+    if(photo) bubble.append(photos.card(message));
+    else if(message.type==='text')bubble.append(renderText(message.content,message.mentions,state.principals));
     else if(message.type==='json'){bubble.classList.add('structured-message');const pre=el('pre','message-code');pre.append(el('code','',JSON.stringify(message.content,null,2)));bubble.append(pre);}
     else {const link=el('a','artifact-link',message.type==='artifact'?(message.content.name||message.content.url):message.content);link.href=message.type==='artifact'?message.content.url:message.content;link.target='_blank';link.rel='noopener noreferrer';bubble.append(link);if(message.type==='artifact'){bubble.classList.add('artifact-message');bubble.prepend(el('span','artifact-icon','↗'));}}
     body.append(bubble);
     const footer=el('div','message-id'),receipt=el('button','receipt-button',receiptLabel(message.id));receipt.type='button';receipt.setAttribute('aria-label',t('Message details'));receipt.addEventListener('click',()=>messageReceipts(message));footer.append(receipt);const linked=roomWork.chips(message.id);if(linked)body.append(linked);body.append(footer);
-    const actions=el('div','message-actions'),reply=el('button','message-action',t('Reply')),copy=el('button','message-action',t('Copy'));reply.type=copy.type='button';reply.disabled=$('#compose-form').hidden;reply.setAttribute('aria-label',t('Reply to {0}',name));reply.addEventListener('click',()=>composer.reply(message));copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(typeof message.content==='string'?message.content:JSON.stringify(message.content,null,2));toast(t('Message copied'));}catch{toast(t('Could not copy this message'));}});actions.append(reply,copy);if(roomWork.canMakeTask()){const make=el('button','message-action',t('Make task'));make.type='button';make.addEventListener('click',async()=>{try{const task=await roomWork.makeTask(message);if(task)toast(t('Task created'));}catch(error){toast(error.message);}});actions.append(make);}article.append(body,actions);list.append(article);previous=message;
+    const actions = el('div','message-actions');
+    const reply = el('button','message-action',t('Reply'));
+    reply.type = 'button';
+    reply.disabled = $('#compose-form').hidden;
+    reply.setAttribute('aria-label',t('Reply to {0}',name));
+    reply.addEventListener('click',()=>composer.reply(message));
+    actions.append(reply);
+    if (!photo || photo.caption) {
+      const copy = el('button','message-action',t('Copy'));
+      copy.type = 'button';
+      if (photo) copy.dataset.photoContent = '';
+      copy.addEventListener('click',async()=>{
+        try {
+          await navigator.clipboard.writeText(photo?.caption ?? (typeof message.content === 'string' ? message.content : JSON.stringify(message.content,null,2)));
+          toast(t('Message copied'));
+        } catch { toast(t('Could not copy this message')); }
+      });
+      actions.append(copy);
+    }
+    if (canDeletePhoto(message)) {
+      const remove = el('button', 'message-action photo-danger', t('Delete photo'));
+      remove.type = 'button';
+      remove.dataset.photoContent = '';
+      remove.addEventListener('click', () => photos.confirmFromMessage(message));
+      actions.append(remove);
+    }
+    if (roomWork.canMakeTask() && (!photo || photo.caption)) {
+      const make = el('button','message-action',t('Make task'));
+      make.type = 'button';
+      if (photo) make.dataset.photoContent = '';
+      make.addEventListener('click',async()=>{
+        try {
+          const task = await roomWork.makeTask(message, photo?.caption);
+          if(task)toast(t('Task created'));
+        } catch(error){ toast(error.message); }
+      });
+      actions.append(make);
+    }
+    article.append(body,actions);list.append(article);previous=message;
   }
   if(atBottom||forceScroll){list.scrollTop=list.scrollHeight;$('#jump-latest').hidden=true;}else{list.scrollTop=scroll;if(state.messages.length>previousCount)$('#jump-latest').hidden=false;}
 }
 async function sendMessage() {
   const threadId=state.selected,content=$('#message-text').value,payload=composer.payload();
+  if (threadId && composer.photos.active()) {
+    const attempt = composer.photos.begin(content, payload.reply_to);
+    if (!attempt) return;
+    try { await api(`/threads/${encodeURIComponent(threadId)}/images`, { method: 'POST', ...attempt }); }
+    catch (error) {
+      if (composer.photos.finish(attempt.token, error)) {
+        if (error.status === 401) { state.me = null; authMode('login'); toast(t('Your session expired. Sign in again.')); }
+        else if (error.status === 403 || error.status === 404) void refresh();
+      }
+      return;
+    }
+    if (composer.photos.finish(attempt.token)) composer.sent();
+    await refresh();
+    return;
+  }
   if(!content.trim()||!threadId||!state.members.some(p=>p.id===state.me.id)&&state.currentThread?.kind==='direct')return;
   const signature=JSON.stringify({threadId,content,...payload});
   if($('#compose-form').dataset.pendingSignature!==signature){$('#compose-form').dataset.pendingSignature=signature;$('#compose-form').dataset.pendingKey=crypto.randomUUID();}
