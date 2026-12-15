@@ -43,7 +43,11 @@ export function createImageViewer({ base, removePhoto, onRemoved, toast, openMod
     failure.hidden = true;
     const url = imageUrl(base, photo.image_id);
     find('lightbox-sender').textContent = name(message.sender_id);
-    find('lightbox-details').textContent = `${time(message.created_at)} · ${metadata(photo)}`;
+    const details = find('lightbox-details'), expiry = document.createElement('span');
+  expiry.className = 'photo-expiry';
+  expiry.textContent = expires(photo);
+  details.textContent = `${time(message.created_at)} · ${photoSize(photo)} · `;
+  details.append(expiry);
     image.alt = photo.caption || t('Photo attachment');
     image.hidden = false;
     loadFailure.hidden = true;

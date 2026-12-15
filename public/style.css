@@ -184,7 +184,7 @@ input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--accent)}
 .send-button:hover{background:#6572de}
 .send-button svg{width:19px;height:19px}
 #compose-error:empty{display:none}
-#compose-error{position:absolute;bottom:100%;left:0;margin-bottom:8px;background:var(--base);padding:8px 12px;border-radius:4px}
+#compose-error{position:static;margin:0 10px 8px;background:var(--base);padding:8px 12px;border-radius:4px;overflow-wrap:anywhere}
 .observe-actions{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:8px 24px 22px;background:#2b2d33;border:1px solid #43464f;border-radius:7px;padding:14px 16px;flex-shrink:0}
 .observe-actions span{font-size:11px;line-height:1.5;color:#b7bdcc}
 .observe-actions button{flex-shrink:0;font-size:11px;min-height:36px}

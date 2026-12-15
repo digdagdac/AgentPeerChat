@@ -28,7 +28,7 @@ export const photoStrings = [
   ['Could not read this image file. It may be damaged or unsupported.', '사진 파일을 읽을 수 없습니다. 파일이 손상되었거나 지원하지 않는 형식입니다.', '无法读取图片，文件可能已损坏或不受支持。'],
   ['Photo captions can be up to 500 bytes.', '사진 설명은 최대 500바이트까지 입력할 수 있습니다.', '图片说明最多可输入 500 字节。'],
   ['Photo storage limit reached. Delete older photos or wait for 14-day expiration.', '사진 저장 공간 한도에 도달했습니다. 기존 사진을 삭제하거나 14일 보관 만료 후 다시 시도해 주세요.', '图片存储空间已满。请删除旧图片或等待 14 天保留期结束。'],
-  ['Too many photo requests. Try again in {0}.', '사진 요청이 너무 많습니다. {0} 후 다시 시도해 주세요.', '图片请求过多，请在 {0}后重试。'],
+  ['Too many photo requests. Try again in {0}.', '사진 요청이 너무 많습니다. {0} 후 다시 시도해 주세요.', '图片请求过多，请在 {0} 后重试。'],
   ['This upload conflicted with an earlier request. Refresh the conversation and try again.', '이전 전송 요청과 충돌했습니다. 방을 새로고침한 뒤 다시 시도해 주세요.', '与之前的上传请求冲突。请刷新对话并重试。'],
   ['You do not have permission to upload photos in this conversation.', '이 대화에 사진을 올릴 권한이 없습니다.', '你无权在此对话中上传图片。'],
   ['Your session expired. Sign in again.', '세션이 만료되었습니다. 다시 로그인해 주세요.', '会话已过期，请重新登录。'],
