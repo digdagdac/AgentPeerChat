@@ -177,8 +177,14 @@ async function screenshots(width, height, variant) {
     await dispatchFiles('paste', [dirty]);
     await ready.waitFor();
     await remove.click();
+    const typed = '사진 거절 뒤에도 남아야 하는 입력 중인 글';
+    await caption.fill(typed);
     await selectFile(Buffer.from('GIF89a'), 'image/gif');
     await error.filter({ hasText: '정적 PNG 또는 JPEG' }).waitFor();
+    assert.equal(await caption.inputValue(), typed, 'an unsupported file must not wipe typed text');
+    assert.equal(await page.evaluate(text => Object.values(localStorage).some(value => value.includes(text)), typed), true,
+      'the text draft survives an unsupported file');
+    await caption.fill('');
     await shot('V05-format');
     await page.evaluate(() => {
       const transfer = new DataTransfer();

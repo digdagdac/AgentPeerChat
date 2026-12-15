@@ -146,8 +146,9 @@ export function imageComposer({ form, input, submit, update, toast, resetCaption
     if (!enabled || busy) return;
     const target = threadId, token = ++encodeToken;
     const valid = () => token === encodeToken && threadId === target;
+    // Typed text stays a normal draft until the photo passes validation and re-encoding.
+    const first = !staged;
     if (staged?.previewUrl) previous = staged;
-    if (!staged) discardDraft();
     staged = { state: 'encoding' };
     retryAt = 0;
     showError();
@@ -162,13 +163,13 @@ export function imageComposer({ form, input, submit, update, toast, resetCaption
       if (previous?.previewUrl) URL.revokeObjectURL(previous.previewUrl);
       live.textContent = t(previous ? 'Replaced the staged photo with the new one.' : 'Photo ready to send');
       previous = null;
+      if (first) discardDraft();
       staged = { ...result, sha256, previewUrl: URL.createObjectURL(result.blob), state: 'ready' };
     } catch (failure) {
       if (!valid()) return;
       const reason = [unsupported, oversized].includes(failure.message) ? failure.message : damaged;
       staged = previous;
       previous = null;
-      if (!staged) resetCaption();
       showError(reason);
     }
     update();
