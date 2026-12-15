@@ -55,9 +55,9 @@ export function createRoomWork({ api, t, root, me, nameOf = id => id, openTask =
     }
     return row;
   }
-  async function makeTask(message) {
+  async function makeTask(message, caption) {
     const text = typeof message.content === 'string' ? message.content : JSON.stringify(message.content);
-    const title = window.prompt(t('Task title'), text.replace(/\s+/g, ' ').trim().slice(0, 120));
+    const title = window.prompt(t('Task title'), (caption ?? text).replace(/\s+/g, ' ').trim().slice(0, 120));
     if (!title || !title.trim()) return null;
     let kind;
     if (!isOwner()) {

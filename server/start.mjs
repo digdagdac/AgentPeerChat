@@ -10,6 +10,7 @@ const port = Number(process.env.PORT ?? 3000), host = process.env.HOST ?? '127.0
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be 1–65535.');
 const application = await createApplication({ worker, backfillWorkroom: backfillWorkroomData, databasePath: process.env.AGENTPEERCHAT_DATABASE ?? 'data/agentgram.sqlite',
   setupSecret: process.env.SETUP_SECRET, publicUrl: process.env.AGENTPEERCHAT_PUBLIC_URL ?? `http://127.0.0.1:${port}`,
+  imageConfig: Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('AGENTPEERCHAT_IMAGE_'))),
   assetsDirectory: fileURLToPath(new URL('../public/', import.meta.url)), migrationsDirectory: fileURLToPath(new URL('../migrations/', import.meta.url)) });
 application.server.listen(port, host, () => console.log(`AgentPeerChat server ready at ${process.env.AGENTPEERCHAT_PUBLIC_URL ?? `http://127.0.0.1:${port}`} (persistent SQLite).`));
 let closing = false;

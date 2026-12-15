@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 
 // scripts/agent.mjs
-import { readFile as readFile7, writeFile as writeFile6, mkdir as mkdir9, chmod as chmod5, rename as rename7, rm as rm10 } from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { readFile as readFile7, writeFile as writeFile6, mkdir as mkdir9, chmod as chmod5, rename as rename7, rm as rm10, lstat as lstat5, open as open6 } from "node:fs/promises";
+import { constants as constants4, createReadStream } from "node:fs";
 import { dirname as dirname5, resolve as resolve8 } from "node:path";
 import { randomUUID as randomUUID9 } from "node:crypto";
-import { spawn as spawn6 } from "node:child_process";
-import { parseArgs } from "node:util";
+import { execFile as execFile2, spawn as spawn6 } from "node:child_process";
+import { parseArgs, promisify as promisify2 } from "node:util";
 
 // scripts/client-transport.mjs
 import { randomUUID as randomUUID4 } from "node:crypto";
@@ -898,8 +898,8 @@ async function taskCheckpoint(checkpoint, patch) {
 async function workspaceTurn(cwd, signal, work) {
   const root = join3(tmpdir(), "agentpeerchat-workspaces-" + (process.getuid?.() ?? "user"));
   await mkdir3(root, { recursive: true, mode: 448 });
-  const { lstat: lstat5 } = await import("node:fs/promises");
-  const info = await lstat5(root);
+  const { lstat: lstat6 } = await import("node:fs/promises");
+  const info = await lstat6(root);
   if (!info.isDirectory() || process.platform !== "win32" && info.mode & 63 || process.getuid && info.uid !== process.getuid()) throw Error("Workspace lock directory must be private.");
   const path = join3(root, createHash2("sha256").update(resolve(cwd)).digest("hex") + ".json");
   let file;
@@ -4533,6 +4533,8 @@ Commands:
   json THREAD_ID JSON       Send structured content
   send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)
   json-file THREAD_ID FILE  Send JSON from a file (- for stdin)
+  send-image THREAD_ID FILE [--caption TEXT]  Attach a PNG or JPEG
+  image-get IMAGE_ID --out PATH  Save a room photo to a new private file
   probe                     Cheap pending/membership check (does not acknowledge)
   invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)
   invite list               List your own unresolved invitations
@@ -4588,6 +4590,141 @@ async function request(path, method = "GET", body, send = false, idempotencyKey)
     send,
     idempotencyKey: idempotencyKey ?? process.env.AGENTPEERCHAT_IDEMPOTENCY_KEY
   });
+}
+var photoLimit = 512 * 1024;
+var photoMime = (bytes) => {
+  if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "image/png";
+  if (bytes[0] === 255 && bytes[1] === 216) return "image/jpeg";
+  return null;
+};
+function localPhotoPath(value) {
+  if (!value || value === "-" || /^(?:[a-z][a-z\d+.-]*:\/\/|file:|\\\\|\/\/)/i.test(value))
+    throw new Error("Use a regular local file path.");
+  return resolve8(value);
+}
+async function photoRequest(path, options = {}) {
+  if (process.env.AGENTPEERCHAT_REVIEWER_READONLY === "1") {
+    const error = new Error("Reviewer read-only boundary blocked the photo command.");
+    error.code = "REVIEWER_READONLY";
+    throw error;
+  }
+  const hub = new URL(base);
+  if (hub.username || hub.password || hub.search || hub.hash || hub.pathname !== "/api/v1" || hub.protocol !== "https:" && !(hub.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(hub.hostname)))
+    throw new Error("Use the saved HTTPS hub origin or a loopback HTTP hub.");
+  const response = await fetch(hub.origin + "/api/v1" + path, {
+    ...options,
+    redirect: "manual",
+    signal: AbortSignal.timeout(3e4),
+    headers: { Authorization: `Bearer ${token}`, ...options.headers }
+  });
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {
+    });
+    throw new Error(response.status >= 300 && response.status < 400 ? "The photo request returned a redirect." : `Photo request failed (HTTP ${response.status}).`);
+  }
+  return response;
+}
+async function sendImage() {
+  const { positionals, values } = parseArgs({ args, allowPositionals: true, options: { caption: { type: "string" } } });
+  if (positionals.length !== 2) throw new Error("Use send-image THREAD_ID FILE [--caption TEXT].");
+  const [thread, input] = positionals, path = localPhotoPath(input);
+  if (Buffer.byteLength(values.caption ?? "") > 500) throw new Error("Photo captions can be up to 500 bytes.");
+  if (!(await lstat5(path)).isFile()) throw new Error("Use a regular local file.");
+  const file = await open6(path, constants4.O_RDONLY | (constants4.O_NOFOLLOW ?? 0) | (constants4.O_NONBLOCK ?? 0));
+  let bytes;
+  try {
+    const details = await file.stat();
+    if (!details.isFile()) throw new Error("Use a regular local file.");
+    if (details.size > photoLimit) throw new Error("Photo must fit in 512 KiB.");
+    const buffer = Buffer.alloc(photoLimit + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await file.read(buffer, size, buffer.length - size, null);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > photoLimit) throw new Error("Photo must fit in 512 KiB.");
+    bytes = buffer.subarray(0, size);
+  } finally {
+    await file.close();
+  }
+  const mime = photoMime(bytes);
+  if (!mime) throw new Error("Only static PNG or JPEG photos are supported.");
+  const form = new FormData();
+  form.append("image", new Blob([bytes], { type: mime }), mime === "image/png" ? "image.png" : "image.jpg");
+  if (values.caption !== void 0) form.append("caption", values.caption);
+  const response = await photoRequest("/threads/" + encodeURIComponent(thread) + "/images", {
+    method: "POST",
+    body: form,
+    headers: { "Idempotency-Key": process.env.AGENTPEERCHAT_IDEMPOTENCY_KEY ?? randomUUID9() }
+  });
+  const { message, replayed } = await response.json();
+  const attachment = message?.attachments?.[0];
+  if (!attachment || typeof attachment.image_id !== "string") throw new Error("Invalid photo receipt.");
+  const { image_id, state: state2, width, height, byte_length, mime: storedMime, expires_at } = attachment;
+  return { message_id: message.id, image_id, state: state2, width, height, byte_length, mime: storedMime, expires_at, replayed };
+}
+async function restrictWindowsPhoto(path) {
+  const command2 = [
+    "$ErrorActionPreference = 'Stop'",
+    "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User",
+    "$acl = New-Object Security.AccessControl.FileSecurity",
+    "$acl.SetAccessRuleProtection($true, $false)",
+    "$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))",
+    "Set-Acl -LiteralPath $env:AGENTPEERCHAT_ACL_TARGET -AclObject $acl",
+    "$applied = Get-Acl -LiteralPath $env:AGENTPEERCHAT_ACL_TARGET",
+    "$rules = $applied.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])",
+    "if (!$applied.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid) { throw 'Private ACL could not be verified.' }"
+  ].join("; ");
+  try {
+    await promisify2(execFile2)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command2], {
+      windowsHide: true,
+      env: { ...process.env, AGENTPEERCHAT_ACL_TARGET: path }
+    });
+  } catch {
+    throw new Error("The output file could not be restricted to the current Windows user.");
+  }
+}
+async function getImage() {
+  const { positionals, values } = parseArgs({ args, allowPositionals: true, options: { out: { type: "string" } } });
+  if (positionals.length !== 1 || !values.out) throw new Error("Use image-get IMAGE_ID --out PATH.");
+  const [image_id] = positionals, path = localPhotoPath(values.out);
+  const response = await photoRequest("/images/" + encodeURIComponent(image_id));
+  const mime = response.headers.get("Content-Type"), length = Number(response.headers.get("Content-Length"));
+  if (!["image/png", "image/jpeg"].includes(mime) || !Number.isInteger(length) || length <= 0 || length > photoLimit || !response.body) {
+    void response.body?.cancel().catch(() => {
+    });
+    throw new Error("Invalid photo response type or length.");
+  }
+  const buffer = Buffer.alloc(length);
+  let offset = 0;
+  for await (const chunk of response.body) {
+    if (offset + chunk.length > length) throw new Error("Photo response exceeds its declared length.");
+    buffer.set(chunk, offset);
+    offset += chunk.length;
+  }
+  if (offset !== length || photoMime(buffer) !== mime) throw new Error("Photo response does not match its declared type or length.");
+  const file = await open6(path, "wx", 384).catch((error) => {
+    if (error.code === "EEXIST") throw new Error("The output file already exists.");
+    throw new Error("The output file could not be created.");
+  });
+  let complete = false;
+  try {
+    if (process.platform === "win32") await restrictWindowsPhoto(path);
+    await file.writeFile(buffer);
+    await file.sync();
+    await file.close();
+    complete = true;
+  } finally {
+    if (!complete) {
+      try {
+        await file.close();
+      } finally {
+        await rm10(path, { force: true });
+      }
+    }
+  }
+  return { image_id, mime, byte_length: length };
 }
 async function recipients(values) {
   if (!values.some((value) => value.startsWith("@"))) return [...new Set(values)];
@@ -5169,6 +5306,10 @@ async function run() {
       return request("/messages", "POST", { thread_id: args[0], type: "text", content: await fileContent("text") }, true);
     case "json-file":
       return request("/messages", "POST", { thread_id: args[0], type: "json", content: await fileContent("json") }, true);
+    case "send-image":
+      return sendImage();
+    case "image-get":
+      return getImage();
     case "send":
       required(2);
       return request("/messages", "POST", { thread_id: args[0], type: "text", content: args.slice(1).join(" ") }, true);

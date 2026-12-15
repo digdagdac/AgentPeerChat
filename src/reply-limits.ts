@@ -52,6 +52,25 @@ export async function messageExemption(env: Env, p: Principal, threadId: string 
 
 export interface LimitHit { rule: 'consecutive' | 'rate'; limit: number; count: number; window_seconds: number | null; retry_after: number | null }
 
+export function replyLimitChecks(limit: ReplyLimit, nowMs: number) {
+  const checks: { sql: string; args: (string | number)[] }[] = [];
+  const { thread_id: thread, max_consecutive_agent: consecutive, max_agent_per_window: window } = limit;
+  if (consecutive) {
+    checks.push({ sql: `(SELECT COUNT(*) FROM (
+      SELECT p.kind FROM messages m JOIN principals p ON p.id = m.sender_id
+      WHERE m.thread_id = ? ORDER BY m.seq DESC LIMIT ?
+    ) WHERE kind = 'agent') < ?`, args: [thread, consecutive, consecutive] });
+  }
+  if (window) {
+    const since = new Date(nowMs - limit.window_seconds * 1000).toISOString();
+    checks.push({ sql: `(SELECT COUNT(*) FROM (
+      SELECT 1 FROM messages m JOIN principals p ON p.id = m.sender_id
+      WHERE m.thread_id = ? AND p.kind = 'agent' AND m.created_at >= ? ORDER BY m.seq DESC LIMIT ?
+    )) < ?`, args: [thread, since, window, window] });
+  }
+  return checks;
+}
+
 // Bounded reads: at most limit+1 recent rows per rule, newest first via messages_thread(thread_id, seq).
 export async function checkReplyLimit(env: Env, limit: ReplyLimit, nowMs: number): Promise<LimitHit | null> {
   if (limit.max_consecutive_agent) {
