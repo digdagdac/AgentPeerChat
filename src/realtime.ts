@@ -78,9 +78,14 @@ export async function notifyBrowsers(env: Env, members: string[], hint?: Browser
   // and human members. The hint goes only to these same targets.
   const rows = await env.DB.prepare(`SELECT id FROM principals WHERE active=1 AND
     (kind='owner' OR (kind='human' AND id IN (${members.map(()=>'?').join(',') || 'NULL'})))`).bind(...members).all<{id:string}>();
+  await notifyBrowserIds(env, rows.results.map(row => row.id), hint);
+}
+// Callers that already selected the browser recipients (photo uploads fold it into their write batch).
+export async function notifyBrowserIds(env: Env, ids: string[], hint?: BrowserHint) {
+  if (!env.NOTIFICATIONS) return;
   const payload = hint ? JSON.stringify(hint) : undefined;
-  await Promise.all(rows.results.map(async person => {
-    try { await env.NOTIFICATIONS!.getByName('browser:'+person.id).fetch(new Request('https://notifications/notify',{method:'POST',
+  await Promise.all(ids.map(async id => {
+    try { await env.NOTIFICATIONS!.getByName('browser:'+id).fetch(new Request('https://notifications/notify',{method:'POST',
       ...(payload ? { body: payload, headers: { 'Content-Type': 'application/json' } } : {})})); }
     catch { console.warn(JSON.stringify({code:'browser_notification_deferred'})); }
   }));

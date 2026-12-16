@@ -1,7 +1,7 @@
-import { checkReceiverFence } from './receiver';
-import { checkReplyLimit, limitedResponse, readLimit, recordLimited, replyLimitChecks } from './reply-limits';
+import { notifyBrowserIds } from './realtime';
+import { checkReplyLimit, limitedResponse, recordLimited, replyLimitChecks, type ReplyLimit } from './reply-limits';
 import { fail, hash, id, owner, str, validToken, type Identity } from './security';
-import { D1MessageStore } from './store';
+import { D1MessageStore, decodeMessage, type MessageRow } from './store';
 import { imageTooLarge, MAX_CAPTION_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_ENVELOPE, sanitizeImage } from './image-format';
 import type { Env, ImageAttachment, Message } from './types';
 
@@ -94,19 +94,37 @@ function retryResponse(resetsAt: number) {
   return json({ error: { code: 'image_rate_limited', message: 'Too many photo requests.' } }, 429,
     { 'Retry-After': String(Math.max(1, Math.ceil((resetsAt - Date.now()) / 1000))) });
 }
-async function takeRate(env: Env, rates: Rate[]) {
-  const cte = rateRows(rates), args = rates.flat();
-  const [existing] = await env.DB.batch<{ retry: number | null }>([
-    env.DB.prepare(`${cte} SELECT MAX(r.resets_at) AS retry ${rateHits}`).bind(...args),
-    env.DB.prepare(`${cte} ${rateWrite} WHERE NOT EXISTS (SELECT 1 ${rateHits}) ${increment}`).bind(...args)
-  ]);
-  return existing.results[0]?.retry ?? null;
+
+// Base64 TEXT keeps the no-KV fallback (Node SQLite, D1 without IMAGE_KV) off D1's slow
+// JSON int-array BLOB path. Native toBase64/fromBase64 when present, plain fallback otherwise.
+type Base64Bytes = Uint8Array & { toBase64?: () => string };
+const nativeFromBase64 = (Uint8Array as unknown as { fromBase64?: (text: string) => Uint8Array<ArrayBuffer> }).fromBase64;
+function toBase64(bytes: Uint8Array) {
+  const native = (bytes as Base64Bytes).toBase64;
+  if (typeof native === 'function') return native.call(bytes);
+  let text = '';
+  for (let at = 0; at < bytes.length; at += 0x8000) text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return btoa(text);
+}
+function fromBase64(text: string): Uint8Array<ArrayBuffer> {
+  if (typeof nativeFromBase64 === 'function') return nativeFromBase64(text);
+  const binary = atob(text), bytes = new Uint8Array(binary.length);
+  for (let at = 0; at < binary.length; at++) bytes[at] = binary.charCodeAt(at);
+  return bytes;
 }
 
-async function imageForm(request: Request) {
-  const type = request.headers.get('Content-Type') ?? '';
-  if (!/^multipart\/form-data\s*;/i.test(type)) fail(415, 'content_type', 'Use multipart/form-data.');
-  if (Number(request.headers.get('Content-Length')) > MAX_IMAGE_ENVELOPE) imageTooLarge();
+const invalidMultipart = (): never => fail(400, 'invalid_multipart', 'The multipart photo could not be read.');
+// Reads the envelope with one native copy when Content-Length is declared; chunked bodies
+// keep the incremental capped reader so an untrusted stream cannot exceed the envelope.
+async function readEnvelope(request: Request): Promise<Uint8Array<ArrayBuffer>> {
+  const declared = request.headers.get('Content-Length');
+  if (Number(declared) > MAX_IMAGE_ENVELOPE) imageTooLarge();
+  if (declared !== null && /^\d+$/.test(declared.trim())) {
+    if (!request.body) return fail(400, 'invalid_multipart', 'A multipart photo is required.');
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    if (bytes.length > MAX_IMAGE_ENVELOPE) imageTooLarge();
+    return bytes;
+  }
   const reader = request.body?.getReader();
   if (!reader) return fail(400, 'invalid_multipart', 'A multipart photo is required.');
   const bytes = new Uint8Array(MAX_IMAGE_ENVELOPE);
@@ -123,47 +141,115 @@ async function imageForm(request: Request) {
       size += value.length;
     }
   } finally { reader.releaseLock(); }
-  let form: FormData;
-  try {
-    form = await new Response(bytes.subarray(0, size), { headers: { 'Content-Type': type } }).formData();
-  } catch { return fail(400, 'invalid_multipart', 'The multipart photo could not be read.'); }
-  const seen = new Set<string>();
-  for (const [field] of form) {
-    if (!['image', 'caption', 'reply_to'].includes(field) || seen.has(field))
+  return bytes.subarray(0, size);
+}
+
+function findBytes(haystack: Uint8Array, needle: Uint8Array, from: number) {
+  for (let at = haystack.indexOf(needle[0], from); at >= 0 && at + needle.length <= haystack.length; at = haystack.indexOf(needle[0], at + 1)) {
+    let index = 1;
+    while (index < needle.length && haystack[at + index] === needle[index]) index++;
+    if (index === needle.length) return at;
+  }
+  return -1;
+}
+interface FormPart { name: string; file: boolean; type: string; start: number; end: number }
+const headerBreak = textEncoder.encode('\r\n\r\n');
+// Strict RFC 7578 multipart/form-data over the received bytes, without copying the photo.
+// Only what this endpoint needs: form-data parts with a quoted or token name, optional filename.
+function multipartParts(body: Uint8Array, contentType: string) {
+  const boundary = /;\s*boundary=(?:"([^"\r\n]{1,70})"|([^\s;"]{1,70}))\s*(?:;|$)/i.exec(contentType);
+  const marker = boundary?.[1] ?? boundary?.[2];
+  if (!marker) return invalidMultipart();
+  const opening = textEncoder.encode('--' + marker), delimiter = textEncoder.encode('\r\n--' + marker);
+  if (findBytes(body.subarray(0, opening.length), opening, 0) !== 0) invalidMultipart();
+  const parts: FormPart[] = [], decoder = new TextDecoder();
+  for (let at = opening.length; ;) {
+    if (body[at] === 45 && body[at + 1] === 45) return parts;
+    while (body[at] === 32 || body[at] === 9) at++;
+    if (body[at] !== 13 || body[at + 1] !== 10 || parts.length >= 8) invalidMultipart();
+    const headerEnd = findBytes(body, headerBreak, at);
+    if (headerEnd < 0 || headerEnd - at > 4096) invalidMultipart();
+    let name: string | null = null, file = false, type = '';
+    for (const line of decoder.decode(body.subarray(at + 2, Math.max(at + 2, headerEnd))).split('\r\n')) {
+      if (!line) continue;
+      const colon = line.indexOf(':');
+      if (colon < 1) invalidMultipart();
+      const header = line.slice(0, colon).trim().toLowerCase(), value = line.slice(colon + 1).trim();
+      if (header === 'content-type') type = value.toLowerCase();
+      if (header !== 'content-disposition') continue;
+      if (!/^form-data\s*(;|$)/i.test(value)) invalidMultipart();
+      for (const param of value.matchAll(/;\s*([A-Za-z*]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]*))/g)) {
+        const key = param[1].toLowerCase();
+        if (key === 'name') name = (param[2] ?? param[3]).replace(/\\(.)/g, '$1');
+        if (key === 'filename' || key === 'filename*') file = true;
+      }
+    }
+    if (name === null) invalidMultipart();
+    const end = findBytes(body, delimiter, headerEnd + 4);
+    if (end < 0) invalidMultipart();
+    parts.push({ name: name!, file, type, start: headerEnd + 4, end });
+    at = end + delimiter.length;
+  }
+}
+
+async function imageForm(request: Request) {
+  const type = request.headers.get('Content-Type') ?? '';
+  if (!/^multipart\/form-data\s*;/i.test(type)) fail(415, 'content_type', 'Use multipart/form-data.');
+  const body = await readEnvelope(request);
+  const parts = multipartParts(body, type);
+  const form = new Map<string, FormPart>();
+  for (const part of parts) {
+    if (!['image', 'caption', 'reply_to'].includes(part.name) || form.has(part.name))
       fail(400, 'invalid_multipart', 'Send one photo and optional caption and reply fields.');
-    seen.add(field);
+    form.set(part.name, part);
   }
   const photo = form.get('image');
-  if (!photo || typeof photo === 'string') return fail(400, 'invalid_image', 'Send one photo.');
-  if (photo.size > MAX_IMAGE_BYTES) imageTooLarge();
-  const caption = form.get('caption');
-  if (caption !== null && (typeof caption !== 'string' || textEncoder.encode(caption).length > MAX_CAPTION_BYTES))
+  if (!photo?.file) return fail(400, 'invalid_image', 'Send one photo.');
+  if (photo.end - photo.start > MAX_IMAGE_BYTES) imageTooLarge();
+  const text = (part: FormPart) => new TextDecoder().decode(body.subarray(part.start, part.end));
+  const captionPart = form.get('caption');
+  const caption = captionPart && !captionPart.file ? text(captionPart) : null;
+  if (captionPart && (captionPart.file || textEncoder.encode(caption!).length > MAX_CAPTION_BYTES))
     return fail(400, 'invalid_caption', 'Photo captions can be up to 500 bytes.');
   const reply = form.get('reply_to');
-  const replyTo = reply === null ? null : str(reply, 'reply_to', 80);
-  return { image: sanitizeImage(new Uint8Array(await photo.arrayBuffer()), photo.type), caption: caption || null, replyTo };
+  const replyTo = reply === undefined ? null : str(reply.file ? null : text(reply), 'reply_to', 80);
+  return { image: sanitizeImage(body.subarray(photo.start, photo.end), photo.type), caption: caption || null, replyTo };
 }
 
 const storedImage = `FROM message_images i JOIN messages m
   ON m.id = i.message_id AND m.thread_id = i.thread_id AND m.sender_id = i.sender_id`;
 
+// One D1 batch after authentication: existence/ACL, read rate check, metadata, then the
+// rate increment. Bytes come from IMAGE_KV only after D1 has authorized this viewer.
 async function getPhoto(request: Request, env: Env, viewer: Identity, imageId: string) {
   const origin = request.headers.get('Origin'), site = request.headers.get('Sec-Fetch-Site');
   if ((origin && origin !== new URL(request.url).origin) || site === 'cross-site' || site === 'same-site') return notFound();
   if (!principalAllowed(env, viewer)) return notFound();
+  const nowMs = Date.now(), now = new Date(nowMs).toISOString(), kv = env.IMAGE_KV;
   const active = `WHERE i.image_id = ? AND i.removed_at IS NULL AND i.purged_at IS NULL AND i.expires_at > ?
     AND i.thread_id IN (SELECT value FROM json_each(?)) AND ${memberAccess('i.thread_id')}`;
-  const args = (now: string) => [imageId, now, JSON.stringify(allowList(env.AGENTPEERCHAT_IMAGE_ROOMS)), ...viewerArgs(viewer, now)];
-  if (!await env.DB.prepare(`SELECT 1 ${storedImage} ${active}`).bind(...args(new Date().toISOString())).first()) return notFound();
-  const now = Date.now(), retry = await takeRate(env, [
-    rate('read-minute', viewer.principal.id, now, minute, 30), rate('read-day', '', now, day, 5000)
+  const args = [imageId, now, JSON.stringify(allowList(env.AGENTPEERCHAT_IMAGE_ROOMS)), ...viewerArgs(viewer, now)];
+  const rates = [rate('read-minute', viewer.principal.id, nowMs, minute, 30), rate('read-day', '', nowMs, day, 5000)];
+  const cte = rateRows(rates);
+  const [gate, found] = await env.DB.batch<{ found: number; retry: number | null } & Pick<ImageRow, 'mime' | 'byte_length'> & { payload?: string }>([
+    env.DB.prepare(`${cte} SELECT EXISTS (SELECT 1 ${storedImage} ${active}) AS found, (SELECT MAX(r.resets_at) ${rateHits}) AS retry`)
+      .bind(...rates.flat(), ...args),
+    env.DB.prepare(`${cte} SELECT i.mime, i.byte_length${kv ? '' : ', b.payload'} ${storedImage}
+      ${kv ? '' : 'JOIN image_payloads b ON b.image_id = i.image_id'} ${active} AND NOT EXISTS (SELECT 1 ${rateHits})`)
+      .bind(...rates.flat(), ...args),
+    env.DB.prepare(`${cte} ${rateWrite} WHERE EXISTS (SELECT 1 ${storedImage} ${active}) AND NOT EXISTS (SELECT 1 ${rateHits}) ${increment}`)
+      .bind(...rates.flat(), ...args)
   ]);
-  if (retry) return retryResponse(retry);
-  const row = await env.DB.prepare(`SELECT i.mime, i.byte_length, b.payload ${storedImage}
-    JOIN image_payloads b ON b.image_id = i.image_id ${active}`)
-    .bind(...args(new Date().toISOString())).first<Pick<ImageRow, 'mime' | 'byte_length'> & { payload: number[] | Uint8Array }>();
+  if (!gate.results[0]?.found) return notFound();
+  if (gate.results[0].retry) return retryResponse(gate.results[0].retry);
+  const row = found.results[0];
   if (!row) return notFound();
-  const bytes = new Uint8Array(row.payload);
+  let bytes: Uint8Array<ArrayBuffer>;
+  if (kv) {
+    const stored = await kv.get(imageId, 'arrayBuffer');
+    if (!stored) return notFound();
+    bytes = new Uint8Array(stored);
+  } else bytes = fromBase64(row.payload ?? '');
   if (bytes.length !== row.byte_length) throw new Error('Image payload length mismatch');
   return new Response(bytes, { headers: {
     'Content-Type': row.mime, 'Content-Length': String(bytes.length),
@@ -187,17 +273,23 @@ function purgeStatements(env: Env, target: string, args: string[], now: string, 
       WHERE (scope, subject) IN (SELECT scope, subject FROM deltas)`).bind(...args),
     env.DB.prepare(`DELETE FROM image_payloads WHERE image_id IN (SELECT image_id FROM (${picked}))`).bind(...args),
     env.DB.prepare(`UPDATE message_images SET purged_at = ?, caption = NULL${removed ? ', removed_at = ?' : ''}
-      WHERE image_id IN (SELECT image_id FROM (${picked}))`).bind(...(removed ? [now, now] : [now]), ...args)
+      WHERE image_id IN (SELECT image_id FROM (${picked})) RETURNING image_id`).bind(...(removed ? [now, now] : [now]), ...args)
   ];
 }
+// D1 is committed first, so the photo already reads as 404 everywhere; the KV delete only frees bytes.
+async function dropStoredBytes(env: Env, ids: string[]) {
+  if (env.IMAGE_KV) await Promise.all(ids.map(imageId => env.IMAGE_KV!.delete(imageId)
+    .catch(() => console.warn(JSON.stringify({ code: 'image_bytes_delete_deferred' })))));
+}
 
+// Expired KV bytes need no delete: each put carries an absolute expiration at the D1 expires_at.
 export async function cleanupImages(env: Env, nowMs = Date.now()) {
   const results = await env.DB.batch([
     ...purgeStatements(env, 'expires_at <= ?', [new Date(nowMs).toISOString()], new Date(nowMs).toISOString(), false),
     env.DB.prepare(`DELETE FROM image_rates WHERE (scope, subject, resets_at) IN
       (SELECT scope, subject, resets_at FROM image_rates WHERE resets_at <= ? ORDER BY resets_at LIMIT 256)`).bind(nowMs)
   ]);
-  return { purged: results[2].meta.changes };
+  return { purged: results[2].results.length };
 }
 
 async function deletePhoto(request: Request, env: Env, viewer: Identity, imageId: string, notify: (thread: string) => Promise<void>) {
@@ -217,27 +309,60 @@ async function deletePhoto(request: Request, env: Env, viewer: Identity, imageId
     ...purgeStatements(env, `${eligible} AND image_id = (${receipt}) AND expires_at > ?`,
       [...args, principal.id, key, now], now, true)
   ]);
+  if (removed.results.length) await dropStoredBytes(env, removed.results.map(row => row.image_id));
   if (!access.results.length) return notFound();
   if (previous.results[0]?.image_id && previous.results[0].image_id !== imageId) return conflict();
-  if (removed.meta.changes) await notify(access.results[0].thread_id).catch(() => {});
+  if (removed.results.length) await notify(access.results[0].thread_id).catch(() => {});
   return json({ ok: true });
 }
 
-async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread: string, notify: () => Promise<void>) {
-  const principal = viewer.principal;
+const storageFull = (): never => fail(409, 'image_storage_full', 'Photo storage limit reached. Delete older photos or wait for 14-day expiration.');
+const browserRecipients = `SELECT id FROM principals WHERE active = 1 AND (kind = 'owner' OR (kind = 'human'
+  AND id IN (SELECT principal_id FROM thread_members WHERE thread_id = ?)))`;
+
+// Workers Free CPU budget (10 ms): one pre-gate D1 batch before reading the body, one write
+// batch after it, photo bytes in IMAGE_KV (binary, no D1 JSON serialization). Without
+// IMAGE_KV the bytes stay inside the same atomic D1/SQLite batch as Base64 TEXT.
+async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread: string) {
+  const principal = viewer.principal, kv = env.IMAGE_KV;
   // The allowlists survive closing uploads, so known receipts and existing images can still be read.
   if (!roomAllowed(env, thread) || !principalAllowed(env, viewer)) return uploadDenied();
   const key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128), start = Date.now();
-  const maySend = await env.DB.prepare(`SELECT ${memberAccess('?')} AS allowed,
-    (SELECT id FROM messages WHERE sender_id = ? AND idempotency_key = ?) AS receipt`)
-    .bind(thread, ...viewerArgs(viewer, new Date(start).toISOString()), principal.id, key)
-    .first<{ allowed: number; receipt: string | null }>();
-  if (!maySend?.allowed || (!uploadsOpen(env) && !maySend.receipt)) return uploadDenied();
-  if (principal.kind === 'agent') await checkReceiverFence(request, env, principal);
-  const attemptRetry = await takeRate(env, [
-    rate('attempt-hour', principal.id, start, hour, 32), rate('attempt-day', '', start, day, 800)
+  const startIso = new Date(start).toISOString(), open = uploadsOpen(env);
+  const fence = principal.kind === 'agent' ? request.headers.get('X-AgentPeerChat-Receiver') : null;
+  const receiptSql = 'SELECT id, request_hash FROM messages WHERE sender_id = ? AND idempotency_key = ?';
+  const lease = 'EXISTS (SELECT 1 FROM receiver_leases WHERE principal_id = ? AND fence = ? AND expires_at > ?)';
+  const leaseArgs = fence ? [principal.id, fence, start] : [];
+  const attempts = [rate('attempt-hour', principal.id, start, hour, 32), rate('attempt-day', '', start, day, 800)];
+  const quotas = [rate('upload-hour', principal.id, start, hour, 8),
+    rate('upload-day', principal.id, start, day, 20), rate('upload-global', '', start, day, 200)];
+  // An attempt is counted only for a member that may send here and still holds its receiver lease.
+  const attemptGuard = `${memberAccess('?')} AND ${open ? '1' : `EXISTS (${receiptSql})`} AND ${fence ? lease : '1'}`;
+  const attemptArgs = [thread, ...viewerArgs(viewer, startIso), ...(open ? [] : [principal.id, key]), ...leaseArgs];
+  type Gate = { allowed: number; receipt_id: string | null; receipt_hash: string | null; lease: number;
+    retry: number | null; upload_retry: number | null; p_images: number | null; p_bytes: number | null; t_bytes: number | null; g_bytes: number | null };
+  const [gateResult, , limitResult] = await env.DB.batch<Gate & ReplyLimit>([
+    env.DB.prepare(`${rateRows(attempts)}, quota(scope, subject, resets_at, max_count) AS (VALUES ${quotas.map(() => '(?, ?, ?, ?)').join(',')})
+      SELECT ${memberAccess('?')} AS allowed,
+      (SELECT id FROM messages WHERE sender_id = ? AND idempotency_key = ?) AS receipt_id,
+      (SELECT request_hash FROM messages WHERE sender_id = ? AND idempotency_key = ?) AS receipt_hash,
+      ${fence ? lease : '1'} AS lease,
+      (SELECT MAX(r.resets_at) ${rateHits}) AS retry,
+      (SELECT MAX(q.resets_at) FROM quota q JOIN image_rates saved USING (scope, subject, resets_at) WHERE saved.count >= q.max_count) AS upload_retry,
+      (SELECT images FROM image_storage WHERE scope = 'principal' AND subject = ?) AS p_images,
+      (SELECT bytes FROM image_storage WHERE scope = 'principal' AND subject = ?) AS p_bytes,
+      (SELECT bytes FROM image_storage WHERE scope = 'thread' AND subject = ?) AS t_bytes,
+      (SELECT bytes FROM image_storage WHERE scope = 'global' AND subject = '') AS g_bytes`)
+      .bind(...attempts.flat(), ...quotas.flat(), thread, ...viewerArgs(viewer, startIso), principal.id, key, principal.id, key,
+        ...leaseArgs, principal.id, principal.id, thread),
+    env.DB.prepare(`${rateRows(attempts)} ${rateWrite} WHERE NOT EXISTS (SELECT 1 ${rateHits}) AND ${attemptGuard} ${increment}`)
+      .bind(...attempts.flat(), ...attemptArgs),
+    ...(principal.kind === 'agent' ? [env.DB.prepare('SELECT * FROM room_reply_limits WHERE thread_id = ?').bind(thread)] : [])
   ]);
-  if (attemptRetry) return retryResponse(attemptRetry);
+  const gate = gateResult.results[0];
+  if (!gate?.allowed || (!open && !gate.receipt_id)) return uploadDenied();
+  if (fence && !gate.lease) fail(409, 'receiver_lease_lost', 'This receiver no longer owns the processing lease.');
+  if (gate.retry) return retryResponse(gate.retry);
   const { image, caption, replyTo } = await imageForm(request);
   const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', image.bytes)), b => b.toString(16).padStart(2, '0')).join('');
   const fingerprint = await hash(JSON.stringify(['image', thread, digest, image.mime, caption, replyTo]));
@@ -250,22 +375,31 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
     if (!message.attachments?.length) return notFound();
     return json({ message, replayed: true });
   };
-  const receipt = env.DB.prepare('SELECT id, request_hash FROM messages WHERE sender_id = ? AND idempotency_key = ?').bind(principal.id, key);
-  const previous = await receipt.first<{ id: string; request_hash: string }>();
-  if (previous) return replay(previous);
-  if (!uploadsOpen(env)) return uploadDenied();
+  const receipt = env.DB.prepare(receiptSql).bind(principal.id, key);
+  if (gate.receipt_id) return replay({ id: gate.receipt_id, request_hash: gate.receipt_hash ?? '' });
+  if (!open) return uploadDenied();
 
-  try { await cleanupImages(env); } catch { console.warn(JSON.stringify({ code: 'image_expiry_deferred' })); }
+  const size = image.bytes.length, cap = globalCap(env);
+  // Read-only pre-checks so a rejected upload never spends a KV write; the write batch re-decides.
+  if (kv && gate.upload_retry) return retryResponse(gate.upload_retry);
+  const full = (gate.p_images ?? 0) >= 40 || (gate.p_bytes ?? 0) + size > 16 * MiB ||
+    (gate.t_bytes ?? 0) + size > 32 * MiB || (gate.g_bytes ?? 0) + size > cap;
+  // The Node server has no cron, so it keeps purging expired photos on upload; Workers rely
+  // on the */15 cron and purge here only when a cap is actually reached.
+  let purged = 0;
+  if (!kv || full) {
+    try { purged = (await cleanupImages(env)).purged; } catch { console.warn(JSON.stringify({ code: 'image_expiry_deferred' })); }
+  }
+  if (kv && full && !purged) return storageFull();
   const nowMs = Date.now(), now = new Date(nowMs).toISOString();
   const imageId = id('img'), messageId = id('msg');
   const rates = [rate('upload-hour', principal.id, nowMs, hour, 8),
     rate('upload-day', principal.id, nowMs, day, 20), rate('upload-global', '', nowMs, day, 200)];
-  const size = image.bytes.length;
-  const limit = principal.kind === 'agent' ? await readLimit(env, thread) : null;
+  const limit = principal.kind === 'agent' ? (limitResult?.results[0] as ReplyLimit | undefined) ?? null : null;
   const checks = limit ? replyLimitChecks(limit, nowMs) : [];
   const replyGate = checks.length ? `WHEN NOT (${checks.map(check => check.sql).join(' AND ')}) THEN -4` : '';
   const bindings = [thread, ...viewerArgs(viewer, now), thread, principal.id, replyTo, replyTo, thread,
-    ...checks.flatMap(check => check.args), ...rates.flat(), principal.id, size, thread, size, size, globalCap(env)];
+    ...checks.flatMap(check => check.args), ...rates.flat(), principal.id, size, thread, size, size, cap];
   const decision = `SELECT CASE WHEN NOT ${memberAccess('?')} OR
       NOT EXISTS (SELECT 1 FROM thread_members peer JOIN principals pp ON pp.id = peer.principal_id
         WHERE peer.thread_id = ? AND pp.active = 1 AND pp.id != ?) THEN -1
@@ -277,58 +411,75 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
       OR COALESCE((SELECT bytes FROM image_storage WHERE scope = 'global' AND subject = ''), 0) + ? > ? THEN -3
     ELSE 1 END AS permission`;
   const saved = 'EXISTS (SELECT 1 FROM messages WHERE id = ?)';
-  const fence = principal.kind === 'agent' ? request.headers.get('X-AgentPeerChat-Receiver') : null;
-  const boundDecision = env.DB.prepare(decision).bind(...bindings);
-  const expiry = new Date(nowMs + 14 * day).toISOString();
+  const expiresMs = nowMs + 14 * day, expiry = new Date(expiresMs).toISOString();
+  if (kv) {
+    // Absolute expiration matches D1 expires_at, so expiry needs no KV delete operations.
+    try { await kv.put(imageId, image.bytes, { expiration: Math.ceil(expiresMs / 1000) }); }
+    catch {
+      console.warn(JSON.stringify({ code: 'image_bytes_write_failed' }));
+      return fail(503, 'image_storage_unavailable', 'Photo storage is temporarily unavailable. Try again later.');
+    }
+  }
   const batch = [
-    boundDecision,
+    env.DB.prepare(decision).bind(...bindings),
     env.DB.prepare('INSERT INTO messages(id, thread_id, sender_id, type, content, idempotency_key, request_hash, reply_to, created_at) ' +
       `SELECT ?, ?, ?, 'text', ?, ?, ?, ?, ? WHERE (${decision}) = 1
-      ${fence ? "AND EXISTS (SELECT 1 FROM receiver_leases WHERE principal_id = ? AND fence = ? AND expires_at > ?)" : ''}`)
+      ${fence ? `AND ${lease}` : ''} RETURNING *`)
       .bind(messageId, thread, principal.id, JSON.stringify('[사진 첨부]'), key, fingerprint, replyTo, now, ...bindings,
         ...(fence ? [principal.id, fence, nowMs] : [])),
     env.DB.prepare(`INSERT INTO message_images(image_id, message_id, thread_id, sender_id, mime, width, height, byte_length, sha256, caption, expires_at)
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${saved}`)
       .bind(imageId, messageId, thread, principal.id, image.mime, image.width, image.height, size, digest, caption, expiry, messageId),
-    env.DB.prepare(`INSERT INTO image_payloads(image_id, payload) SELECT ?, ? WHERE ${saved}`)
-      .bind(imageId, image.bytes, messageId),
     env.DB.prepare(`WITH targets AS (SELECT sender_id, thread_id, byte_length FROM message_images WHERE image_id = ?), charges AS (${scopes})
       ${charge} SELECT scope, subject, byte_length, 1 FROM charges WHERE true
       ON CONFLICT (scope, subject) DO UPDATE SET bytes = bytes + excluded.bytes, images = images + 1`).bind(imageId),
     env.DB.prepare(`${rateRows(rates)} ${rateWrite} WHERE ${saved} ${increment}`).bind(...rates.flat(), messageId),
     env.DB.prepare(`UPDATE threads SET message_count = message_count + 1, last_message_seq = (SELECT seq FROM messages WHERE id = ?)
-      WHERE id = ? AND ${saved}`).bind(messageId, thread, messageId)
+      WHERE id = ? AND ${saved}`).bind(messageId, thread, messageId),
+    ...(kv ? [] : [env.DB.prepare(`INSERT INTO image_payloads(image_id, payload) SELECT ?, ? WHERE ${saved}`)
+      .bind(imageId, toBase64(image.bytes), messageId)]),
+    // Last: the browser recipients, so notifying needs no further D1 round trip.
+    ...(env.NOTIFICATIONS ? [env.DB.prepare(`${browserRecipients} AND ${saved}`).bind(thread, messageId)] : [])
   ];
-  try {
-    const [gate, inserted] = await env.DB.batch<{ permission: number }>(batch);
-    if (!inserted.meta.changes) {
-      const raced = await receipt.first<{ id: string; request_hash: string }>();
-      if (raced) return replay(raced);
-      switch (gate.results[0]?.permission) {
-        case -1: return uploadDenied();
-        case -2: return fail(404, 'not_found', 'Message not found.');
-        case -4: {
-          const hit = limit && await checkReplyLimit(env, limit, nowMs);
-          if (hit) { await recordLimited(env, thread, principal.id, hit, now); return limitedResponse(hit); }
-          return json({ error: { code: 'auto_reply_limited', message: 'This room limits agent messages.' } }, 429, { 'Retry-After': '1' });
-        }
-        case -3: return fail(409, 'image_storage_full', 'Photo storage limit reached. Delete older photos or wait for 14-day expiration.');
-        case 0: {
-          const hit = await env.DB.prepare(`${rateRows(rates)} SELECT MAX(r.resets_at) AS retry ${rateHits}`)
-            .bind(...rates.flat()).first<{ retry: number | null }>();
-          return retryResponse(hit?.retry ?? nowMs + 1000);
-        }
-        default: return fail(409, 'receiver_lease_lost', 'This receiver no longer owns the processing lease.');
-      }
-    }
-  } catch (error) {
-    const raced = await receipt.first<{ id: string; request_hash: string }>();
+  // A KV object without its committed D1 row is unreachable (D1 authorizes every read) and
+  // self-expires; it is still deleted right away so rejected uploads leave no bytes behind.
+  const rollback = () => kv ? dropStoredBytes(env, [imageId]) : Promise.resolve();
+  let results: D1Result<Record<string, unknown>>[];
+  try { results = await env.DB.batch<Record<string, unknown>>(batch); }
+  catch (error) {
+    const raced = await receipt.first<{ id: string; request_hash: string }>().catch(() => null);
+    if (raced?.id !== messageId) await rollback();
     if (raced) return replay(raced);
     throw error;
   }
-  const message = (await store.get(messageId))!;
-  await addImageAttachments(env, viewer, thread, [message]);
-  await notify().catch(() => console.warn(JSON.stringify({ code: 'image_notification_deferred' })));
+  const [gateRow, inserted] = results;
+  const row = inserted.results[0] as MessageRow | undefined;
+  if (!row) {
+    await rollback();
+    const raced = await receipt.first<{ id: string; request_hash: string }>();
+    if (raced) return replay(raced);
+    switch ((gateRow.results[0] as { permission?: number } | undefined)?.permission) {
+      case -1: return uploadDenied();
+      case -2: return fail(404, 'not_found', 'Message not found.');
+      case -4: {
+        const hit = limit && await checkReplyLimit(env, limit, nowMs);
+        if (hit) { await recordLimited(env, thread, principal.id, hit, now); return limitedResponse(hit); }
+        return json({ error: { code: 'auto_reply_limited', message: 'This room limits agent messages.' } }, 429, { 'Retry-After': '1' });
+      }
+      case -3: return storageFull();
+      case 0: {
+        const hit = await env.DB.prepare(`${rateRows(rates)} SELECT MAX(r.resets_at) AS retry ${rateHits}`)
+          .bind(...rates.flat()).first<{ retry: number | null }>();
+        return retryResponse(hit?.retry ?? nowMs + 1000);
+      }
+      default: return fail(409, 'receiver_lease_lost', 'This receiver no longer owns the processing lease.');
+    }
+  }
+  const message = decodeMessage(row);
+  message.attachments = [attachment({ image_id: imageId, message_id: messageId, sender_id: principal.id, thread_id: thread,
+    mime: image.mime, byte_length: size, width: image.width, height: image.height, caption, expires_at: expiry, removed_at: null }, now)];
+  if (env.NOTIFICATIONS) await notifyBrowserIds(env, results.at(-1)!.results.map(person => String(person.id)))
+    .catch(() => console.warn(JSON.stringify({ code: 'image_notification_deferred' })));
   return json({ message, replayed: false }, 201);
 }
 
@@ -338,7 +489,7 @@ export async function imageRoutes(request: Request, env: Env, path: string, view
     return json(await cleanupImages(env));
   }
   const upload = /^\/threads\/([^/]+)\/images$/.exec(path);
-  if (upload && request.method === 'POST') return uploadPhoto(request, env, viewer, upload[1], () => notify(upload[1]));
+  if (upload && request.method === 'POST') return uploadPhoto(request, env, viewer, upload[1]);
   const image = /^\/images\/([^/]+)$/.exec(path);
   if (image && request.method === 'GET') return getPhoto(request, env, viewer, image[1]);
   if (image && request.method === 'DELETE') return deletePhoto(request, env, viewer, image[1], notify);

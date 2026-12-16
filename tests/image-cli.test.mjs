@@ -1,4 +1,4 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer, request as httpRequest } from 'node:http';
@@ -91,7 +91,7 @@ test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', 
   assert.equal(receipt.mime, 'image/jpeg');
   assert.equal(receipt.byte_length, jpeg.length);
   assert.doesNotMatch(sent.stdout, /private-holiday-name|base64|payload/);
-  const stored = Buffer.from(db.prepare('SELECT payload FROM image_payloads WHERE image_id = ?').get(receipt.image_id).payload);
+  const stored = Buffer.from(db.prepare('SELECT payload FROM image_payloads WHERE image_id = ?').get(receipt.image_id).payload, 'base64');
   assert.deepEqual(stored, jpeg);
   for (const marker of [privateMetadata, 'Exif', 'adobe', 'Photoshop', 'private-holiday-name']) assert.equal(stored.includes(Buffer.from(marker)), false, marker);
   assert.equal(JSON.stringify(db.prepare('SELECT * FROM message_images').all()).includes('private-holiday-name'), false);

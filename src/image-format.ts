@@ -27,13 +27,46 @@ function crc32(bytes: Uint8Array, start: number, end: number) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+// Workers Free caps CPU at 10 ms, and a cold 512 KiB JS CRC loop alone can take 5-10 ms.
+// src/worker.ts (Wrangler entry) registers the static slicing-by-8 src/crc32.wasm (scripts/build-crc32-wasm.mjs);
+// Node and tests keep the JS loop. Memory: bytes 0..8191 hold eight tables, payload from 8192.
+const WASM_BASE = 8192;
+let wasmCrc: { heap: Uint8Array; crc32: (start: number, end: number) => number } | null = null;
+export function registerCrc32Wasm(module: WebAssembly.Module) {
+  const exports = new WebAssembly.Instance(module).exports as { memory: WebAssembly.Memory; crc32: (start: number, end: number) => number };
+  const tables = new Uint32Array(exports.memory.buffer, 0, 8 * 256);
+  tables.set(crcTable);
+  for (let i = 256; i < tables.length; i++) tables[i] = (tables[i - 256] >>> 8) ^ crcTable[tables[i - 256] & 255];
+  wasmCrc = { heap: new Uint8Array(exports.memory.buffer), crc32: exports.crc32 };
+}
+// Returns a CRC function over `input` offsets; the WASM path copies the payload once.
+function crcOver(input: Uint8Array): (start: number, end: number) => number {
+  const wasm = wasmCrc;
+  if (!wasm || input.length > wasm.heap.length - WASM_BASE) return (start, end) => crc32(input, start, end);
+  wasm.heap.set(input, WASM_BASE);
+  return (start, end) => wasm.crc32(start, end) >>> 0;
+}
+
+// Copies only when a segment is dropped; an already-clean upload is returned without a second buffer.
+function sanitizedWriter(input: Uint8Array<ArrayBuffer>, prefix: number) {
+  let output: Uint8Array<ArrayBuffer> | null = null, written = prefix;
+  return {
+    keep(start: number, end: number) {
+      if (!output && start === written) { written = end; return; }
+      if (!output) { output = new Uint8Array(input.length); output.set(input.subarray(0, written)); }
+      output.set(input.subarray(start, end), written);
+      written += end - start;
+    },
+    bytes: () => (output ?? input).subarray(0, written)
+  };
+}
+
 const depths = new Map([[0, [1, 2, 4, 8, 16]], [2, [8, 16]], [3, [1, 2, 4, 8]], [4, [8, 16]], [6, [8, 16]]]);
 const colorChunks = new Map([['gAMA', 4], ['cHRM', 32], ['sRGB', 1], ['pHYs', 9]]);
-function png(input: Uint8Array): SanitizedImage {
+function png(input: Uint8Array<ArrayBuffer>): SanitizedImage {
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
-  const output = new Uint8Array(input.length);
-  output.set(pngSignature);
-  let written = 8, color = -1, depth = 0, palette = 0, dataLength = 0, dataEnded = false;
+  const output = sanitizedWriter(input, 8), checksum = crcOver(input);
+  let color = -1, depth = 0, palette = 0, dataLength = 0, dataEnded = false;
   let started = false, zlibHeader = 0;
   let size: Size | undefined;
   const seen = new Set<string>();
@@ -43,7 +76,7 @@ function png(input: Uint8Array): SanitizedImage {
     if (end > input.length) malformed();
     const type = String.fromCharCode(input[at + 4], input[at + 5], input[at + 6], input[at + 7]);
     if (!/^[A-Za-z]{2}[A-Z][A-Za-z]$/.test(type) || (!size && type !== 'IHDR')) malformed();
-    if (view.getUint32(crc) !== crc32(input, at + 4, crc)) malformed();
+    if (view.getUint32(crc) !== checksum(at + 4, crc)) malformed();
     if (started && type !== 'IDAT') dataEnded = true;
     let keep = true;
     switch (type) {
@@ -66,8 +99,8 @@ function png(input: Uint8Array): SanitizedImage {
       case 'IEND':
         if (length !== 0 || dataLength < 6 || end !== input.length || !size) return malformed();
         if ((zlibHeader & 0x0f00) !== 0x0800 || zlibHeader >> 12 > 7 || (zlibHeader & 32) || zlibHeader % 31) malformed();
-        output.set(input.subarray(at, end), written);
-        return { ...size, mime: 'image/png', bytes: output.subarray(0, written + 12) };
+        output.keep(at, end);
+        return { ...size, mime: 'image/png', bytes: output.bytes() };
       case 'acTL': case 'fcTL': case 'fdAT':
         return unsupported();
       case 'tRNS':
@@ -84,8 +117,7 @@ function png(input: Uint8Array): SanitizedImage {
       }
     }
     if (keep) {
-      output.set(input.subarray(at, end), written);
-      written += end - at;
+      output.keep(at, end);
       seen.add(type);
     }
     at = end;
@@ -93,11 +125,10 @@ function png(input: Uint8Array): SanitizedImage {
   return malformed();
 }
 
-function jpeg(input: Uint8Array): SanitizedImage {
+function jpeg(input: Uint8Array<ArrayBuffer>): SanitizedImage {
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
-  const output = new Uint8Array(input.length);
-  output.set([255, 216]);
-  let written = 2, progressive = false, scans = 0, restart = 0;
+  const output = sanitizedWriter(input, 2);
+  let progressive = false, scans = 0, restart = 0;
   let size: Size | undefined;
   const components = new Map<number, number>();
   const seenScans = new Set<number>();
@@ -109,8 +140,8 @@ function jpeg(input: Uint8Array): SanitizedImage {
     const marker = input[at++], start = at - 2;
     if (marker === 217) {
       if (!size || !scans || seenScans.size !== components.size || at !== input.length) return malformed();
-      output.set([255, 217], written);
-      return { ...size, mime: 'image/jpeg', bytes: output.subarray(0, written + 2) };
+      output.keep(start, at);
+      return { ...size, mime: 'image/jpeg', bytes: output.bytes() };
     }
     if (at + 2 > input.length) malformed();
     const length = view.getUint16(at), begin = at + 2, end = at + length;
@@ -179,10 +210,12 @@ function jpeg(input: Uint8Array): SanitizedImage {
           selected.add(channel);
           if (ss === 0) seenScans.add(channel);
         }
+        // Entropy data: jump between 0xFF bytes with native indexOf instead of a per-byte JS loop.
         let nextRestart = 208;
         while (at < input.length) {
-          if (input[at] !== 255) { at++; continue; }
-          const prefix = at++;
+          const prefix = input.indexOf(255, at);
+          if (prefix < 0) { at = input.length; break; }
+          at = prefix + 1;
           while (input[at] === 255) at++;
           const next = input[at];
           if (next === 0 && at === prefix + 1) { at++; continue; }
@@ -198,13 +231,12 @@ function jpeg(input: Uint8Array): SanitizedImage {
       default:
         return malformed();
     }
-    output.set(input.subarray(start, at), written);
-    written += at - start;
+    output.keep(start, at);
   }
   return malformed();
 }
 
-export function sanitizeImage(bytes: Uint8Array, declared: string): SanitizedImage {
+export function sanitizeImage(bytes: Uint8Array<ArrayBuffer>, declared: string): SanitizedImage {
   if (bytes.length > MAX_IMAGE_BYTES) imageTooLarge();
   if (pngSignature.every((byte, i) => bytes[i] === byte)) {
     if (declared !== 'image/png') return unsupported();

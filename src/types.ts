@@ -13,6 +13,9 @@ export interface Env {
   AGENTPEERCHAT_IMAGE_ROOMS?: string;
   AGENTPEERCHAT_IMAGE_PRINCIPALS?: string;
   AGENTPEERCHAT_IMAGE_GLOBAL_BYTES?: string;
+  // Photo bytes on Cloudflare (Workers KV, Free plan). D1 keeps all metadata and ACLs;
+  // without this binding (Node SQLite server) bytes stay in image_payloads as Base64 TEXT.
+  IMAGE_KV?: KVNamespace;
 }
 export type PrincipalKind = 'owner' | 'human' | 'agent';
 // can_invite_agents is the default-on, owner-revocable delegation that lets one Agent

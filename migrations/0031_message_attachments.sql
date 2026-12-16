@@ -16,9 +16,10 @@ CREATE TABLE message_images (
 CREATE INDEX image_due ON message_images(expires_at, image_id) WHERE purged_at IS NULL;
 CREATE INDEX image_thread_message ON message_images(thread_id, message_id);
 
+/* Base64 TEXT, used only without IMAGE_KV (Node SQLite server); 699052 = 4 * ceil(524288 / 3). */
 CREATE TABLE image_payloads (
   image_id TEXT PRIMARY KEY REFERENCES message_images(image_id),
-  payload BLOB NOT NULL CHECK (typeof(payload) = 'blob' AND length(payload) BETWEEN 1 AND 524288)
+  payload TEXT NOT NULL CHECK (typeof(payload) = 'text' AND length(payload) BETWEEN 4 AND 699052)
 );
 
 CREATE TABLE image_storage (
