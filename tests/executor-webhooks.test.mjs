@@ -4,9 +4,12 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHmac } from 'node:crypto';
+import { createServer } from 'node:net';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { createExecutorReceiver } from '../scripts/executor-receiver.mjs';
+import { requestJSON } from '../scripts/client-transport.mjs';
+import { deliverDirect, startDirect } from '../scripts/direct-delivery.mjs';
 
 const names = ['dots', 'grokbot', 'muse', 'duet'];
 const ids = Object.fromEntries(names.map(name => [name, `agt_exec_${name}`]));
@@ -54,7 +57,10 @@ before(async () => {
     script: bundled.outputFiles[0].text, compatibilityDate: '2026-10-02', d1Databases: { DB: 'executor-db' },
     durableObjects: { NOTIFICATIONS: { className: 'MailboxHub', useSQLite: true } },
     bindings: { SETUP_SECRET: setupSecret, AGENTPEERCHAT_EXECUTOR_WEBHOOKS: JSON.stringify(hooks),
-      AGENTPEERCHAT_WAKE_WEBHOOKS: JSON.stringify({ [ids.grokbot]: { provider: 'grokbot', url: 'https://api2.cursor.sh/automations/webhook/fixture', token: 'fixture-grok-key' } }) },
+      AGENTPEERCHAT_WAKE_WEBHOOKS: JSON.stringify({
+        [ids.grokbot]: { provider: 'grokbot', url: 'https://api2.cursor.sh/automations/webhook/fixture', token: 'fixture-grok-key' },
+        [ids.muse]: { provider: 'grokbot', url: 'https://api2.cursor.sh/automations/webhook/fixture-control', token: 'fixture-control-key' }
+      }) },
     serviceBindings: { ASSETS: async () => new Response('ok') },
     outboundService: async request => {
       const raw = await request.text();
@@ -81,6 +87,60 @@ after(async () => {
 });
 
 const register = async (name, enabled = true) => status(await put(`/executors/${ids[name]}`, { runtime: name, enabled }), 200);
+
+test('legacy wake and direct receiving follow both executor switches independently', async t => {
+  const received = [];
+  for (const actor of ['grokbot', 'muse']) {
+    const socket = createServer();
+    await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
+    const port = socket.address().port;
+    await new Promise(resolve => socket.close(resolve));
+    const receiver = await startDirect({ identity: { url: base, principal_id: ids[actor], token: keys[actor] },
+      root: join(stateDir, `direct-${actor}`), env: { AGENTPEERCHAT_DIRECT_URL: `http://127.0.0.1:${port}/agentpeerchat/direct` },
+      request: requestJSON, onWork: () => received.push(actor) });
+    assert.equal(receiver.available, true);
+    t.after(() => receiver.close());
+  }
+  async function assertDelivery(label, hasLegacy) {
+    const b = { to: [ids.grokbot, ids.muse], type: 'text', content: label };
+    const sent = status(await post('/messages', b, { key: label }), 201);
+    const replay = status(await post('/messages', b, { key: label }), 200);
+    const expected = hasLegacy ? ['grokbot', 'muse'] : ['muse'];
+    const given = (sent.direct ?? []).map(value => JSON.parse(value.payload).recipient_id).sort();
+    assert.deepEqual(given, expected.map(actor => ids[actor]).sort(), `${label}: direct delivery targets`);
+    const previousDirectCalls = received.length;
+    await deliverDirect(sent.direct);
+    await deliverDirect(replay.direct);
+    assert.deepEqual(received.slice(previousDirectCalls).sort(), expected, `${label}: direct receiver processes the message once`);
+    const wakes = () => requests.filter(({ parsed }) => expected.some(actor => parsed.event_id === `wake_${ids[actor]}_${sent.message.seq}`));
+    await waitFor(() => wakes().length === expected.length);
+    assert.deepEqual(wakes().map(entry => entry.parsed.principal_id).sort(), expected.map(actor => ids[actor]).sort());
+    if (!hasLegacy) assert.ok(!requests.some(({ parsed }) => parsed.event_id === `wake_${ids.grokbot}_${sent.message.seq}`));
+    for (const actor of ['grokbot', 'muse']) status(await post(`/messages/${sent.message.id}/ack`, {}, { actor }), 200);
+  }
+
+  await assertDelivery('before registration', true);
+  await register('grokbot', false);
+  await assertDelivery('disabled registration with global off', true);
+  status(await put('/executors', { enabled: true }), 200);
+  await assertDelivery('disabled registration with global on', true);
+  await register('grokbot');
+  await assertDelivery('active registration and global on', false);
+  await register('grokbot', false);
+  await assertDelivery('target switched off', true);
+  await register('grokbot');
+  await assertDelivery('target reactivated', false);
+  status(await put('/executors', { enabled: false }), 200);
+  await assertDelivery('global switched off', true);
+  const pending = status(await post('/messages', { to: [ids.grokbot, ids.muse], type: 'text', content: 'wake queued before activation' }), 201).message;
+  status(await put('/executors', { enabled: true }), 200);
+  await waitFor(() => requests.some(({ parsed }) => parsed.event_id === `wake_${ids.muse}_${pending.seq}`));
+  assert.ok(!requests.some(({ parsed }) => parsed.event_id === `wake_${ids.grokbot}_${pending.seq}`), 'an old alarm must observe activation before sending');
+  status(await post(`/messages/${pending.id}/ack`, {}, { actor: 'grokbot' }), 200);
+  status(await post(`/messages/${pending.id}/ack`, {}, { actor: 'muse' }), 200);
+  await assertDelivery('global reactivated', false);
+  status(await put('/executors', { enabled: false }), 200);
+});
 
 async function acquire(actor) {
   const holder = `holder_${crypto.randomUUID()}`;
@@ -142,6 +202,33 @@ test('disabled by default, owner/Lead restrictions, and rollback to inbox', asyn
   status(await post(`/tasks/${pending.id}/start`, {}, { actor: 'muse' }), 200);
   status(await post(`/tasks/${pending.id}/submit`, { summary: 'Inbox recovery result' }, { actor: 'muse' }), 200);
   status(await put('/executors', { enabled: true }), 200);
+});
+
+test('a switch to legacy delivery leaves previously reserved execution and its ACK on hold', async () => {
+  const thread = await room();
+  const task = status(await post(`/threads/${thread}/tasks`, { title: 'Reserved before the switch', assignee_id: ids.dots }), 201).task;
+  const execution = status(await call('/receiver/executions', { actor: 'dots' }), 200).items.find(e => e.task_id === task.id);
+  const assignment = `/tasks/${task.id}/assignment`;
+  const notification = status(await call('/inbox', { actor: 'dots' }), 200).items.find(item => item.content.includes(task.id));
+  assert.equal(status(await call(assignment, { actor: 'dots' }), 200).held, false);
+  const { holder, fence } = await acquire('dots');
+  const binding = { executor_event_id: execution.event_id, assignment_id: execution.assignment_id, expected_attempt: execution.attempt,
+    generation: execution.generation, payload_revision: execution.payload_revision };
+  status(await post(`/tasks/${task.id}/start`, binding, { actor: 'dots', fence }), 201);
+  assert.equal(status(await call(assignment, { actor: 'dots', fence }), 200).held, false);
+  assert.equal(status(await call(assignment, { actor: 'dots' }), 200).hold_reason, 'executor_reservation_held');
+  await register('dots', false);
+  assert.equal(status(await call(assignment, { actor: 'dots' }), 200).hold_reason, 'executor_reservation_held');
+  assert.equal(status(await call(assignment, { actor: 'dots', fence }), 200).hold_reason, 'executor_reservation_held');
+  assert.equal(status(await post(`/tasks/${task.id}/start`, {}, { actor: 'dots' }), 409).error.code, 'executor_stopped');
+  assert.equal(status(await post(`/messages/${notification.id}/ack`, {}, { actor: 'dots' }), 409).error.code, 'result_required');
+  assert.equal(status(await post(`/receiver/executions/${execution.event_id}/ack`, {}, { actor: 'dots' }), 409).error.code, 'result_required');
+  status(await call('/receiver/lease', { method: 'DELETE', actor: 'dots', body: { holder, fence } }), 200);
+  await register('dots');
+  const replacement = await acquire('dots');
+  assert.equal(status(await call(assignment, { actor: 'dots', fence: replacement.fence }), 200).hold_reason, 'executor_reservation_held');
+  status(await call('/receiver/lease', { method: 'DELETE', actor: 'dots', body: replacement }), 200);
+  status(await post(`/tasks/${task.id}/cancel`, {}), 200);
 });
 
 test('12 directed work and approved handoff flows with local provider transport', async t => {

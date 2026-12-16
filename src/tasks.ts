@@ -5,7 +5,7 @@ import { notifyAgents, notifyBrowsers } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTaskWakeStatements, claimTaskWakeStatements, wakeForAssignment } from './wake-requests';
-import { guardExecutorAction, managesExecutor, recoverExecutorWakes, validateExecutorPlan } from './executor-webhooks';
+import { executorReservationHeld, guardExecutorAction, managesExecutor, recoverExecutorWakes, validateExecutorPlan } from './executor-webhooks';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, evaluateTaskHandoffsAccess, filterAccessibleUrls, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit, sanitizeEventEvidenceUrls } from './workroom-domain';
 
@@ -862,8 +862,9 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       const handoffs = evalHandoffs.handoffs;
       const unresolvedLease = await env.DB.prepare("SELECT 1 FROM approval_effect_leases WHERE task_id=? AND state IN ('started','unknown') LIMIT 1").bind(task.id).first();
       const inspectionHeld = task.inspection_status === 'needs_inspection' || Boolean(unresolvedLease);
-      const held = inspectionHeld || evalHandoffs.held;
-      const holdReason = inspectionHeld ? 'needs_inspection' : (evalHandoffs.hold_reason ?? null);
+      const reservationHeld = Boolean(assignmentRow && p.kind !== 'owner' && await executorReservationHeld(env, assignmentRow.id, request.headers.get('X-AgentPeerChat-Receiver')));
+      const held = inspectionHeld || reservationHeld || evalHandoffs.held;
+      const holdReason = inspectionHeld ? 'needs_inspection' : reservationHeld ? 'executor_reservation_held' : (evalHandoffs.hold_reason ?? null);
       if (assignmentRow && p.id === task.assignee_id && !assignmentRow.payload_fetched_at && !held) {
         const fetchedAt = now();
         await env.DB.prepare('UPDATE task_assignments SET payload_fetched_at=COALESCE(payload_fetched_at,?),updated_at=? WHERE id=?').bind(fetchedAt, fetchedAt, assignmentRow.id).run();

@@ -4,6 +4,7 @@ import type { Mutation } from './tasks';
 
 const runtimes = new Set(['dots', 'grokbot', 'muse', 'duet']);
 const encoder = new TextEncoder();
+export const enabledExecutorTargets = `FROM executor_targets x JOIN executor_settings s ON s.id=1 AND s.enabled=1 WHERE x.enabled=1`;
 const activeEvent = `FROM executor_events e
   JOIN executor_targets x ON x.principal_id=e.principal_id AND x.enabled=1
   JOIN executor_settings s ON s.id=1 AND s.enabled=1
@@ -104,7 +105,14 @@ export async function recoverExecutorWakes(env: Env, reconcile = false) {
 }
 
 export async function managesExecutor(env: Env, principal: string) {
-  return Boolean(await env.DB.prepare('SELECT 1 FROM executor_targets WHERE principal_id=?').bind(principal).first());
+  return Boolean(await env.DB.prepare(`SELECT 1 ${enabledExecutorTargets} AND x.principal_id=?`).bind(principal).first());
+}
+
+export async function executorReservationHeld(env: Env, assignment: string, fence: string | null) {
+  return Boolean(await env.DB.prepare(`SELECT 1 FROM executor_events e WHERE e.assignment_id=? AND e.execution_holder IS NOT NULL
+    AND NOT EXISTS(SELECT 1 ${enabledExecutorTargets} AND x.principal_id=e.principal_id
+      AND EXISTS(SELECT 1 FROM receiver_leases l WHERE l.principal_id=e.principal_id AND l.holder=e.execution_holder
+        AND l.fence=? AND l.expires_at>unixepoch('now','subsec')*1000))`).bind(assignment, fence).first());
 }
 
 export async function guardExecutorAction(m: Mutation, task: Task, action: string, input: Record<string, unknown>) {
@@ -132,7 +140,7 @@ export async function guardExecutorAction(m: Mutation, task: Task, action: strin
 }
 
 export async function validateExecutorPlan(env: Env, tasks: Task[], existing: Task[]) {
-  const targets = await env.DB.prepare('SELECT principal_id FROM executor_targets WHERE enabled=1 AND EXISTS(SELECT 1 FROM executor_settings WHERE enabled=1)').all<{ principal_id: string }>();
+  const targets = await env.DB.prepare(`SELECT x.principal_id ${enabledExecutorTargets}`).all<{ principal_id: string }>();
   const managed = new Set(targets.results.map(row => row.principal_id));
   const graph = new Map([...existing, ...tasks].map(task => [task.id, task]));
   const editable = new Set(tasks.map(task => task.id));

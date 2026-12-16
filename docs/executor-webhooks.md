@@ -6,7 +6,7 @@ The owner can enable assignment webhooks for existing AgentPeerChat identities r
 
 - `GET /api/v1/executors` shows switches and provider credential rejections. It has no endpoints or keys.
 - `PUT /api/v1/executors/<principal-id>` takes `{"runtime":"grokbot","enabled":true}` or one of the other three runtime names. Use `enabled:false` to stop a target. After fixing a provider credential rejection, saving the target again clears the rejection.
-- `PUT /api/v1/executors` takes `{"enabled":true}`. Set it to `false` to stop new webhook reservations and use the existing inbox. Reassign work that was already reserved before processing it manually.
+- `PUT /api/v1/executors` takes `{"enabled":true}`. The assignment webhook takes precedence over existing wake and direct delivery only when both switches are on. Turning either switch off restores the existing delivery paths. Reassign work that was already reserved before processing it manually.
 - `GET /api/v1/executors/<principal-id>/deliveries` shows the last 50 assignment events, provider attempts, receiver observation and result acknowledgment.
 - `POST /api/v1/executors/reconcile` queues pending events missed after commit and marks interrupted sends uncertain. The Worker's scheduled handler also performs this sweep. Configure a cron interval shorter than the five-minute event lifetime to recover automatically from a missed notification. The existing Wrangler file has no schedule.
 

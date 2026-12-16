@@ -1,5 +1,6 @@
 import type {Env,Principal,Message} from './types';
 import {body,fail,str,secret} from './security';
+import { enabledExecutorTargets } from './executor-webhooks';
 const json=(data:unknown)=>new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
 export async function receiverRoutes(request:Request,env:Env,path:string,p:Principal){
  if(!['/receiver/lease','/receiver/direct'].includes(path))return null;
@@ -35,7 +36,9 @@ export async function checkReceiverFence(request:Request,env:Env,p:Principal){
 }
 export async function directHints(env:Env,message:Message,recipients:string[]){
  if(!recipients.length)return [];
- const rows=await env.DB.prepare(`SELECT principal_id,endpoint,signing_key FROM direct_receivers d WHERE expires_at>? AND principal_id IN (${recipients.map(()=>'?').join(',')}) AND NOT EXISTS(SELECT 1 FROM executor_targets x WHERE x.principal_id=d.principal_id)`).bind(Date.now(),...recipients).all<{principal_id:string;endpoint:string;signing_key:string}>();
+ const rows=await env.DB.prepare(`SELECT d.principal_id,endpoint,signing_key FROM direct_receivers d
+   WHERE expires_at>? AND d.principal_id IN (${recipients.map(()=>'?').join(',')})
+   AND NOT EXISTS(SELECT 1 ${enabledExecutorTargets} AND x.principal_id=d.principal_id)`).bind(Date.now(),...recipients).all<{principal_id:string;endpoint:string;signing_key:string}>();
  const expires=Date.now()+60000;
  return Promise.all(rows.results.map(async row=>{
   const payload={recipient_id:row.principal_id,expires_at:expires,message};const encoded=JSON.stringify(payload);

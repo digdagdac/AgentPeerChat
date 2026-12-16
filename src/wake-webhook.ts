@@ -199,10 +199,13 @@ export class WakeWebhook {
       return true;
     });
   }
-  async alarm(): Promise<void> {
+  async alarm(executorEnabled?: (principal: string) => Promise<boolean>): Promise<void> {
     const attempt = await this.exclusive(async () => {
       const record = await this.storage.get<RecordState>(key);
       if (!record || !queued(record.state)) return null;
+      if (await executorEnabled?.(record.principal_id)) {
+        record.state = 'idle'; await this.finish(record); return null;
+      }
       let target: Target | null;
       try { target = await this.target(record.principal_id); }
       catch { record.state = 'invalid'; await this.finish(record); return null; }

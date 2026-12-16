@@ -48,6 +48,7 @@ export class MailboxHub extends DurableObject<Env> {
         if (request.method !== 'POST') return new Response(null, { status: 405 });
         const agent = await this.env.DB.prepare("SELECT * FROM principals WHERE id=? AND kind='agent' AND active=1").bind(principal).first<Principal>();
         if (!agent) return new Response(null, { status: 400 });
+        if (await managesExecutor(this.env, principal)) return new Response(null, { status: 409 });
         if (!(await this.wake.configuration(principal)).configured) return new Response(null, { status: 409 });
         if (path === '/wake/retry') return Response.json({ queued: await this.wake.enqueue(principal, true) });
         const owner = request.headers.get('X-Owner'), key = request.headers.get('Idempotency-Key');
@@ -62,6 +63,7 @@ export class MailboxHub extends DurableObject<Env> {
     }
     if (path === '/wake/request' && request.method === 'POST') {
       if (!principal) return new Response(null, { status: 400 });
+      if (await managesExecutor(this.env, principal)) return Response.json({ configured: false, provider: null, accepted: false, status: null, retry_after_ms: null });
       const payload = await request.json<Record<string, unknown>>().catch(() => null);
       if (!payload || !['machine_id', 'wake_attempt_id', 'deadline_at'].every(k => typeof payload[k] === 'string')) return new Response(null, { status: 400 });
       return Response.json(await this.wake.fire(principal, { machine_id: payload.machine_id as string, wake_attempt_id: payload.wake_attempt_id as string, deadline_at: payload.deadline_at as string }));
@@ -114,7 +116,7 @@ export class MailboxHub extends DurableObject<Env> {
   }
   async alarm() {
     const principal = await this.ctx.storage.get<string>('executor-principal');
-    if (!principal) { await this.wake.alarm(); return; }
+    if (!principal) { await this.wake.alarm(agent => managesExecutor(this.env, agent)); return; }
     const next = await nextExecutorWake(this.env, principal);
     if (next !== null) await this.ctx.storage.setAlarm(next);
   }
