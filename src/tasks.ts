@@ -5,6 +5,7 @@ import { notifyAgents, notifyBrowsers } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTaskWakeStatements, claimTaskWakeStatements, wakeForAssignment } from './wake-requests';
+import { guardExecutorAction, managesExecutor, recoverExecutorWakes, validateExecutorPlan } from './executor-webhooks';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, evaluateTaskHandoffsAccess, filterAccessibleUrls, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit, sanitizeEventEvidenceUrls } from './workroom-domain';
 
@@ -211,11 +212,13 @@ export class Mutation {
   readonly marker = id('mut');
   readonly timestamp = now();
   replayed = false;
-  private constructor(readonly env: Env, readonly p: Principal, readonly key: string, readonly requestHash: string) {}
+  private constructor(readonly env: Env, readonly p: Principal, readonly key: string, readonly requestHash: string,
+    readonly receiverFence: string | null, readonly explicitKey: boolean) {}
   static async begin(request: Request, env: Env, p: Principal, b: Record<string, unknown>) {
     const rawKey = request.headers.get('Idempotency-Key');
     const key = rawKey === null ? id('auto') : str(rawKey, 'Idempotency-Key', 128);
-    const m = new Mutation(env, p, key, await hash(`${request.method} ${new URL(request.url).pathname}\n${canonical(b)}`));
+    const m = new Mutation(env, p, key, await hash(`${request.method} ${new URL(request.url).pathname}\n${canonical(b)}`),
+      request.headers.get('X-AgentPeerChat-Receiver'), rawKey !== null);
     return { mutation: m, replay: await m.replay() };
   }
   async replay() {
@@ -259,6 +262,7 @@ export class Mutation {
       if (replay) return replay;
       const message = error instanceof Error ? error.message : '';
       if (message.includes('task_daily_cap')) fail(429, 'daily_cap', 'Daily task start limit reached.');
+      if (message.includes('delegation_quota')) fail(429, 'delegation_quota_exhausted', 'The Lead’s assignment quota is used up.');
       if (message.includes('task_paused')) fail(409, 'paused', 'Tasks are paused.');
       if (message.includes('approval_effect_leases')) fail(409, 'effect_already_started', 'An execution start lease was already granted for this approval.');
       if (message.includes('tasks.version') || message.includes('malformed JSON')) fail(409, 'version_conflict', 'The resource changed. Read it again before retrying.');
@@ -341,6 +345,7 @@ export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | n
     visiting.delete(taskId); visited.add(taskId);
   }
   for (const task of tasks) visit(task.id);
+  if (room) await validateExecutorPlan(m.env, tasks, existing);
   if (goal) m.guard("EXISTS(SELECT 1 FROM goals WHERE id=? AND status IN ('planning','active','failed'))", goal.id);
   const columns = taskColumns.filter(c => c !== 'seq');
   const tasksPerInsert = Math.floor(100 / columns.length);
@@ -376,7 +381,7 @@ async function queueConfirmedHandoffs(m: Mutation, task: Task, submissionId: str
     m.add(`INSERT OR IGNORE INTO task_handoffs(id,from_task_id,from_submission_id,to_task_id,to_assignment_id,evidence_hash,urls,summary,stage_approval_required,delivered_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
       id('hnd'), task.id, submissionId, down.id, down.active_assignment_id ?? null, evidenceHash, JSON.stringify(urls), summary, stageReq, stageReq ? null : m.timestamp, m.timestamp);
     if (!stageReq && down.active_assignment_id) {
-      m.add(`UPDATE task_assignments SET input_handoffs=json_insert(input_handoffs,'$[#]',?),updated_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM json_each(input_handoffs) WHERE value=?)`,
+      m.add(`UPDATE task_assignments SET input_handoffs=json_insert(input_handoffs,'$[#]',?),payload_revision=payload_revision+1,payload_fetched_at=NULL,updated_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM json_each(input_handoffs) WHERE value=?)`,
         submissionId, m.timestamp, down.active_assignment_id, submissionId);
     }
   }
@@ -385,6 +390,7 @@ async function queueConfirmedHandoffs(m: Mutation, task: Task, submissionId: str
 async function taskAction(m: Mutation, task: Task, action: string, b: Record<string, unknown>) {
   const workroomMode = await isWorkroomRoom(m.env, task.room_id);
   const executionActions = ['start', 'report', 'submit', 'fail', 'block'];
+  const executor = executionActions.includes(action) && await guardExecutorAction(m, task, action, b);
   const requestedAttempt = typeof b.expected_attempt === 'number' && Number.isSafeInteger(b.expected_attempt) ? b.expected_attempt : null;
   const requestedAssignmentId = typeof b.assignment_id === 'string' && b.assignment_id.trim() ? b.assignment_id.trim() : null;
   if (b.expected_version !== undefined && integer(b.expected_version, 'expected_version', 1) !== task.version) {
@@ -642,6 +648,11 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       requireState(task, 'waiting', 'assigned', 'in_progress', 'failed', 'in_review');
       const prevAssignee = task.assignee_id, prevReviewer = task.reviewer_id;
       const newAssignee = await participant(m.env, b.assignee_id, 'assignee_id');
+      const managedReassignment = task.room_id && await managesExecutor(m.env, newAssignee);
+      if (managedReassignment) {
+        const peers = (await m.env.DB.prepare('SELECT * FROM tasks WHERE room_id=? AND id<>?').bind(task.room_id, task.id).all<TaskRow>()).results.map(decodeTask);
+        await validateExecutorPlan(m.env, [{ ...task, assignee_id: newAssignee, creator_id: m.p.id }], peers);
+      }
       const newReviewer = b.reviewer_id === undefined ? task.reviewer_id : b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
       if (task.room_id) {
         const roomMembers = new Set((await m.env.DB.prepare('SELECT tm.principal_id FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND pr.active=1').bind(task.room_id).all<{ principal_id: string }>()).results.map(r => r.principal_id));
@@ -651,6 +662,12 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         if (leadReassignKind) {
           m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, m.p.id);
           m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=?)', task.room_id, m.p.id, leadReassignKind);
+          if (managedReassignment) {
+            m.add(`UPDATE room_leads SET assignment_used=0,period_started_at=? WHERE thread_id=? AND principal_id=?
+              AND reset_period<>'none' AND unixepoch(period_started_at)+CASE reset_period WHEN 'day' THEN 86400 ELSE 604800 END<=unixepoch(?)`,
+              m.timestamp, task.room_id, m.p.id, m.timestamp);
+            m.add('UPDATE room_leads SET assignment_used=assignment_used+1 WHERE thread_id=? AND principal_id=?', task.room_id, m.p.id);
+          }
         }
       }
       if (newReviewer && newReviewer === newAssignee) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
@@ -744,6 +761,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   }
   if (task.status === 'done' && before !== 'done') m.event('done', task, task.goal_id, task.result_summary ?? '');
   m.settle();
+  return executor;
 }
 
 function validateFallbacks(value: unknown, activeAgents: Set<string>): Record<string, string[]> {
@@ -1210,7 +1228,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       m.add('UPDATE task_handoffs SET stage_approved_by=?,stage_approved_at=?,delivered_at=COALESCE(delivered_at,?),to_assignment_id=COALESCE(?,to_assignment_id) WHERE id=?',
         p.id, m.timestamp, m.timestamp, h.active_assignment_id, h.id);
       if (h.active_assignment_id) {
-        m.add(`UPDATE task_assignments SET input_handoffs=json_insert(input_handoffs,'$[#]',?),updated_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM json_each(input_handoffs) WHERE value=?)`,
+        m.add(`UPDATE task_assignments SET input_handoffs=json_insert(input_handoffs,'$[#]',?),payload_revision=payload_revision+1,payload_fetched_at=NULL,updated_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM json_each(input_handoffs) WHERE value=?)`,
           h.from_submission_id, m.timestamp, h.active_assignment_id, h.from_submission_id);
       }
     }
@@ -1230,8 +1248,8 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       }
       throw err;
     }
-    await taskAction(m, task, match[2], b);
-    const response = await m.commit(taskResult(task.id), 200, url.origin, ctx);
+    const executor = await taskAction(m, task, match[2], b);
+    const response = await m.commit(taskResult(task.id), executor && match[2] === 'start' ? 201 : 200, url.origin, ctx);
     return redactResponse(env, p, response);
   }
   match = /^\/approvals\/([^/]+)\/decision$/.exec(path);
@@ -1629,6 +1647,7 @@ export async function runGoalSchedules(env: Env, ctx?: ExecutionContext, timesta
 async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origin: string, marker: string) {
   const events = (await env.DB.prepare("SELECT * FROM task_events WHERE json_extract(data,'$.mutation')=? ORDER BY seq").bind(marker).all<EventRow>()).results.map(decodeEvent);
   if (!events.length) return;
+  if (events.some(event => event.kind === 'assigned')) await recoverExecutorWakes(env).catch(() => console.warn(JSON.stringify({ code: 'executor_wake_deferred' })));
   const taskRows = (await env.DB.prepare("SELECT DISTINCT t.* FROM tasks t JOIN task_events e ON e.task_id=t.id WHERE json_extract(e.data,'$.mutation')=?").bind(marker).all<TaskRow>()).results;
   const tasks = new Map(taskRows.map(t => [t.id, decodeTask(t)]));
   const goalRows = (await env.DB.prepare("SELECT DISTINCT g.* FROM goals g JOIN task_events e ON e.goal_id=g.id WHERE json_extract(e.data,'$.mutation')=?").bind(marker).all<Goal>()).results;
@@ -1670,13 +1689,14 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
       lines.push(`Run: agentpeerchat tasks start ${task.id}`);
       const senderId = task.creator_id === task.assignee_id ? owner.id : task.creator_id;
       await send(senderId, task.assignee_id, lines.join('\n'));
+      if (await managesExecutor(env, task.assignee_id)) continue;
       const wake = wakeForAssignment(env, ctx, origin, task.assignee_id, task.id, task.creator_id);
       if (ctx) ctx.waitUntil(wake); else await wake;
     }
     if (event.kind === 'submitted' && task?.status === 'in_review') {
       const submitSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;
       await send(submitSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
-      if (task.reviewer_id && task.reviewer_id !== owner.id) {
+      if (task.reviewer_id && task.reviewer_id !== owner.id && !await managesExecutor(env, task.reviewer_id)) {
         const wake = wakeForAssignment(env, ctx, origin, task.reviewer_id, task.id, submitSender);
         if (ctx) ctx.waitUntil(wake); else await wake;
       }
@@ -1685,7 +1705,7 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
     if (event.kind === 'reviewer_changed' && task?.status === 'in_review' && event.data.notify_review && task.reviewer_id) {
       const reviewSender = event.actor_id === task.reviewer_id ? owner.id : event.actor_id;
       await send(reviewSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
-      if (task.reviewer_id !== owner.id) {
+      if (task.reviewer_id !== owner.id && !await managesExecutor(env, task.reviewer_id)) {
         const wake = wakeForAssignment(env, ctx, origin, task.reviewer_id, task.id, reviewSender);
         if (ctx) ctx.waitUntil(wake); else await wake;
       }

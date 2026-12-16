@@ -12,6 +12,7 @@ import { backfillWorkroomData } from './workroom-migration';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
+import { executorRoutes, recoverExecutorWakes } from './executor-webhooks';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
 import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests, recoverUndispatchedWakes } from './wake-requests';
@@ -132,6 +133,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   if (ownerLoginResponse) return ownerLoginResponse;
   const store = new D1MessageStore(env.DB), method = request.method;
   const receiverResponse=await receiverRoutes(request,env,path,p);if(receiverResponse)return receiverResponse;
+  const executorResponse = await executorRoutes(request, env, path, p); if (executorResponse) return executorResponse;
   if (p.kind === 'agent' && method !== 'GET' && (
     path === '/messages' || /^\/messages\/[^/]+\/ack$/.test(path) ||
     /^\/(?:tasks|approvals|wake-requests)(?:\/|$)/.test(path) || /^\/threads\/[^/]+\/(?:tasks|plan)$/.test(path)
@@ -511,6 +513,13 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   match = /^\/messages\/([^/]+)(\/ack)?$/.exec(path);
   if (match) {
     if (match[2] && method === 'POST') {
+      const held = await env.DB.prepare(`SELECT 1 FROM messages m JOIN executor_events e
+        ON m.idempotency_key='task-event-'||e.assignment_event_seq||'-'||e.principal_id
+        JOIN executor_targets x ON x.principal_id=e.principal_id JOIN executor_settings s ON s.id=1
+        WHERE m.id=? AND e.principal_id=? AND ((x.enabled=1 AND s.enabled=1) OR e.execution_holder IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM task_submissions r WHERE r.assignment_id=e.assignment_id AND r.author_id=e.principal_id)`)
+        .bind(match[1], p.id).first();
+      if (held) fail(409, 'result_required', 'Store the assignment result before acknowledging it.');
       const ackedAt = await store.ack(match[1], p.id);
       if (!ackedAt) fail(404, 'not_found', 'Message was not delivered to you.');
       return json({ message_id: match[1], acked_at: ackedAt });
@@ -566,6 +575,8 @@ export { backfillWorkroomData } from './workroom-migration';
 
 export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    try { await recoverExecutorWakes(env, true); }
+    catch { console.warn(JSON.stringify({ code: 'executor_wake_deferred' })); }
     await runGoalSchedules(env, ctx, controller.scheduledTime);
     await runAvailabilityMaintenance(env, ctx, controller.scheduledTime);
     try {

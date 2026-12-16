@@ -1,5 +1,6 @@
 import type { Env } from './types';
 import { hash } from './security';
+import { sendExecutorHint, type ExecutorHint } from './executor-webhooks';
 
 // Grok Bot Routines use Bearer authentication and HTTP 200 (not Grok.com's
 // HMAC protocol). Claude Code Routines expose an API trigger ("/fire") with a
@@ -115,6 +116,13 @@ export class WakeWebhook {
     const saved = await this.storage.get<PrivateConfig>(configKey);
     if (saved && saved.principal_id === principal) return saved.target === null ? null : privateWebhookTarget(saved.target);
     return webhookTarget(this.env, principal);
+  }
+  async fireExecutor(principal: string, payload: ExecutorHint) {
+    const target = await this.target(principal);
+    if (target?.provider !== 'grokbot') return null;
+    const request = providerRequest(privateWebhookTarget(target), { ...payload });
+    const result = await sendExecutorHint(target.url, request.headers, request.body, this.fetcher);
+    return result.status !== null && result.status > 200 && result.status < 300 ? { ...result, status: 422 } : result;
   }
   async configuration(principal: string) {
     const saved = await this.storage.get<PrivateConfig>(configKey);
