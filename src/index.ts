@@ -18,6 +18,7 @@ import { wakeRoutes } from './wake-routes';
 import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests, recoverUndispatchedWakes } from './wake-requests';
 import { roomRoutes, linkedTasks } from './rooms';
 import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, replyLimitRoutes } from './reply-limits';
+import { THREAD_LIST_SQL, THREAD_SENT_COUNTS_SQL, withSentCounts } from './thread-list';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -332,13 +333,13 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   if (path === '/threads' && method === 'GET') {
     const { after, limit } = pagination(url);
     // Thread pagination uses rowid cursors; messages have a separate global sequence.
-    const { results } = await env.DB.prepare(`SELECT t.rowid AS cursor, t.*,
-      (SELECT COUNT(*) FROM messages mc WHERE mc.thread_id = t.id) AS message_count,
-      (SELECT json_group_array(json_object('id', pm.id, 'name', pm.name, 'kind', pm.kind, 'avatar', pm.avatar, 'sent_count', (SELECT COUNT(*) FROM messages sent WHERE sent.thread_id = t.id AND sent.sender_id = pm.id))) FROM thread_members tm JOIN principals pm ON pm.id = tm.principal_id WHERE tm.thread_id = t.id) AS participants,
-      (SELECT json_object('type', m.type, 'content', json(m.content), 'sender_id', m.sender_id, 'created_at', m.created_at) FROM messages m WHERE m.seq = t.last_message_seq) AS last_message
-      FROM threads t WHERE t.rowid > ? ${p.kind === 'agent' ? 'AND EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.principal_id = ?)' : ''}
-      ORDER BY t.rowid ASC LIMIT ?`).bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ cursor: number; last_message: string | null }>();
-    const items = results.slice(0, limit).map(row => { const item = { ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse((row as unknown as { participants: string }).participants) }; return viewerTitle(item, item.participants, p.id); });
+    const { results } = await env.DB.prepare(THREAD_LIST_SQL(p.kind === 'agent'))
+      .bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ id: string; cursor: number; participants: string; last_message: string | null }>();
+    const page = results.slice(0, limit);
+    const counts = page.length ? (await env.DB.prepare(THREAD_SENT_COUNTS_SQL(page.length)).bind(...page.map(row => row.id))
+      .all<{ thread_id: string; sender_id: string; sent_count: number }>()).results : [];
+    const items = withSentCounts(page.map(row => ({ ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse(row.participants) as { id: string; name: string }[] })), counts)
+      .map(item => viewerTitle(item, item.participants, p.id));
     return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit });
   }
   match = /^\/threads\/([^/]+)\/members$/.exec(path);

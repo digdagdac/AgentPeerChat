@@ -268,13 +268,13 @@ function renderSyncState({ status, lastSyncedAt }) {
   node.classList.toggle('sync-warning', status === 'offline' || status === 'retrying');
 }
 const chatSync = createChatSync({
-  refresh: refreshData, onState: renderSyncState,
+  refresh: refreshData, onState: renderSyncState, realtimeDelay: 120000,
   onUnauthorized: () => { state.me = null; authMode('login'); toast(t("Session ended. Sign in again.")); }
 });
 const appExperience=createAppExperience({installButton:$('#install-app'),settingsButton:$('#install-app-settings'),banner:$('#connection-banner'),showHelp:(title,description)=>{openModal(title,description,async()=>$('#modal').close());$('#modal-submit').textContent=t('Close');},onPush:()=>{if(!state.me)return Promise.resolve();taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onResume:()=>{composer.update();if(!state.me)return Promise.resolve();taskBoard.availabilityChanged();return chatSync.refresh();}});
 const pushClient=createPushClient({api,experience:appExperience,language:()=>getLanguage()});
 const notifications=createNotifications({enablePush:()=>pushClient.enable(),hasPush:()=>pushClient.enabled(),registration:()=>appExperience.ready(),bell:$('#notification-toggle'),soundButton:$('#sound-toggle'),onChange:()=>{if(state.me)renderThreads();},onOpen:id=>{showView('conversations');selectThread(id).catch(error=>toast(error.message));},isReading:id=>state.view==='conversations'&&state.selected===id&&!document.hidden&&document.hasFocus(),notifyError:toast});
-const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:()=>{taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onState:connected=>{state.realtimeBrowser=connected;taskBoard.setRealtimeState(connected);}});
+const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:()=>{taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onState:connected=>{state.realtimeBrowser=connected;chatSync.setRealtime(connected);taskBoard.setRealtimeState(connected);}});
 const taskBoard = createTaskBoardHost({
   root: $('#tasks'),
   t,

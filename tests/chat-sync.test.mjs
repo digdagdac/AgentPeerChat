@@ -13,11 +13,12 @@ function deferred() {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
-function fixture(refresh = async () => {}, random = () => 0) {
+function fixture(refresh = async () => {}, random = () => 0, options = {}) {
   let clock = 1000, nextId = 0;
   const timers = new Map(), states = [];
   const env = { visible: true, online: true, calls: 0, unauthorized: 0 };
   const sync = createChatSync({
+    ...options,
     refresh: isCurrent => { env.calls++; return refresh(isCurrent); },
     onState: state => states.push(state),
     onUnauthorized: () => { env.unauthorized++; },
@@ -46,6 +47,27 @@ test('polls after completion, records the successful time, and preserves jitter'
   await f.tick();
   assert.equal(f.env.calls, 2);
   assert.equal(f.sync.snapshot().lastSyncedAt, 33500);
+});
+
+test('a live realtime stream stretches idle polling and losing it restores the normal delay', async () => {
+  let failing = false;
+  const f = fixture(async () => { if (failing) throw new Error('Unavailable'); }, () => 0, { realtimeDelay: 120000 });
+  await f.sync.start();
+  assert.equal(f.delay(), 30000);
+  f.sync.setRealtime(true);
+  assert.equal(f.delay(), 120000, 'a pending poll is rescheduled with the realtime delay');
+  await f.tick();
+  assert.equal(f.delay(), 120000);
+  await f.sync.pushRefresh();
+  assert.equal(f.delay(), 120000, 'pushed refreshes keep the realtime delay');
+  failing = true; await f.tick();
+  assert.equal(f.delay(), 240000, 'failures still back off');
+  f.sync.setRealtime(false);
+  assert.equal(f.delay(), 240000, 'a failing sync keeps its backoff');
+  failing = false; await f.tick();
+  assert.equal(f.delay(), 30000);
+  f.sync.setRealtime(true); f.sync.setRealtime(false);
+  assert.equal(f.delay(), 30000);
 });
 
 test('hidden tabs pause polling and returning to the tab refreshes immediately', async () => {

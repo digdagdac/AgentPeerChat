@@ -513,6 +513,33 @@ test('owner receiving status observes inbox checks, backlog and ACK without cons
   assert.equal(status.last_ack_at, ack.data.acked_at, 'disabling preserves historical processing evidence');
 });
 
+test('thread list counts messages per thread and per sender without mixing threads', async () => {
+  const agents = [];
+  for (const name of ['Count sender', 'Count peer']) {
+    const created = (await call('/agents', { method: 'POST', body: { name } })).data;
+    agents.push({ id: created.principal.id, key: created.token.token });
+  }
+  const [sender, peer] = agents;
+  const before = new Map((await call('/threads?limit=100')).data.items.map(item => [item.id, item.message_count]));
+  const busy = (await call('/threads', { method: 'POST', key: sender.key, body: { title: 'Count busy', members: [peer.id] } })).data.thread.id;
+  const quiet = (await call('/threads', { method: 'POST', key: peer.key, body: { title: 'Count quiet', members: [sender.id] } })).data.thread.id;
+  for (const [who, thread, idempotency] of [[sender, busy, 'count-1'], [sender, busy, 'count-2'], [peer, busy, 'count-3'], [peer, quiet, 'count-4']])
+    assert.equal((await call('/messages', { method: 'POST', key: who.key, idempotency, body: { thread_id: thread, type: 'text', content: idempotency } })).status, 201);
+  for (const key of [ownerKey, sender.key]) {
+    const byId = new Map((await call('/threads?limit=100', { key })).data.items.map(item => [item.id, item]));
+    const sent = (thread, person) => byId.get(thread).participants.find(p => p.id === person.id).sent_count;
+    assert.equal(byId.get(busy).message_count, 3); assert.equal(sent(busy, sender), 2); assert.equal(sent(busy, peer), 1);
+    assert.equal(byId.get(quiet).message_count, 1); assert.equal(sent(quiet, sender), 0); assert.equal(sent(quiet, peer), 1);
+    assert.equal(byId.get(busy).last_message.content, 'count-3');
+    for (const [id, count] of before) if (byId.has(id)) assert.equal(byId.get(id).message_count, count);
+  }
+  const stored = await db.prepare('SELECT COUNT(*) AS n FROM messages WHERE thread_id = ?').bind(groupId).first();
+  assert.equal((await call('/threads?limit=100')).data.items.find(item => item.id === groupId).message_count, stored.n);
+  const paged = (await call('/threads?limit=1')).data;
+  assert.equal(paged.items.length, 1); assert.equal(paged.has_more, true);
+  assert.ok(paged.items[0].participants.every(p => Number.isInteger(p.sent_count)));
+});
+
 test('principal cap is enforced atomically, so the directory never silently truncates new identities', async () => {
   const count = (await db.prepare('SELECT COUNT(*) AS n FROM principals').first()).n;
   const statements = Array.from({ length: 199 - count }, (_, n) => db.prepare("INSERT INTO principals(id, name, kind) VALUES (?, ?, 'agent')").bind(`cap_${n}`, `Capacity ${n}`));
@@ -642,3 +669,4 @@ test('hosts without Durable Objects report webhook setup unsupported and never a
     assert.ok(!JSON.stringify(result.data).includes('private-fixture'));
   }
 });
+

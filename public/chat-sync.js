@@ -1,12 +1,14 @@
 // Poll only while the page can receive updates. Resume events bypass the poll delay.
+// A live realtime stream pushes every new message, so polling only backs it up.
 export function createChatSync({
   refresh, onState, onUnauthorized,
   isVisible = () => !document.hidden,
   isOnline = () => navigator.onLine !== false,
   setTimer = setTimeout, clearTimer = clearTimeout,
-  now = Date.now, random = Math.random, baseDelay = 30000
+  now = Date.now, random = Math.random, baseDelay = 30000, realtimeDelay = baseDelay
 }) {
-  let active = false, timer = null, cycle = null;
+  let active = false, timer = null, cycle = null, realtime = false;
+  const idleDelay = () => realtime ? realtimeDelay : baseDelay;
   let delay = baseDelay, lastSyncedAt = null, failed = false;
   const available = () => isVisible() && isOnline();
   function snapshot() {
@@ -26,7 +28,7 @@ export function createChatSync({
   }
   function stop() {
     active = false; cycle = null; cancelTimer();
-    lastSyncedAt = null; failed = false; delay = baseDelay;
+    lastSyncedAt = null; failed = false; delay = idleDelay();
     publish();
   }
   function requestRefresh({background=false}={}) {
@@ -47,7 +49,7 @@ export function createChatSync({
           current.again = false;
           await refresh(isCurrent);
           if (!isCurrent()) return;
-          lastSyncedAt = now(); failed = false; delay = baseDelay;
+          lastSyncedAt = now(); failed = false; delay = idleDelay();
         } while (current.again && isOnline() && (current.background || isVisible()));
       } catch (error) {
         if (!isCurrent()) return;
@@ -64,12 +66,18 @@ export function createChatSync({
   function availabilityChanged() {
     cancelTimer();
     if (active && available()) {
-      delay = baseDelay;
+      delay = idleDelay();
       void requestRefresh().catch(() => {});
     } else publish();
   }
+  function setRealtime(connected) {
+    realtime = !!connected;
+    if (failed) return;
+    delay = idleDelay();
+    if (timer) schedule();
+  }
   return {
     start() { stop(); active = true; return requestRefresh(); },
-    stop, refresh: requestRefresh, pushRefresh: () => requestRefresh({background:true}), availabilityChanged, snapshot
+    stop, refresh: requestRefresh, pushRefresh: () => requestRefresh({background:true}), availabilityChanged, setRealtime, snapshot
   };
 }
