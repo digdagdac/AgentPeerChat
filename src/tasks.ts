@@ -5,7 +5,7 @@ import { notifyAgents, notifyBrowsers } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTaskWakeStatements, claimTaskWakeStatements, wakeForAssignment } from './wake-requests';
-import { executorReservationHeld, guardExecutorAction, managesExecutor, recoverExecutorWakes, validateExecutorPlan } from './executor-webhooks';
+import { executorReservationHeld, guardExecutorAction, ownsExecutorAssignment, recoverExecutorWakes, validateExecutorPlan } from './executor-webhooks';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, evaluateTaskHandoffsAccess, filterAccessibleUrls, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit, sanitizeEventEvidenceUrls } from './workroom-domain';
 
@@ -97,23 +97,31 @@ export async function putMessage(env: Env, ctx: ExecutionContext | undefined, or
   const result = await new D1MessageStore(env.DB).put(message, guards);
   if (result.replayed) await enqueueWakeWebhooks(env, message.recipients);
   else {
-    await notifyAgents(env, message.recipients);
+    const owned = message.conversationWake || message.assignmentEventSeq !== undefined
+      ? new Set((await env.DB.prepare('SELECT principal_id FROM executor_owned_deliveries WHERE message_seq=?')
+        .bind(result.message.seq).all<{ principal_id: string }>()).results.map(row => row.principal_id))
+      : null;
+    await notifyAgents(env, owned ? message.recipients.filter(recipient => !owned.has(recipient)) : message.recipients);
     if (env.NOTIFICATIONS) {
       const members = (await env.DB.prepare('SELECT principal_id FROM thread_members WHERE thread_id=?').bind(message.thread_id).all<{ principal_id: string }>()).results;
       await notifyBrowsers(env, members.map(m => m.principal_id));
     }
     const job = notifyPush(env, message.recipients, message.thread_id, origin).catch(() => console.warn(JSON.stringify({ code: 'browser_push_deferred' })));
     if (ctx) ctx.waitUntil(job); else await job;
+    if (message.conversationWake && owned?.size) {
+      const wake = recoverExecutorWakes(env).catch(() => console.warn(JSON.stringify({ code: 'executor_wake_deferred' })));
+      if (ctx) ctx.waitUntil(wake); else await wake;
+    }
   }
   return result;
 }
-export async function taskMessage(env: Env, ctx: ExecutionContext | undefined, origin: string, senderId: string, recipientId: string, text: string, key = id('taskmsg')) {
+export async function taskMessage(env: Env, ctx: ExecutionContext | undefined, origin: string, senderId: string, recipientId: string, text: string, key = id('taskmsg'), assignmentEventSeq?: number) {
   if (senderId === recipientId) return;
   const recipient = await env.DB.prepare('SELECT name FROM principals WHERE id=? AND active=1').bind(recipientId).first<{ name: string }>();
   if (!recipient) return;
   return putMessage(env, ctx, origin, {
     id: id('msg'), thread_id: await directTaskThread(senderId, recipientId), sender_id: senderId, type: 'text', content: text,
-    idempotency_key: key, request_hash: await hash(JSON.stringify({ recipientId, text })), recipients: [recipientId],
+    idempotency_key: key, request_hash: await hash(JSON.stringify({ recipientId, text })), recipients: [recipientId], assignmentEventSeq,
     new_thread: { title: recipient.name, members: [senderId, recipientId], kind: 'direct' }
   });
 }
@@ -345,7 +353,7 @@ export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | n
     visiting.delete(taskId); visited.add(taskId);
   }
   for (const task of tasks) visit(task.id);
-  if (room) await validateExecutorPlan(m.env, tasks, existing);
+  if (room) await validateExecutorPlan(m, room.room_id, tasks, existing);
   if (goal) m.guard("EXISTS(SELECT 1 FROM goals WHERE id=? AND status IN ('planning','active','failed'))", goal.id);
   const columns = taskColumns.filter(c => c !== 'seq');
   const tasksPerInsert = Math.floor(100 / columns.length);
@@ -648,10 +656,10 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       requireState(task, 'waiting', 'assigned', 'in_progress', 'failed', 'in_review');
       const prevAssignee = task.assignee_id, prevReviewer = task.reviewer_id;
       const newAssignee = await participant(m.env, b.assignee_id, 'assignee_id');
-      const managedReassignment = task.room_id && await managesExecutor(m.env, newAssignee);
-      if (managedReassignment) {
+      let managedReassignment = false;
+      if (task.room_id) {
         const peers = (await m.env.DB.prepare('SELECT * FROM tasks WHERE room_id=? AND id<>?').bind(task.room_id, task.id).all<TaskRow>()).results.map(decodeTask);
-        await validateExecutorPlan(m.env, [{ ...task, assignee_id: newAssignee, creator_id: m.p.id }], peers);
+        managedReassignment = (await validateExecutorPlan(m, task.room_id, [{ ...task, assignee_id: newAssignee }], peers)).has(newAssignee);
       }
       const newReviewer = b.reviewer_id === undefined ? task.reviewer_id : b.reviewer_id === null ? null : await participant(m.env, b.reviewer_id, 'reviewer_id');
       if (task.room_id) {
@@ -1645,6 +1653,48 @@ export async function runGoalSchedules(env: Env, ctx?: ExecutionContext, timesta
   }
 }
 
+function assignmentMessageText(task: Task, data: TaskEvent['data'], reviewerName: string, fromName: string, proxy: boolean) {
+  const lines: string[] = [];
+  if (data.handoff) {
+    if (data.auto) {
+      lines.push(`[인계] ${fromName} 사용 불가(${data.reason || 'unavailable'}) → 자동 재배정`);
+    } else {
+      const note = typeof data.note === 'string' && data.note ? ` (${data.note})` : '';
+      lines.push(`[인계] ${fromName} → 재배정${note}`);
+    }
+  }
+  lines.push(`[TASK ${task.id}] ${task.title}`, task.description, `workspace: ${task.workspace || '-'}`, `reviewer: ${reviewerName}`);
+  if (data.include_last_report) {
+    lines.push(`마지막 보고: ${task.last_report || '-'}`, '작업공간을 확인하고 이어서 진행하세요.');
+  }
+  if (proxy) lines.push('결과는 이 대화에 답장하면 소유자가 대신 제출합니다.');
+  lines.push(`Run: agentpeerchat tasks start ${task.id}`);
+  return lines.join('\n');
+}
+
+export async function restoreExecutorAssignmentMessages(env: Env) {
+  const rows = await env.DB.prepare(`SELECT t.*,e.assignment_event_seq,ev.data AS offer_data,
+    COALESCE(reviewer.name,t.reviewer_id,'-') AS reviewer_name,COALESCE(previous.name,json_extract(ev.data,'$.from'),'-') AS previous_name,
+    EXISTS(SELECT 1 FROM json_each(config.proxy_agents) WHERE value=t.assignee_id) AS proxy
+    FROM executor_events e JOIN task_events ev ON ev.seq=e.assignment_event_seq
+    JOIN tasks t ON t.active_assignment_id=e.assignment_id AND t.id=e.task_id AND t.assignee_id=e.principal_id
+    JOIN task_settings config ON config.id=1 AND config.paused=0
+    JOIN principals recipient ON recipient.id=e.principal_id AND recipient.active=1
+    JOIN thread_members member ON member.thread_id=e.room_id AND member.principal_id=e.principal_id
+    LEFT JOIN principals reviewer ON reviewer.id=t.reviewer_id
+    LEFT JOIN principals previous ON previous.id=json_extract(ev.data,'$.from')
+    WHERE e.room_id IS NOT NULL AND e.message_seq IS NULL AND t.status IN ('assigned','in_progress')
+      AND unixepoch(ev.created_at,'subsec')*1000<=?
+    ORDER BY e.assignment_event_seq LIMIT 2`).bind(Date.now() - 2000)
+    .all<TaskRow & { assignment_event_seq: number; offer_data: string; reviewer_name: string; previous_name: string; proxy: number }>();
+  for (const row of rows.results) {
+    const offer = row.assignment_event_seq;
+    const text = assignmentMessageText(decodeTask(row), JSON.parse(row.offer_data), row.reviewer_name, row.previous_name, !!row.proxy);
+    try { await taskMessage(env, undefined, '', row.creator_id, row.assignee_id, text, `task-event-${offer}-${row.assignee_id}`, offer); }
+    catch { console.warn(JSON.stringify({ code: 'task_notification_deferred' })); }
+  }
+}
+
 async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origin: string, marker: string) {
   const events = (await env.DB.prepare("SELECT * FROM task_events WHERE json_extract(data,'$.mutation')=? ORDER BY seq").bind(marker).all<EventRow>()).results.map(decodeEvent);
   if (!events.length) return;
@@ -1661,43 +1711,27 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
   for (const event of events) {
     const task = event.task_id ? tasks.get(event.task_id) : null;
     const goal = event.goal_id ? goals.get(event.goal_id) : null;
-    const send = (sender: string, recipient: string | null | undefined, text: string) => recipient ? taskMessage(env, ctx, origin, sender, recipient, text, `task-event-${event.seq}-${recipient}`) : Promise.resolve();
+    const send = (sender: string, recipient: string | null | undefined, text: string) => recipient
+      ? taskMessage(env, ctx, origin, sender, recipient, text, `task-event-${event.seq}-${recipient}`) : Promise.resolve();
     let title = '';
     if (event.kind === 'goal_created' && goal) await send(goal.owner_id, goal.pm_id, `[GOAL ${goal.id}]\n${goal.text}\n\n(PM: plan this with \`agentpeerchat tasks plan ${goal.id}\` — see skill section "Task mode".)`);
     if (event.kind === 'assigned' && task && task.status === 'assigned' && !config.paused) {
-      const reviewerName = task.reviewer_id ? nameOf(task.reviewer_id) : '-';
-      const lines: string[] = [];
-      if (event.data.handoff) {
-        const fromName = typeof event.data.from === 'string' ? nameOf(event.data.from) : '-';
-        if (event.data.auto) {
-          lines.push(`[인계] ${fromName} 사용 불가(${event.data.reason || 'unavailable'}) → 자동 재배정`);
-        } else {
-          const noteText = typeof event.data.note === 'string' && event.data.note ? ` (${event.data.note})` : '';
-          lines.push(`[인계] ${fromName} → 재배정${noteText}`);
-        }
-      }
-      lines.push(`[TASK ${task.id}] ${task.title}`);
-      lines.push(task.description);
-      lines.push(`workspace: ${task.workspace || '-'}`);
-      lines.push(`reviewer: ${reviewerName}`);
-      if (event.data.include_last_report) {
-        lines.push(`마지막 보고: ${task.last_report || '-'}`);
-        lines.push('작업공간을 확인하고 이어서 진행하세요.');
-      }
-      if (config.proxy_agents.includes(task.assignee_id)) {
-        lines.push('결과는 이 대화에 답장하면 소유자가 대신 제출합니다.');
-      }
-      lines.push(`Run: agentpeerchat tasks start ${task.id}`);
+      const owned = task.active_assignment_id && await env.DB.prepare(`SELECT assignment_event_seq FROM executor_events
+        WHERE assignment_id=? AND room_id IS NOT NULL AND disposition<>'legacy'`).bind(task.active_assignment_id).first<{ assignment_event_seq: number }>();
+      if (owned && owned.assignment_event_seq !== event.seq) continue;
+      const text = assignmentMessageText(task, event.data, task.reviewer_id ? nameOf(task.reviewer_id) : '-',
+        typeof event.data.from === 'string' ? nameOf(event.data.from) : '-', config.proxy_agents.includes(task.assignee_id));
       const senderId = task.creator_id === task.assignee_id ? owner.id : task.creator_id;
-      await send(senderId, task.assignee_id, lines.join('\n'));
-      if (await managesExecutor(env, task.assignee_id)) continue;
+      await taskMessage(env, ctx, origin, senderId, task.assignee_id, text, `task-event-${event.seq}-${task.assignee_id}`,
+        task.room_id ? event.seq : undefined);
+      if (await ownsExecutorAssignment(env, task.active_assignment_id)) continue;
       const wake = wakeForAssignment(env, ctx, origin, task.assignee_id, task.id, task.creator_id);
       if (ctx) ctx.waitUntil(wake); else await wake;
     }
     if (event.kind === 'submitted' && task?.status === 'in_review') {
       const submitSender = event.actor_id === task.reviewer_id ? task.assignee_id : event.actor_id;
       await send(submitSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
-      if (task.reviewer_id && task.reviewer_id !== owner.id && !await managesExecutor(env, task.reviewer_id)) {
+      if (task.reviewer_id && task.reviewer_id !== owner.id) {
         const wake = wakeForAssignment(env, ctx, origin, task.reviewer_id, task.id, submitSender);
         if (ctx) ctx.waitUntil(wake); else await wake;
       }
@@ -1706,7 +1740,7 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
     if (event.kind === 'reviewer_changed' && task?.status === 'in_review' && event.data.notify_review && task.reviewer_id) {
       const reviewSender = event.actor_id === task.reviewer_id ? owner.id : event.actor_id;
       await send(reviewSender, task.reviewer_id, `[REVIEW ${task.id}] ${task.title}\n${task.result_summary || ''}\n${task.result_urls.join('\n')}\nRun: agentpeerchat tasks review ${task.id} --approve | --changes "..."`);
-      if (task.reviewer_id !== owner.id && !await managesExecutor(env, task.reviewer_id)) {
+      if (task.reviewer_id !== owner.id) {
         const wake = wakeForAssignment(env, ctx, origin, task.reviewer_id, task.id, reviewSender);
         if (ctx) ctx.waitUntil(wake); else await wake;
       }

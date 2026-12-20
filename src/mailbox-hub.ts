@@ -4,7 +4,9 @@ import { validStreamKey, validBrowserKey } from './realtime';
 import { notificationSnapshot } from './receiving';
 import { WakeWebhook } from './wake-webhook';
 import { WakeVerification } from './wake-verification';
-import { managesExecutor, nextExecutorWake, type ExecutorHint } from './executor-webhooks';
+import { nextExecutorWake, recoverExecutorWakes, type WebhookHint } from './executor-webhooks';
+
+const executorSweepInterval = 60_000;
 
 // One notification coordinator per principal. All durable messages remain in D1.
 export class MailboxHub extends DurableObject<Env> {
@@ -21,6 +23,16 @@ export class MailboxHub extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     const principal = request.headers.get('X-Agent');
+    if (path === '/executor/recovery' && request.method === 'POST') {
+      await this.ctx.storage.put('executor-recovery', true);
+      if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + executorSweepInterval);
+      return new Response(null, { status: 202 });
+    }
+    if (path === '/executor/restore' && request.method === 'POST' && principal) {
+      await this.wake.enqueue(principal, true);
+      await this.notifySockets();
+      return new Response(null, { status: 204 });
+    }
     if (path === '/executor/queue' && request.method === 'POST' && principal) {
       await this.ctx.storage.put('executor-principal', principal);
       const existing = await this.ctx.storage.getAlarm();
@@ -28,7 +40,7 @@ export class MailboxHub extends DurableObject<Env> {
       return new Response(null, { status: 202 });
     }
     if (path === '/executor/grok' && request.method === 'POST' && principal) {
-      const value = await request.json<ExecutorHint>();
+      const value = await request.json<WebhookHint>();
       const result = await this.wake.fireExecutor(principal, value);
       return result ? Response.json(result) : new Response(null, { status: 404 });
     }
@@ -48,7 +60,6 @@ export class MailboxHub extends DurableObject<Env> {
         if (request.method !== 'POST') return new Response(null, { status: 405 });
         const agent = await this.env.DB.prepare("SELECT * FROM principals WHERE id=? AND kind='agent' AND active=1").bind(principal).first<Principal>();
         if (!agent) return new Response(null, { status: 400 });
-        if (await managesExecutor(this.env, principal)) return new Response(null, { status: 409 });
         if (!(await this.wake.configuration(principal)).configured) return new Response(null, { status: 409 });
         if (path === '/wake/retry') return Response.json({ queued: await this.wake.enqueue(principal, true) });
         const owner = request.headers.get('X-Owner'), key = request.headers.get('Idempotency-Key');
@@ -63,14 +74,12 @@ export class MailboxHub extends DurableObject<Env> {
     }
     if (path === '/wake/request' && request.method === 'POST') {
       if (!principal) return new Response(null, { status: 400 });
-      if (await managesExecutor(this.env, principal)) return Response.json({ configured: false, provider: null, accepted: false, status: null, retry_after_ms: null });
       const payload = await request.json<Record<string, unknown>>().catch(() => null);
       if (!payload || !['machine_id', 'wake_attempt_id', 'deadline_at'].every(k => typeof payload[k] === 'string')) return new Response(null, { status: 400 });
       return Response.json(await this.wake.fire(principal, { machine_id: payload.machine_id as string, wake_attempt_id: payload.wake_attempt_id as string, deadline_at: payload.deadline_at as string }));
     }
     if (path === '/wake' && request.method === 'POST') {
       if (!principal) return new Response(null, { status: 400 });
-      if (await managesExecutor(this.env, principal)) return Response.json({ queued: false });
       return Response.json({ queued: await this.wake.enqueue(principal) });
     }
     if (path === '/connect' && request.headers.get('Upgrade') === 'websocket') {
@@ -97,7 +106,7 @@ export class MailboxHub extends DurableObject<Env> {
     if (path === '/notify' && request.method === 'POST') {
       // Browser hubs never receive X-Agent here and cannot trigger model wakes.
       if (principal) {
-        try { if (!await managesExecutor(this.env, principal)) await this.wake.enqueue(principal); }
+        try { await this.wake.enqueue(principal); }
         catch { console.warn(JSON.stringify({ code: 'wake_webhook_deferred' })); }
       }
       await this.notifySockets();
@@ -115,10 +124,18 @@ export class MailboxHub extends DurableObject<Env> {
     }
   }
   async alarm() {
+    if (await this.ctx.storage.get<boolean>('executor-recovery')) {
+      await this.ctx.storage.setAlarm(Date.now() + executorSweepInterval);
+      await recoverExecutorWakes(this.env, true);
+      return;
+    }
     const principal = await this.ctx.storage.get<string>('executor-principal');
-    if (!principal) { await this.wake.alarm(agent => managesExecutor(this.env, agent)); return; }
+    if (!principal) { await this.wake.alarm(); return; }
     const next = await nextExecutorWake(this.env, principal);
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    if (next !== null) {
+      const existing = await this.ctx.storage.getAlarm();
+      if (existing === null || existing > next) await this.ctx.storage.setAlarm(next);
+    }
   }
   webSocketMessage(socket: WebSocket) { socket.close(1008, 'Notification stream is receive-only'); }
   webSocketClose(socket: WebSocket, code: number, reason: string) { socket.close(code, reason); }

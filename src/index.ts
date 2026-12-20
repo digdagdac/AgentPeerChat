@@ -7,7 +7,7 @@ import { avatarValue } from './avatar';
 import { pairingPublic, pairingOwner } from './pairing';
 import { ownerLoginRedeem, ownerLoginAgent } from './owner-login';
 import type { Env, Message, Principal } from './types';
-import { D1MessageStore, IdempotencyConflict, ReplyLimitExceeded } from './store';
+import { D1MessageStore, ExecutorReplyExists, IdempotencyConflict, ReplyLimitExceeded } from './store';
 import { backfillWorkroomData } from './workroom-migration';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
@@ -170,7 +170,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     // Memberships are append-only through the API. Their own rowids also detect
     // joining an older thread, unlike the rowid of the thread itself.
     const probe = await env.DB.prepare(`SELECT
-      EXISTS (SELECT 1 FROM deliveries WHERE recipient_id = ? AND acked_at IS NULL) AS pending,
+      EXISTS (SELECT 1 FROM deliveries d WHERE d.recipient_id = ? AND d.acked_at IS NULL
+        AND NOT EXISTS(SELECT 1 FROM executor_owned_deliveries o WHERE o.principal_id=d.recipient_id AND o.message_seq=d.message_seq)) AS pending,
       (SELECT CAST(COALESCE(MAX(rowid), 0) AS TEXT) FROM thread_members WHERE principal_id = ?) AS membership_cursor`)
       .bind(p.id, p.id).first<{ pending: number; membership_cursor: string }>();
     await recordInboxCheck(env, p.id);
@@ -484,8 +485,11 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     let result;
     try {
       result = await putMessage(env, ctx, url.origin, { id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
-        idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions, ...(exemption ? { purpose: exemption } : {}) }, replyGuards);
+        idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions,
+        conversationWake: mentions.length > 0 && !replyTo && !purpose && !purposeTaskId,
+        ...(exemption ? { purpose: exemption } : {}) }, replyGuards);
     } catch (error) {
+      if (error instanceof ExecutorReplyExists) fail(409, 'conversation_already_replied', 'You already replied to this conversation notification.');
       if (error instanceof ReplyLimitExceeded && activeLimit) {
         const nowMs = Date.now();
         const hit = (await checkReplyLimit(env, activeLimit, nowMs)) ?? {
@@ -513,10 +517,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   match = /^\/messages\/([^/]+)(\/ack)?$/.exec(path);
   if (match) {
     if (match[2] && method === 'POST') {
-      const held = await env.DB.prepare(`SELECT 1 FROM messages m JOIN executor_events e
-        ON m.idempotency_key='task-event-'||e.assignment_event_seq||'-'||e.principal_id
-        JOIN executor_targets x ON x.principal_id=e.principal_id JOIN executor_settings s ON s.id=1
-        WHERE m.id=? AND e.principal_id=? AND ((x.enabled=1 AND s.enabled=1) OR e.execution_holder IS NOT NULL)
+      const held = await env.DB.prepare(`SELECT 1 FROM messages m JOIN executor_assignment_ownership e
+        ON m.seq=e.message_seq OR e.room_id IS NULL AND m.idempotency_key='task-event-'||e.assignment_event_seq||'-'||e.principal_id
+        WHERE m.id=? AND e.principal_id=?
         AND NOT EXISTS(SELECT 1 FROM task_submissions r WHERE r.assignment_id=e.assignment_id AND r.author_id=e.principal_id)`)
         .bind(match[1], p.id).first();
       if (held) fail(409, 'result_required', 'Store the assignment result before acknowledging it.');

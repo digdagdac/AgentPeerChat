@@ -1,7 +1,8 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 const path = '/agentpeerchat/executor';
-const fields = ['assignment_id', 'event_id', 'expires_at', 'principal_id'];
+const assignmentFields = 'assignment_id,event_id,expires_at,principal_id';
+const conversationFields = 'message_id,thread_id';
 const maxBody = 1024;
 
 async function readHint(request) {
@@ -37,12 +38,20 @@ export function createExecutorReceiver({ profile, signingKey, onAccepted, fetche
     if (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) return new Response(null, { status: 401 });
     let hint;
     try { hint = JSON.parse(raw); } catch { return new Response(null, { status: 400 }); }
-    if (!hint || Object.keys(hint).sort().join() !== fields.join() || hint.principal_id !== profile.principal_id
-      || hint.event_id !== event || !/^asg_[a-f0-9]{32}$/.test(hint.assignment_id) || hint.event_id !== `xev_${hint.assignment_id}`
-      || !Number.isSafeInteger(hint.expires_at) || hint.expires_at > Number(timestamp) + 300_000) return new Response(null, { status: 403 });
-    if (hint.expires_at <= receivedAt) return new Response(null, { status: 410 });
+    if (!hint || typeof hint !== 'object') return new Response(null, { status: 403 });
+    const fields = Object.keys(hint).sort().join();
+    let observe;
+    if (fields === assignmentFields && hint.principal_id === profile.principal_id && hint.event_id === event
+      && /^asg_[a-f0-9]{32}$/.test(hint.assignment_id) && event === `xev_${hint.assignment_id}`
+      && Number.isSafeInteger(hint.expires_at) && hint.expires_at <= Number(timestamp) + 300_000) {
+      if (hint.expires_at <= receivedAt) return new Response(null, { status: 410 });
+      observe = `/api/v1/receiver/executions/${event}/observe`;
+    } else if (fields === conversationFields && /^msg_[a-f0-9]{32}$/.test(hint.message_id)
+      && /^thr_[a-f0-9]{32}$/.test(hint.thread_id) && event === `xchat_${hint.message_id}_${profile.principal_id}`) {
+      observe = `/api/v1/receiver/conversations/${hint.message_id}/observe`;
+    } else return new Response(null, { status: 403 });
     try {
-      const receipt = await fetcher(new URL(`/api/v1/receiver/executions/${event}/observe`, origin), {
+      const receipt = await fetcher(new URL(observe, origin), {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
         headers: { Authorization: `Bearer ${profile.token}`, 'Content-Type': 'application/json' }, body: raw
       });

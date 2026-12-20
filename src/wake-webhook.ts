@@ -1,6 +1,6 @@
 import type { Env } from './types';
 import { hash } from './security';
-import { sendExecutorHint, type ExecutorHint } from './executor-webhooks';
+import { sendExecutorHint, type WebhookHint } from './executor-webhooks';
 
 // Grok Bot Routines use Bearer authentication and HTTP 200 (not Grok.com's
 // HMAC protocol). Claude Code Routines expose an API trigger ("/fire") with a
@@ -117,12 +117,11 @@ export class WakeWebhook {
     if (saved && saved.principal_id === principal) return saved.target === null ? null : privateWebhookTarget(saved.target);
     return webhookTarget(this.env, principal);
   }
-  async fireExecutor(principal: string, payload: ExecutorHint) {
+  async fireExecutor(principal: string, payload: WebhookHint) {
     const target = await this.target(principal);
     if (target?.provider !== 'grokbot') return null;
     const request = providerRequest(privateWebhookTarget(target), { ...payload });
-    const result = await sendExecutorHint(target.url, request.headers, request.body, this.fetcher);
-    return result.status !== null && result.status > 200 && result.status < 300 ? { ...result, status: 422 } : result;
+    return sendExecutorHint(target.url, request.headers, request.body, this.fetcher);
   }
   async configuration(principal: string) {
     const saved = await this.storage.get<PrivateConfig>(configKey);
@@ -145,6 +144,7 @@ export class WakeWebhook {
   private async pending(principal: string) {
     return await this.env.DB.prepare(`SELECT p.active, MAX(d.message_seq) AS seq FROM principals p
       LEFT JOIN deliveries d ON d.recipient_id=p.id AND d.acked_at IS NULL
+        AND NOT EXISTS(SELECT 1 FROM executor_owned_deliveries o WHERE o.principal_id=d.recipient_id AND o.message_seq=d.message_seq)
       WHERE p.id=? AND p.kind='agent' GROUP BY p.id`).bind(principal).first<{ active: number; seq: number | null }>();
   }
   async status(principal: string): Promise<WakeWebhookStatus | null> {
@@ -199,13 +199,10 @@ export class WakeWebhook {
       return true;
     });
   }
-  async alarm(executorEnabled?: (principal: string) => Promise<boolean>): Promise<void> {
+  async alarm(): Promise<void> {
     const attempt = await this.exclusive(async () => {
       const record = await this.storage.get<RecordState>(key);
       if (!record || !queued(record.state)) return null;
-      if (await executorEnabled?.(record.principal_id)) {
-        record.state = 'idle'; await this.finish(record); return null;
-      }
       let target: Target | null;
       try { target = await this.target(record.principal_id); }
       catch { record.state = 'invalid'; await this.finish(record); return null; }
@@ -220,7 +217,7 @@ export class WakeWebhook {
         await this.storage.setAlarm(record.next_attempt_at); return null;
       }
       if (record.attempts >= maxAttempts) { record.state = 'failed'; await this.finish(record); return null; }
-      record.target_seq = Math.max(record.target_seq, pending.seq);
+      record.target_seq = pending.seq;
       record.attempts++; record.state = 'sending'; record.attempt_id = crypto.randomUUID();
       record.last_attempt_at = new Date(this.clock()).toISOString(); record.last_http_status = null;
       // Arm recovery before making the external call. Worker restarts cannot lose

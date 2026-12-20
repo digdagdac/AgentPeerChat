@@ -5,6 +5,7 @@ import { notifyBrowsers, receiverConnected } from './realtime';
 import { notifyPush } from './push';
 import type { WakeFireResult } from './wake-webhook';
 import { effectiveAvailabilityState, type AvailabilityEntry } from './task-fallback';
+import { ownsExecutorAssignment } from './executor-webhooks';
 
 // WakeRequest: one physical in-flight wake per machine, linked to 0..N tasks via
 // wake_request_tasks (migration 0025). Physical states:
@@ -422,6 +423,8 @@ export async function createWakeRequest(env: Env, ctx: ExecutionContext | undefi
   if (options.taskId) {
     taskRow = await env.DB.prepare('SELECT id,attempt,active_assignment_id,room_id FROM tasks WHERE id=?').bind(options.taskId).first();
     if (!taskRow) fail(404, 'not_found', 'Task not found.');
+    if (await ownsExecutorAssignment(env, taskRow.active_assignment_id, principalId))
+      fail(409, 'executor_assignment_owned', 'This assignment uses its room executor.');
   }
   await expireDueWakeRequests(env, ctx, origin, nowMs, principalId);
   const machine = await getAgentMachine(env, principalId);

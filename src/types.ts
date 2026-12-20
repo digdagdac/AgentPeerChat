@@ -18,6 +18,8 @@ export interface NewMessage {
   reply_to?: string;
   mentions?: string[];
   purpose?: { purpose: 'task_result' | 'ack'; task_id: string | null };
+  conversationWake?: boolean;
+  assignmentEventSeq?: number;
   recipients: string[]; new_thread?: { title: string; members: string[]; kind?: 'group' | 'direct' };
 }
 export interface Page<T> { items: T[]; next_cursor: string; has_more: boolean }
