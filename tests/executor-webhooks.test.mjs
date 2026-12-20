@@ -589,6 +589,67 @@ test('room revoke restores untouched deliveries and permanently stops accepted, 
   assert.ok(!requests.some(e => e.parsed.message_id === oldMention.id || e.parsed.message_id === unsentMention.id));
 });
 
+test('cancelled, reassigned, expired and switched-off executor work releases its notification ACK', async () => {
+  for (const name of ['dots', 'muse']) await register(name);
+  status(await put('/executors', { enabled: true }), 200);
+  const pilot = await room(['dots', 'muse'], [ids.dots, ids.muse]);
+  const assign = async (title, agent = 'dots') => status(await post(`/threads/${pilot}/tasks`, { title, assignee_id: ids[agent] }), 201).task;
+  const notice = async (task, agent = 'dots') => {
+    const item = status(await call(`/agents/${ids[agent]}/mailbox`), 200).items.find(m => m.content.includes(`[TASK ${task.id}]`));
+    assert.ok(item, `notification for ${task.id}`);
+    return item;
+  };
+  const ack = (message, agent = 'dots') => post(`/messages/${message.id}/ack`, {}, { actor: agent });
+  const executionAck = (task, agent = 'dots') => post(`/receiver/executions/xev_${task.active_assignment_id}/ack`, {}, { actor: agent });
+  const probe = async agent => status(await call('/probe', { actor: agent }), 200).pending;
+
+  const cancelled = await assign('Cancelled before a result');
+  const cancelledDM = await notice(cancelled);
+  assert.equal(status(await ack(cancelledDM), 409).error.code, 'result_required');
+  status(await post(`/tasks/${cancelled.id}/cancel`, {}), 200);
+  status(await ack(cancelledDM), 200);
+  status(await executionAck(cancelled), 200);
+
+  const moved = await assign('Reassigned to another Agent');
+  const movedDM = await notice(moved);
+  const replacement = status(await post(`/tasks/${moved.id}/reassign`, { assignee_id: ids.muse }), 200).task;
+  status(await ack(movedDM), 200);
+  status(await executionAck(moved), 200);
+  const replacementDM = await notice(replacement, 'muse');
+  assert.equal(status(await ack(replacementDM, 'muse'), 409).error.code, 'result_required');
+  status(await post(`/tasks/${moved.id}/cancel`, {}), 200);
+  status(await ack(replacementDM, 'muse'), 200);
+
+  const expired = await assign('Offer expired unstarted');
+  const expiredDM = await notice(expired);
+  await db.prepare('UPDATE executor_events SET expires_at=? WHERE assignment_id=?').bind(Date.now() - 1, expired.active_assignment_id).run();
+  assert.equal((await post(`/tasks/${expired.id}/start`, {}, { actor: 'dots' })).data.error.code, 'execution_expired');
+  status(await ack(expiredDM), 200);
+  status(await executionAck(expired), 200);
+  status(await post(`/tasks/${expired.id}/cancel`, {}), 200);
+
+  const started = await assign('Started then cancelled with the switch off');
+  const startedDM = await notice(started);
+  const item = status(await call('/receiver/executions', { actor: 'dots' }), 200).items.find(e => e.task_id === started.id);
+  status(await call(`/tasks/${started.id}/assignment`, { actor: 'dots' }), 200);
+  const lease = await acquire('dots');
+  status(await post(`/tasks/${started.id}/start`, { executor_event_id: item.event_id, assignment_id: item.assignment_id,
+    expected_attempt: item.attempt, generation: item.generation, payload_revision: item.payload_revision }, { actor: 'dots', fence: lease.fence }), 201);
+  await db.prepare('UPDATE executor_events SET expires_at=? WHERE assignment_id=?').bind(Date.now() - 1, started.active_assignment_id).run();
+  assert.equal(status(await ack(startedDM), 409).error.code, 'result_required');
+  status(await put('/executors', { enabled: false }), 200);
+  assert.equal(status(await ack(startedDM), 409).error.code, 'result_required');
+  status(await post(`/tasks/${started.id}/cancel`, {}), 200);
+  status(await ack(startedDM), 200);
+  status(await executionAck(started), 200);
+  status(await call('/receiver/lease', { method: 'DELETE', actor: 'dots', body: lease }), 200);
+  for (const message of [cancelledDM, movedDM, expiredDM, startedDM])
+    assert.ok(status(await call(`/messages/${message.id}`, { actor: 'dots' }), 200).receipts.find(d => d.recipient_id === ids.dots).acked_at);
+  for (const message of status(await call('/inbox', { actor: 'dots' }), 200).items) status(await ack(message), 200);
+  assert.equal(await probe('dots'), false);
+  status(await put('/executors', { enabled: true }), 200);
+});
+
 test('the persisted recovery alarm finds committed work after restart without cron or an owner reconcile request', { timeout: 90_000 }, async () => {
   await register('muse');
   status(await put('/executors', { enabled: true }), 200);

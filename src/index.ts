@@ -12,7 +12,7 @@ import { backfillWorkroomData } from './workroom-migration';
 import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsSecret, fail, hash, human, id, ids, mintToken, owner, pagination, secret, sessionCookie, str } from './security';
 import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
-import { executorRoutes, recoverExecutorWakes } from './executor-webhooks';
+import { awaitingExecutorResult, executorRoutes, recoverExecutorWakes } from './executor-webhooks';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
 import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests, recoverUndispatchedWakes } from './wake-requests';
@@ -519,8 +519,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     if (match[2] && method === 'POST') {
       const held = await env.DB.prepare(`SELECT 1 FROM messages m JOIN executor_assignment_ownership e
         ON m.seq=e.message_seq OR e.room_id IS NULL AND m.idempotency_key='task-event-'||e.assignment_event_seq||'-'||e.principal_id
-        WHERE m.id=? AND e.principal_id=?
-        AND NOT EXISTS(SELECT 1 FROM task_submissions r WHERE r.assignment_id=e.assignment_id AND r.author_id=e.principal_id)`)
+        WHERE m.id=? AND e.principal_id=? AND ${awaitingExecutorResult('e')}`)
         .bind(match[1], p.id).first();
       if (held) fail(409, 'result_required', 'Store the assignment result before acknowledging it.');
       const ackedAt = await store.ack(match[1], p.id);

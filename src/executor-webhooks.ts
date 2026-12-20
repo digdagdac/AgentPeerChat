@@ -5,6 +5,14 @@ import { restoreExecutorAssignmentMessages, type Mutation } from './tasks';
 const runtimes = new Set(['dots', 'grokbot', 'muse', 'duet']);
 const encoder = new TextEncoder();
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
+// A result is still owed only while the event's assignment is the task's live assignment for that Agent.
+// Cancelled, reassigned, closed, lease-expired or never-started expired offers release the ACK hold.
+export const awaitingExecutorResult = (e: string) => `(EXISTS(SELECT 1 FROM tasks rt JOIN task_assignments ra ON ra.id=rt.active_assignment_id
+  WHERE rt.id=${e}.task_id AND ra.id=${e}.assignment_id AND ra.assignee_id=${e}.principal_id AND rt.status IN ('assigned','in_progress')
+  AND (ra.state='leased' AND (ra.lease_deadline_at IS NULL OR ra.lease_deadline_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    OR ra.state='offered' AND ${e}.expires_at>unixepoch('now','subsec')*1000))
+  AND NOT EXISTS(SELECT 1 FROM task_submissions rs WHERE rs.assignment_id=${e}.assignment_id AND rs.author_id=${e}.principal_id))`;
+
 const activeEvent = `FROM executor_events e
   JOIN executor_room_targets x ON x.room_id=e.room_id AND x.principal_id=e.principal_id AND x.generation=e.room_generation
   JOIN task_assignments a ON a.id=e.assignment_id AND a.assignee_id=e.principal_id
@@ -303,7 +311,7 @@ export async function executorRoutes(request: Request, env: Env, path: string, p
       .bind(digest, event.id, Date.now()).first();
     return json({ event_id: event.id, observed: Boolean(saved) }, saved ? 201 : 200);
   }
-  const eligibleAck = `EXISTS(SELECT 1 FROM task_submissions r WHERE r.assignment_id=executor_events.assignment_id AND r.author_id=executor_events.principal_id)`;
+  const eligibleAck = `NOT ${awaitingExecutorResult('executor_events')}`;
   const ack = await env.DB.prepare(`UPDATE executor_events SET acknowledged_at=COALESCE(acknowledged_at,datetime('now'))
     WHERE id=? AND ${eligibleAck} RETURNING acknowledged_at`).bind(event.id).first();
   if (!ack) fail(409, 'result_required', 'Store the assignment result before acknowledging it.');
