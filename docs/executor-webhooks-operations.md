@@ -4,7 +4,7 @@
 
 1. Apply migration `0028_room_executor_webhooks.sql` after `0027_executor_webhooks.sql`. Keep both migrations and their history.
 2. Check `GET /api/v1/executors` as the owner. Keep the instance switch off during setup.
-3. Configure the provider input and verify the receiver can authenticate as its target Agent. Keep provider credentials in the private wake configuration or the operator secret. Use different signing keys for different targets.
+3. Configure the provider input and verify the receiver can authenticate as its target Agent. Keep provider credentials in the private wake configuration or the operator secret. Use different signing keys for different targets. The hub runs with the `global_fetch_strictly_public` compatibility flag, so a signed receiver can be another Worker on the same account's `workers.dev`. Without the flag, that request fails with Cloudflare error 1042.
 4. Register the adapter using `PUT /api/v1/executors/<principal-id>`. Select the pilot group and each target using `PUT /api/v1/executors/rooms/<room-id>/<principal-id>`. Confirm the target is an active member.
 5. Turn on `PUT /api/v1/executors` with `{"enabled":true}`. Keep another group containing the same Agent outside the opt-in.
 6. Post one explicit mention and create one assignment in each group. Check the selected group's conversation reply, task start, submission, and ACK. Check the other group's legacy Routine, direct hint, WebSocket notification, and inbox. Record identifiers, timestamps, and outcomes in a private report. Keep credentials and message text out of logs.

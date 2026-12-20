@@ -60,8 +60,9 @@ before(async () => {
   const hooks = Object.fromEntries(names.filter(name => name !== 'grokbot').map(name => [ids[name], {
     url: `https://${name}.receiver.test/agentpeerchat/executor`, signing_key: signing[name]
   }]));
+  const hubFlags = JSON.parse((await readFile('wrangler.jsonc', 'utf8')).replace(/^\s*\/\/.*$/gm, '')).compatibility_flags ?? [];
   workerConfig = convertV4MiniflareOptions({ resourcePersistencePath: stateDir, workers: [{ name: 'executor-test', modules: true,
-    script: bundled.outputFiles[0].text, compatibilityDate: '2026-10-02', d1Databases: { DB: 'executor-db' },
+    script: bundled.outputFiles[0].text, compatibilityDate: '2026-10-02', compatibilityFlags: hubFlags, d1Databases: { DB: 'executor-db' },
     durableObjects: { NOTIFICATIONS: { className: 'MailboxHub', useSQLite: true } },
     bindings: { SETUP_SECRET: setupSecret, AGENTPEERCHAT_EXECUTOR_WEBHOOKS: JSON.stringify(hooks),
       AGENTPEERCHAT_WAKE_WEBHOOKS: JSON.stringify({
