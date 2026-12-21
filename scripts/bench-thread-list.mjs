@@ -98,6 +98,15 @@ const withTrigger = (await insert(1).run()).meta;
 const triggerSql = /CREATE TRIGGER messages_count_sender[\s\S]*?END;/.exec(migration)[0];
 await db.exec('DROP TRIGGER messages_count_sender');
 const withoutTrigger = (await insert(2).run()).meta;
-await db.exec(triggerSql.replaceAll('\n', ' '));
 console.log(`message insert rows_written with counter=${withTrigger.rows_written} without=${withoutTrigger.rows_written}; rows_read with=${withTrigger.rows_read} without=${withoutTrigger.rows_read}`);
+
+await db.exec('DROP TABLE thread_sender_counts');
+const tableSql = /CREATE TABLE thread_sender_counts[\s\S]*?WITHOUT ROWID;/.exec(migration)[0];
+const migrationStatements = [tableSql, triggerSql, backfillSql].map(sql => db.prepare(sql));
+await assert.rejects(db.batch([...migrationStatements,
+  db.prepare("INSERT INTO thread_sender_counts VALUES ('bad', 'bad', -1)")]));
+assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name IN ('thread_sender_counts', 'messages_count_sender')").first()).n, 0);
+await db.batch(migrationStatements);
+assert.equal((await db.prepare(SENDER_COUNTS_MISMATCH_SQL).first()).mismatches, 0);
+console.log('interrupted migration rolled back table, trigger and backfill; retry mismatches=0');
 await mf.dispose();
