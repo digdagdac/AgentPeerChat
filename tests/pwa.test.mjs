@@ -266,6 +266,22 @@ test('createAppExperience reloads only when replacing an existing SW controller 
   }
 });
 
+test('service worker distinguishes conversation pushes without forwarding routing data to tabs', async () => {
+  const { sandbox, listeners } = createSwHarness({});
+  const messages = [];
+  sandbox.self.clients.matchAll = async () => [{ postMessage: message => messages.push({ ...message }) }];
+  vm.runInNewContext(await readFile('public/sw.js', 'utf8'), sandbox);
+  const push = data => new Promise(resolve => listeners.get('push')({ data: { json: () => data }, waitUntil: resolve }));
+  await push({ thread_id: 'thr_fixture', language: 'en' });
+  await push({ thread_id: 'thr_fixture', title: 'Task completed', url: '/#task=tsk_fixture' });
+  await push({});
+  assert.deepEqual(messages, [
+    { type: 'mailbox_changed', conversation: true },
+    { type: 'mailbox_changed', conversation: false },
+    { type: 'mailbox_changed', conversation: false }
+  ]);
+});
+
 test('worker sends Cache-Control: no-cache on /sw.js, /pwa-assets.js, and /index.html', async () => {
   const bundle = await build({ entryPoints: ['src/index.ts'], bundle: true, format: 'esm', platform: 'node', write: false });
   const worker = (await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text).toString('base64'))).default;

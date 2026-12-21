@@ -10,7 +10,7 @@ export function createAppExperience({installButton,settingsButton,banner,showHel
  installButton.addEventListener('click',()=>void install());settingsButton.addEventListener('click',()=>void install());window.addEventListener('online',()=>{connectivity();checkUpdate(true);void onResume();});window.addEventListener('offline',connectivity);window.addEventListener('pageshow',()=>{viewport();if(navigator.onLine!==false){checkUpdate();void onResume();}});document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkUpdate();});window.addEventListener('resize',viewport);window.visualViewport?.addEventListener('resize',viewport);window.visualViewport?.addEventListener('scroll',viewport);
  if('serviceWorker'in navigator){
   let hadController=Boolean(navigator.serviceWorker.controller);
-  navigator.serviceWorker.addEventListener('message',event=>{if(event.data?.type==='mailbox_changed')void onPush();});
+  navigator.serviceWorker.addEventListener('message',event=>{if(event.data?.type==='mailbox_changed')void onPush(event.data);});
   navigator.serviceWorker.addEventListener('controllerchange',()=>{if(!hadController){hadController=true;return;}if(reloading)return;reloading=true;onUpdate();});
   if(isSecureContext){lastUpdateCheck=Date.now();registration=navigator.serviceWorker.register('/sw.js',{scope:'/',updateViaCache:'none'}).catch(()=>null);}
  }

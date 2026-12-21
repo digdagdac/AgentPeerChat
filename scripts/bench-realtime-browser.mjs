@@ -2,7 +2,7 @@
 // metered D1 (rows_read summed per request, Worker and Durable Object alike). Local
 // only; never touches a deployed hub. Usage:
 //   node scripts/bench-realtime-browser.mjs --root=. --label=current --out=result.json
-//     [--scenarios=load,burst,switch,background,reconnect,slowagent,revoke,idle,fallback]
+//     [--scenarios=load,burst,switch,background,reconnect,slowagent,revoke,idle,push,fallback]
 // --root may point at an older checkout to measure its baseline with the same load.
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
@@ -186,6 +186,30 @@ try {
     await sleep(Number(args.idle ?? 65000));
     const m = await meter();
     results.scenarios.idle = { idle_ms: Number(args.idle ?? 65000), pongs: await page.evaluate(() => window.__pongs) - pongs, d1_rows_read: m.rows, d1_queries: m.queries, requests: m.requests }; await save();
+  }
+  if (scenarios.includes('push')) {
+    await page.waitForFunction(() => window.__sockets.at(-1)?.readyState === 1);
+    const push = (tab, conversation) => tab.evaluate(value => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+      data: { type: 'mailbox_changed', conversation: value }
+    })), conversation);
+    await meter(true);
+    await push(page, true);
+    await sleep(600);
+    const connected = await meter(true);
+    await Promise.all([page.waitForResponse(response => response.url().endsWith('/api/v1/principals')), push(page, false)]);
+    await sleep(600);
+    const legacy = await meter();
+    const disconnected = await context.newPage();
+    await disconnected.addInitScript(() => { sessionStorage.setItem('block-sockets', '1'); });
+    await disconnected.goto(base + '/#thread=' + encodeURIComponent(open));
+    await disconnected.waitForSelector('#message-list [data-message-id]');
+    await sleep(600);
+    await meter(true);
+    await Promise.all([disconnected.waitForResponse(response => response.url().endsWith('/api/v1/principals')), push(disconnected, true)]);
+    await sleep(600);
+    results.scenarios.push = { connected_conversation: connected.requests, legacy_or_task: legacy.requests, disconnected_conversation: (await meter()).requests };
+    await disconnected.close();
+    await save();
   }
   if (scenarios.includes('revoke')) {
     const [name, ...value] = cookie; await fetch(base + '/api/v1/session', { method: 'DELETE', headers: { Cookie: name + '=' + value.join('='), Origin: base } });

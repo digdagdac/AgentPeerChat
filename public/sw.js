@@ -10,7 +10,9 @@ self.addEventListener('fetch',event=>{
 self.addEventListener('push',event=>event.waitUntil((async()=>{
  let data={};try{data=event.data?.json()||{};}catch{}const thread=typeof data.thread_id==='string'&&/^thr_[A-Za-z0-9_-]+$/.test(data.thread_id)?data.thread_id:null;
  let customUrl=null;if(typeof data.url==='string'&&data.url.trim()){try{const resolved=new URL(data.url,self.location.origin);if(resolved.origin===self.location.origin)customUrl=resolved.pathname+resolved.search+resolved.hash;}catch{}}
- const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});for(const client of clients)client.postMessage({type:'mailbox_changed'});
+ const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});
+ const hint={type:'mailbox_changed',conversation:Boolean(thread&&!data.title&&!customUrl)};
+ for(const client of clients)client.postMessage(hint);
  if(clients.some(client=>client.focused&&client.visibilityState==='visible'&&thread&&new URLSearchParams(new URL(client.url).hash.slice(1)).get('thread')===thread))return;
  const zh=data.language==='zh';
  const title=typeof data.title==='string'&&data.title.trim()?data.title.slice(0,120):'AgentPeerChat';
