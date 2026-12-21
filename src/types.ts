@@ -1,4 +1,4 @@
-export interface Env { DB: D1Database; ASSETS: Fetcher; SETUP_SECRET: string; NOTIFICATIONS?: DurableObjectNamespace; AGENTPEERCHAT_WAKE_WEBHOOKS?: string; AGENTPEERCHAT_EXECUTOR_WEBHOOKS?: string; REALTIME_TIMING?: string; BROWSER_MESSAGE_HINTS?: string; SENT_COUNTS_SOURCE?: string }
+export interface Env { DB: D1Database; ASSETS: Fetcher; SETUP_SECRET: string; NOTIFICATIONS?: DurableObjectNamespace; AGENTPEERCHAT_WAKE_WEBHOOKS?: string; AGENTPEERCHAT_EXECUTOR_WEBHOOKS?: string; REALTIME_TIMING?: string; BROWSER_MESSAGE_HINTS?: string; SENT_COUNTS_SOURCE?: string; UNATTENDED_HANDOFFS?: string }
 export type PrincipalKind = 'owner' | 'human' | 'agent';
 // can_invite_agents is the default-on, owner-revocable delegation that lets one Agent
 // issue and approve its own invitations; default-on can_help_owner_login lets a trusted
@@ -88,6 +88,9 @@ export interface TaskHandoff {
   id: string; from_task_id: string; from_submission_id: string; to_task_id: string; to_assignment_id: string | null;
   evidence_hash: string; urls: string[]; summary: string; stage_approval_required: number;
   stage_approved_by: string | null; stage_approved_at: string | null; delivered_at: string | null; created_at: string;
+  stage_approval_method?: 'owner' | 'preapproval' | null;
+  stage_approval_policy_id?: string | null;
+  stage_approval_block_reason?: string | null;
 }
 export interface StaleAttemptAudit {
   id: string; task_id: string; room_id: string | null; actor_id: string; command: string;

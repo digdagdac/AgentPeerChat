@@ -8,6 +8,10 @@ import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTask
 import { executorReservationHeld, guardExecutorAction, ownsExecutorAssignment, recoverExecutorWakes, validateExecutorPlan } from './executor-webhooks';
 import { type AvailabilityEntry, buildGoalDigest, effectiveAvailabilityState, pickFallbackCandidate, planFallbackPass, stallKey } from './task-fallback';
 import { buildOpenAssignmentStatements, closeAssignmentStatement, decodeAssignment, decodeHandoff, evaluateTaskHandoffsAccess, filterAccessibleUrls, isWorkroomRoom, nextAssignmentGeneration, readTaskRecoveryDetails, recordStaleAttemptAudit, sanitizeEventEvidenceUrls } from './workroom-domain';
+import {
+  captureUnattendedSubmission, consumeUnattendedHandoffs, prepareUnattendedPlan, registerUnattendedPlan,
+  unattendedApproval, unattendedAssignment, unattendedResult, unattendedPlanStatus, unattendedDependencyReady, UNATTENDED_ROOM
+} from './unattended-handoff';
 
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 const now = () => new Date().toISOString();
@@ -262,7 +266,7 @@ export class Mutation {
     this.add(`UPDATE tasks SET ${columns.map(c => `${c}=?`).join(',')},version=CASE WHEN version=? THEN version+1 ELSE NULL END WHERE id=?`, ...values, previousVersion, task.id);
   }
   settle() {
-    const ready = `t.status='waiting' AND NOT EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done' OR (dep.stage_approval_mode='owner_gate' AND NOT EXISTS(SELECT 1 FROM task_handoffs h WHERE h.from_task_id=dep.id AND h.to_task_id=t.id AND h.stage_approved_at IS NOT NULL)))`;
+    const ready = `t.status='waiting' AND ${unattendedDependencyReady} AND NOT EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done' OR (dep.stage_approval_mode='owner_gate' AND NOT EXISTS(SELECT 1 FROM task_handoffs h WHERE h.from_task_id=dep.id AND h.to_task_id=t.id AND h.stage_approved_at IS NOT NULL)))`;
     this.add(`INSERT INTO task_events(task_id,goal_id,kind,actor_id,body,data,created_at) SELECT t.id,t.goal_id,'assigned',?,'',?,? FROM tasks t WHERE ${ready}`, this.p.id, JSON.stringify({ mutation: this.marker }), this.timestamp);
     this.add(`UPDATE tasks AS t SET status='assigned',version=version+1,updated_at=? WHERE ${ready}`, this.timestamp);
     const complete = `g.status='active' AND EXISTS(SELECT 1 FROM tasks t WHERE t.goal_id=g.id AND t.status='done') AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.goal_id=g.id AND t.status NOT IN ('done','cancelled'))`;
@@ -315,7 +319,7 @@ async function createGoal(m: Mutation, text: unknown) {
   return goal;
 }
 
-export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | null, plan = false, room: { room_id: string; source_message_id: string | null } | null = null) {
+export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | null, plan = false, room: { room_id: string; source_message_id: string | null; preapproval?: unknown } | null = null) {
   const existing = (await m.env.DB.prepare('SELECT * FROM tasks WHERE goal_id IS ? ORDER BY seq').bind(goal?.id ?? null).all<TaskRow>()).results.map(decodeTask);
   const principals = new Set((await m.env.DB.prepare('SELECT id FROM principals WHERE active=1').all<{ id: string }>()).results.map(p => p.id));
   const refs = new Map<string, string>();
@@ -363,6 +367,8 @@ export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | n
   }
   for (const task of tasks) visit(task.id);
   if (room) await validateExecutorPlan(m, room.room_id, tasks, existing);
+  const approved = room?.preapproval !== undefined && goal
+    ? prepareUnattendedPlan(m, room.room_id, tasks, refs, room.preapproval) : null;
   if (goal) m.guard("EXISTS(SELECT 1 FROM goals WHERE id=? AND status IN ('planning','active','failed'))", goal.id);
   const columns = taskColumns.filter(c => c !== 'seq');
   const tasksPerInsert = Math.floor(100 / columns.length);
@@ -372,6 +378,7 @@ export async function createTasks(m: Mutation, inputs: unknown[], goal: Goal | n
       const value = t[c as keyof Task]; return Array.isArray(value) ? JSON.stringify(value) : (value ?? null);
     })));
   }
+  if (approved && goal && room) registerUnattendedPlan(m, room.room_id, goal.id, approved);
   for (const t of tasks) {
     m.add(`INSERT INTO task_assignments(id,task_id,assignee_id,generation,attempt,state,payload_revision,input_handoffs,created_at,updated_at) VALUES(?,?,?,1,1,'offered',1,'[]',?,?)`,
       t.active_assignment_id!, t.id, t.assignee_id, m.timestamp, m.timestamp);
@@ -430,6 +437,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   let extraEvents: { kind: TaskEventKind; text: string; data: Record<string, unknown> }[] = [];
   let proxyBy: string | null = null;
   let effectiveActorId = m.p.id;
+  let confirmed: { id: string; version: number } | null = null;
   const proxyable = ['start', 'report', 'submit', 'fail'].includes(action);
   if (proxyable && b.on_behalf_of !== undefined && b.on_behalf_of !== null) {
     ownerOnly(m.p);
@@ -535,11 +543,13 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       task.status = task.reviewer_id ? 'in_review' : 'done';
       m.add(`INSERT INTO task_submissions(id,task_id,assignment_id,attempt,task_version,author_id,recorded_by,summary,urls,evidence_hash,content_digest,review_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         submissionId, task.id, task.active_assignment_id ?? null, task.attempt, submissionVersion, task.assignee_id, proxyBy, text, JSON.stringify(urls), evidenceHash, contentDigest, task.reviewer_id ? 'pending' : 'approved', m.timestamp);
+      await captureUnattendedSubmission(m, task, submissionId, b);
       if (task.active_assignment_id) {
         m.add("UPDATE task_assignments SET state='submitted',updated_at=? WHERE id=? AND state IN ('offered','leased')", m.timestamp, task.active_assignment_id);
       }
       if (!task.reviewer_id) {
         await queueConfirmedHandoffs(m, task, submissionId, evidenceHash, urls, text);
+        confirmed = { id: submissionId, version: submissionVersion };
       }
       data = { ...proxyData, submission_id: submissionId, attempt: task.attempt, version: submissionVersion, urls, evidence_hash: evidenceHash, ...(contentDigest ? { content_digest: contentDigest } : {}) };
       event = 'submitted'; break;
@@ -613,10 +623,14 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         if (activeSubRow) {
           m.add("UPDATE task_submissions SET review_status='approved',reviewed_by=?,reviewed_at=?,review_note=? WHERE id=?", m.p.id, m.timestamp, text, activeSubRow.id);
           await queueConfirmedHandoffs(m, task, activeSubRow.id, activeSubRow.evidence_hash, JSON.parse(activeSubRow.urls || '[]'), activeSubRow.summary);
+          confirmed = { id: activeSubRow.id, version: oldVersion };
         }
         data = reviewMeta;
         event = 'review_approved';
       } else if (b.decision === 'changes') {
+        if (task.room_id === UNATTENDED_ROOM) {
+          m.add("UPDATE unattended_plan_approvals SET invalidated_reason='review_rejected' WHERE goal_id=? AND invalidated_reason IS NULL", task.goal_id);
+        }
         task.status = 'in_progress';
         task.attempt++;
         task.active_submission_id = null;
@@ -773,10 +787,11 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   for (const extra of extraEvents) m.event(extra.kind, task, task.goal_id, extra.text, extra.data);
   m.event(event, task, task.goal_id, text, data);
   if (recheckDependencies) {
-    m.add("UPDATE tasks AS t SET status=CASE WHEN EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done' OR (dep.stage_approval_mode='owner_gate' AND NOT EXISTS(SELECT 1 FROM task_handoffs h WHERE h.from_task_id=dep.id AND h.to_task_id=t.id AND h.stage_approved_at IS NOT NULL))) THEN 'waiting' ELSE 'assigned' END WHERE t.id=?", task.id);
+    m.add(`UPDATE tasks AS t SET status=CASE WHEN NOT (${unattendedDependencyReady}) OR EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done' OR (dep.stage_approval_mode='owner_gate' AND NOT EXISTS(SELECT 1 FROM task_handoffs h WHERE h.from_task_id=dep.id AND h.to_task_id=t.id AND h.stage_approved_at IS NOT NULL))) THEN 'waiting' ELSE 'assigned' END WHERE t.id=?`, task.id);
     m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'assigned',?,?,? FROM tasks WHERE id=? AND status='assigned'", m.p.id, JSON.stringify({ ...assignedData, mutation: m.marker }), m.timestamp, task.id);
   }
   if (task.status === 'done' && before !== 'done') m.event('done', task, task.goal_id, task.result_summary ?? '');
+  if (confirmed) consumeUnattendedHandoffs(m, task, confirmed.id, confirmed.version);
   m.settle();
   return executor;
 }
@@ -813,6 +828,13 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   const url = new URL(request.url), method = request.method;
   if (path.startsWith('/approvals') && !/^\/approvals\/[^/]+\/(amend|verify|start|effect)$/.test(path) || path.startsWith('/task-events') || path.startsWith('/goal-schedules') || path === '/task-settings' && method !== 'GET') ownerOnly(p);
   if (method === 'GET') {
+    const preapproval = /^\/goals\/([^/]+)\/preapproval$/.exec(path);
+    if (preapproval) {
+      ownerOnly(p);
+      const status = await unattendedPlanStatus(env, identifier(preapproval[1], 'goal'));
+      if (!status) fail(404, 'not_found', 'Plan preapproval not found.');
+      return json(status);
+    }
     if (path === '/task-settings') return json(await settings(env));
     if (path === '/agent-availability') {
       const nowMs = Date.now();
@@ -890,11 +912,13 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       const [visible] = await redactTaskSources(env, p, [task]);
       const filteredTaskUrls = await filterAccessibleUrls(env, p, visible.result_urls);
       const safeTask = filteredTaskUrls.hiddenCount > 0 ? { ...visible, result_urls: filteredTaskUrls.urls } : visible;
+      const unattended = held ? null : await unattendedAssignment(env, task, effectiveAsgId);
       return json({
         task: safeTask,
         assignment: assignmentRow ? decodeAssignment(assignmentRow) : null,
         handoffs,
         held,
+        ...(unattended ? { unattended } : {}),
         ...(holdReason ? { hold_reason: holdReason } : {}),
         ...(evalHandoffs.hidden_count > 0 ? { hidden_handoff_count: evalHandoffs.hidden_count } : {})
       });
@@ -976,6 +1000,16 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   const b = request.body ? await body(request) : {};
   const { mutation: m, replay } = await Mutation.begin(request, env, p, b);
   if (replay) return /^\/approvals\/[^/]+\/(decision|effect|amend)$/.test(path) ? withCard(replay) : replay;
+  const revoke = /^\/goals\/([^/]+)\/preapproval\/revoke$/.exec(path);
+  if (revoke && method === 'POST') {
+    ownerOnly(p);
+    const goalId = identifier(revoke[1], 'goal');
+    if (!await env.DB.prepare('SELECT 1 FROM unattended_plan_approvals WHERE goal_id=?').bind(goalId).first()) {
+      fail(404, 'not_found', 'Plan preapproval not found.');
+    }
+    m.add('UPDATE unattended_plan_approvals SET revoked_at=COALESCE(revoked_at,?) WHERE goal_id=?', m.timestamp, goalId);
+    return m.commit(`json_object('preapproval',json(${unattendedApproval(goalId)}))`, 200, url.origin, ctx);
+  }
   if (path === '/task-settings' && method === 'PUT') {
     const currentRow = (await env.DB.prepare('SELECT * FROM task_settings WHERE id=1').first<SettingsRow>())!;
     const current = decodeSettings(currentRow);
@@ -1243,7 +1277,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
         id: string; from_submission_id: string; to_task_id: string; active_assignment_id: string | null;
       }>()).results;
     for (const h of pendingHandoffs) {
-      m.add('UPDATE task_handoffs SET stage_approved_by=?,stage_approved_at=?,delivered_at=COALESCE(delivered_at,?),to_assignment_id=COALESCE(?,to_assignment_id) WHERE id=?',
+      m.add("UPDATE task_handoffs SET stage_approval_method='owner',stage_approved_by=?,stage_approved_at=?,delivered_at=COALESCE(delivered_at,?),to_assignment_id=COALESCE(?,to_assignment_id) WHERE id=? AND stage_approved_at IS NULL",
         p.id, m.timestamp, m.timestamp, h.active_assignment_id, h.id);
       if (h.active_assignment_id) {
         m.add(`UPDATE task_assignments SET input_handoffs=json_insert(input_handoffs,'$[#]',?),payload_revision=payload_revision+1,payload_fetched_at=NULL,updated_at=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM json_each(input_handoffs) WHERE value=?)`,
@@ -1267,7 +1301,9 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       throw err;
     }
     const executor = await taskAction(m, task, match[2], b);
-    const response = await m.commit(taskResult(task.id), executor && match[2] === 'start' ? 201 : 200, url.origin, ctx);
+    const result = taskResult(task.id);
+    const receipt = task.room_id === UNATTENDED_ROOM && ['submit', 'review'].includes(match[2]) ? unattendedResult(task.id, result) : result;
+    const response = await m.commit(receipt, executor && match[2] === 'start' ? 201 : 200, url.origin, ctx);
     return redactResponse(env, p, response);
   }
   match = /^\/approvals\/([^/]+)\/decision$/.exec(path);

@@ -6,6 +6,7 @@ import { effectiveAvailabilityState, type AvailabilityEntry } from './task-fallb
 import type { Approval, ApprovalEffectLease, Goal, StaleAttemptAudit, Task, TaskAssignment, TaskEvent, TaskHandoff, TaskSubmission } from './types';
 import type { TaskWakeCounterRow, WakeRequestTaskRow } from './wake-requests';
 import { id } from './security';
+import { unattendedApproval } from './unattended-handoff';
 
 // Room work (item 70 batch 2). A room is a conversation (thread).
 // - The owner delegates a limited Lead per room: allowed task kinds and an
@@ -327,9 +328,17 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
     m.add(`INSERT INTO goals(${goalColumns.join(',')}) VALUES(${goalColumns.map(() => '?').join(',')})`, ...goalColumns.map(c => goal[c as keyof Goal] ?? null));
     m.event('goal_created', null, goal.id, goal.text);
     m.add('UPDATE threads SET workroom_mode=1 WHERE id=?', threadId);
-    await createTasks(m, normalized, goal, true, { room_id: threadId, source_message_id: sourceId });
+    if (b.preapproval !== undefined) {
+      for (const role of ['build', 'review'] as const) {
+        m.guard(`(SELECT principal_id FROM room_roles WHERE thread_id=? AND role=?) IS ?
+          AND (SELECT model FROM room_roles WHERE thread_id=? AND role=?) IS ?`,
+        threadId, role, roomRoles[role]?.principal_id ?? null, threadId, role, roomRoles[role]?.model ?? null);
+      }
+    }
+    await createTasks(m, normalized, goal, true, { room_id: threadId, source_message_id: sourceId, preapproval: b.preapproval });
     m.settle();
-    const baseSQL = goalResult(goal.id, true);
+    const base = goalResult(goal.id, true);
+    const baseSQL = b.preapproval === undefined ? base : `json_set(json(${base}),'$.preapproval',json(${unattendedApproval(goal.id)}))`;
     const resultSQL = isLead
       ? `json_set(json(${baseSQL}),'$.assignment_quota',json((SELECT json_object('limit',rl.assignment_limit,'remaining',MAX(0,rl.assignment_limit-rl.assignment_used),'resets_at',?) FROM room_leads rl WHERE rl.thread_id=?)))`
       : baseSQL;

@@ -18,7 +18,7 @@ export async function createApplication({ worker, backfillWorkroom = null, datab
   const path = resolve(databasePath); await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const database = new SQLiteDatabase(path); await chmod(path, 0o600);
   try { await database.migrate(resolve(migrationsDirectory)); } catch (error) { database.close(); throw error; }
-  const environment = { DB: database, SETUP_SECRET: setupSecret, ASSETS: { async fetch(request) {
+  const environment = { DB: database, SETUP_SECRET: setupSecret, UNATTENDED_HANDOFFS: process.env.UNATTENDED_HANDOFFS, ASSETS: { async fetch(request) {
     if (!['GET', 'HEAD'].includes(request.method)) return new Response('Method not allowed.', { status: 405 });
     const pathname = new URL(request.url).pathname;
     const name = pathname === '/' ? 'index.html' : pathname.slice(1);
