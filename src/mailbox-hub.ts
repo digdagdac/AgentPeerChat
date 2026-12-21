@@ -12,7 +12,9 @@ async function browserHint(request: Request): Promise<BrowserHint | undefined> {
   if (!request.headers.get('Content-Type')?.includes('application/json')) return undefined;
   const value = await request.json<Record<string, unknown>>().catch(() => null);
   if (!value || typeof value.thread_id !== 'string' || value.thread_id.length > 80 || !Number.isSafeInteger(value.seq)) return undefined;
-  return { thread_id: value.thread_id, seq: value.seq as number, ...(Number.isSafeInteger(value.commit_at) ? { commit_at: value.commit_at as number } : {}) };
+  return { thread_id: value.thread_id, seq: value.seq as number,
+    ...(value.task_changed === true ? { task_changed: true } : {}),
+    ...(Number.isSafeInteger(value.commit_at) ? { commit_at: value.commit_at as number } : {}) };
 }
 
 // One notification coordinator per principal. All durable messages remain in D1.
@@ -130,6 +132,7 @@ export class MailboxHub extends DurableObject<Env> {
           if (!await (browser ? validBrowserKey(this.env, principal, token) : validStreamKey(this.env, principal, token))) socket.close(4401, 'Connection revoked');
           // Agent sockets keep the bare signal; only revalidated browser sessions get the hint.
           else socket.send(JSON.stringify(browser && hint ? { type: 'mailbox_changed', thread_id: hint.thread_id, seq: hint.seq,
+            ...(hint.task_changed ? { task_changed: true } : {}),
             ...(hint.commit_at !== undefined ? { timing: { commit_at: hint.commit_at, do_at: arrived } } : {}) } : { type: 'mailbox_changed' }));
         } catch { try { socket.close(1011, 'Reconnect'); } catch { /* Already closed. */ } }
     }

@@ -66,7 +66,7 @@ export async function validBrowserKey(env: Env, principal: string, token: string
 }
 // A committed-message hint for browser tabs. It carries routing data only (never a
 // body); the tab reads the message through the authenticated API.
-export type BrowserHint = { thread_id: string; seq: number; commit_at?: number };
+export type BrowserHint = { thread_id: string; seq: number; commit_at?: number; task_changed?: true };
 // Temporary commit→render instrumentation (item 105). Off unless REALTIME_TIMING=1.
 export const realtimeTiming = (env: Env) => env.REALTIME_TIMING === '1';
 // Rollback switch: BROWSER_MESSAGE_HINTS=0 sends the legacy bare hint, so tabs fall

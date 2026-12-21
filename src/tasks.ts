@@ -101,7 +101,11 @@ export async function putMessage(env: Env, ctx: ExecutionContext | undefined, or
     // Browsers start right after commit; a slow Agent hub must not delay web tabs.
     const browsers = env.NOTIFICATIONS ? (async () => {
       const members = (await env.DB.prepare('SELECT principal_id FROM thread_members WHERE thread_id=?').bind(message.thread_id).all<{ principal_id: string }>()).results;
-      const hint = browserMessageHints(env) ? { thread_id: message.thread_id, seq: result.message.seq, ...(realtimeTiming(env) ? { commit_at: committedAt } : {}) } : undefined;
+      const hint: import('./realtime').BrowserHint | undefined = browserMessageHints(env) ? {
+        thread_id: message.thread_id, seq: result.message.seq,
+        ...(realtimeTiming(env) ? { commit_at: committedAt } : {}),
+        ...(message.taskChanged ? { task_changed: true } : {})
+      } : undefined;
       if (hint && realtimeTiming(env)) console.log(JSON.stringify({ code: 'rt_timing', stage: 'commit', seq: hint.seq, at: committedAt }));
       await notifyBrowsers(env, members.map(m => m.principal_id), hint);
     })().catch(() => console.warn(JSON.stringify({ code: 'browser_notification_deferred' }))) : null;
@@ -126,7 +130,7 @@ export async function taskMessage(env: Env, ctx: ExecutionContext | undefined, o
   if (!recipient) return;
   return putMessage(env, ctx, origin, {
     id: id('msg'), thread_id: await directTaskThread(senderId, recipientId), sender_id: senderId, type: 'text', content: text,
-    idempotency_key: key, request_hash: await hash(JSON.stringify({ recipientId, text })), recipients: [recipientId], assignmentEventSeq,
+    idempotency_key: key, request_hash: await hash(JSON.stringify({ recipientId, text })), recipients: [recipientId], assignmentEventSeq, taskChanged: true,
     new_thread: { title: recipient.name, members: [senderId, recipientId], kind: 'direct' }
   });
 }
