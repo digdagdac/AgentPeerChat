@@ -18,7 +18,7 @@ import { wakeRoutes } from './wake-routes';
 import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests, recoverUndispatchedWakes } from './wake-requests';
 import { roomRoutes, linkedTasks } from './rooms';
 import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, replyLimitRoutes } from './reply-limits';
-import { THREAD_LIST_SQL, THREAD_SENT_COUNTS_SQL, withSentCounts } from './thread-list';
+import { THREAD_LIST_SQL, THREAD_SENT_COUNTS_SQL, THREAD_SUMMARY_SQL, withSentCounts } from './thread-list';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -44,6 +44,12 @@ async function threadAccess(env: Env, threadId: string, principal: Principal) {
     if (!member) fail(404, 'not_found', 'Thread not found.');
   }
   return thread;
+}
+type ListRow = { id: string; cursor: number; participants: string; last_message: string | null };
+async function listItems(env: Env, page: ListRow[]) {
+  const counts = page.length ? (await env.DB.prepare(THREAD_SENT_COUNTS_SQL(page.length)).bind(...page.map(row => row.id))
+    .all<{ thread_id: string; sender_id: string; sent_count: number }>()).results : [];
+  return withSentCounts(page.map(row => ({ ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse(row.participants) as { id: string; name: string }[] })), counts);
 }
 async function threadMembers(env: Env, threadId: string) {
   return (await env.DB.prepare(`SELECT p.* FROM thread_members tm JOIN principals p ON p.id = tm.principal_id
@@ -335,11 +341,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     // Thread pagination uses rowid cursors; messages have a separate global sequence.
     const { results } = await env.DB.prepare(THREAD_LIST_SQL(p.kind === 'agent'))
       .bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ id: string; cursor: number; participants: string; last_message: string | null }>();
-    const page = results.slice(0, limit);
-    const counts = page.length ? (await env.DB.prepare(THREAD_SENT_COUNTS_SQL(page.length)).bind(...page.map(row => row.id))
-      .all<{ thread_id: string; sender_id: string; sent_count: number }>()).results : [];
-    const items = withSentCounts(page.map(row => ({ ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse(row.participants) as { id: string; name: string }[] })), counts)
-      .map(item => viewerTitle(item, item.participants, p.id));
+    const items = (await listItems(env, results.slice(0, limit))).map(item => viewerTitle(item, item.participants, p.id));
     return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit });
   }
   match = /^\/threads\/([^/]+)\/members$/.exec(path);
@@ -371,6 +373,15 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     return json({ items: await Promise.all(members.map(async member => ({
       principal_id: member.id, connected: member.active ? await receiverConnected(env, member.id) : false
     }))) });
+  }
+  match = /^\/threads\/([^/]+)\/summary$/.exec(path);
+  if (match && method === 'GET') {
+    // One conversation-list entry, same shape as GET /threads items, for realtime hints.
+    const row = await env.DB.prepare(THREAD_SUMMARY_SQL(p.kind === 'agent'))
+      .bind(match[1], ...(p.kind === 'agent' ? [p.id] : [])).first<{ id: string; cursor: number; participants: string; last_message: string | null }>();
+    if (!row) fail(404, 'not_found', 'Thread not found.');
+    const [item] = await listItems(env, [row]);
+    return json({ thread: viewerTitle(item, item.participants, p.id) });
   }
   match = /^\/threads\/([^/]+)\/activity$/.exec(path);
   if (match && method === 'GET') {

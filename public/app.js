@@ -8,7 +8,7 @@ import { chatName } from './chat-presentation.js';
 import {archivedConversation} from './conversation-view.js';
 import { threadPeople, avatarIcon } from './conversation-view.js';
 import { connectionInstructions } from './connection-kit.js';
-import { createChatSync } from './chat-sync.js';
+import { createChatSync, createCatchUp, createRealtimeTiming, messageHint } from './chat-sync.js';
 import { createReceivingPage } from './receiving-status.js';
 import { createTaskBoardHost } from './task-board-loader.js';
 import { createRoomWork } from './room-work.js';
@@ -236,12 +236,76 @@ async function consumePendingThread() {
 async function refreshData(isCurrent) {
   const [directory,conversations] = await Promise.all([api('/principals'),allPages('/threads'),refreshPresence(isCurrent)]);
   if (!isCurrent()) return;
-  const principals=directory.items,threads=conversations.items;
+  const principals=directory.items,threads=mergeThreads(conversations.items);
   state.principals = principals; state.threads = threads;
   notifications.update(threads,state.me,principals,state.selected); renderThreads(); renderPrincipals();renderChatPresence();
   if (state.view === 'tasks') taskBoard.render();
   if (state.selected) await loadMessages();
   if (isCurrent() && state.me.kind === 'owner') await renderPairings();
+}
+// A full list read that started before a realtime catch-up must not roll an entry back.
+function mergeThreads(fresh){
+  const known=new Map(state.threads.map(thread=>[thread.id,thread]));
+  return fresh.map(thread=>{const old=known.get(thread.id);return old&&(old.last_message_seq??0)>(thread.last_message_seq??0)?old:thread;});
+}
+function upsertThread(thread){
+  const index=state.threads.findIndex(item=>item.id===thread.id);
+  if(index<0)state.threads=[...state.threads,thread];
+  else if((state.threads[index].last_message_seq??0)<=(thread.last_message_seq??0))state.threads=state.threads.map((item,i)=>i===index?thread:item);
+}
+function threadsChanged(){notifications.update(state.threads,state.me,state.principals,state.selected);renderThreads();}
+// The open room already read these messages; its list entry follows locally when the
+// entry was current, otherwise one summary read repairs it.
+async function syncOpenEntry(threadId,thread,items,previousSeq){
+  const entry=state.threads.find(item=>item.id===threadId),fresh=items.filter(m=>m.seq>(entry?.last_message_seq??0));
+  if(!fresh.length)return;
+  if(entry&&(entry.last_message_seq??0)===previousSeq){
+    const last=fresh.at(-1),before=new Map((entry.participants||[]).map(p=>[p.id,p]));
+    upsertThread({...entry,title:entry.kind==='direct'?entry.title:thread.title,message_count:Number(entry.message_count||0)+fresh.length,last_message_seq:last.seq,
+      last_message:{type:last.type,content:last.content,sender_id:last.sender_id,created_at:last.created_at},
+      participants:thread.members.map(p=>({id:p.id,name:p.name,kind:p.kind,avatar:p.avatar??null,sent_count:(before.get(p.id)?.sent_count??0)+fresh.filter(m=>m.sender_id===p.id).length}))});
+    threadsChanged();
+  } else await refreshEntry(threadId);
+}
+async function refreshEntry(threadId){
+  const me=state.me,{thread}=await api(`/threads/${encodeURIComponent(threadId)}/summary`);
+  if(state.me!==me)return null;
+  upsertThread(thread);threadsChanged();
+  return thread.last_message_seq??0;
+}
+// Realtime message hint: the open room reads from its seq cursor, any other room
+// refreshes only its own list entry. Directory, presence and the full list are left
+// to reconnect, resume and fallback polling.
+async function catchUpThread(threadId,target){
+  const me=state.me;if(!me)return null;
+  if(state.selected===threadId){
+    if(Number(state.cursor)<target)await loadMessages();
+    if(state.me!==me)return null;
+    if(state.selected===threadId)return Number(state.cursor);
+  }
+  const known=state.threads.find(item=>item.id===threadId);
+  if(known&&(known.last_message_seq??0)>=target)return known.last_message_seq;
+  const reached=await refreshEntry(threadId);
+  if(reached!==null){realtimeTiming.covered(threadId,reached,'response',{rows:1});afterPaint(()=>realtimeTiming.covered(threadId,reached,'render'));}
+  return reached;
+}
+const afterPaint=fn=>typeof requestAnimationFrame==='function'?requestAnimationFrame(()=>fn()):fn();
+const realtimeTiming=createRealtimeTiming();
+const messageCatchUp=createCatchUp({load:catchUpThread});
+// Outside the task view a message hint refreshes the task badge at most once a minute
+// (trailing), instead of once per message.
+let boardTimer=null,boardAt=0;
+function boardHint(){
+  if(state.view==='tasks'){taskBoard.onRealtimeEvent();return;}
+  if(boardTimer)return;
+  boardTimer=setTimeout(()=>{boardTimer=null;boardAt=Date.now();taskBoard.onRealtimeEvent();},Math.max(0,boardAt+60000-Date.now()));
+}
+function onBrowserEvent(frame){
+  const hint=messageHint(frame);
+  if(!hint||!state.me){taskBoard.onRealtimeEvent();return chatSync.pushRefresh();}
+  realtimeTiming.frame(frame);
+  boardHint();
+  return messageCatchUp.request(hint.thread_id,hint.seq);
 }
 async function refreshPresence(isCurrent){
   if(Date.now()-state.presenceAttempt<15000)return;
@@ -274,7 +338,7 @@ const chatSync = createChatSync({
 const appExperience=createAppExperience({installButton:$('#install-app'),settingsButton:$('#install-app-settings'),banner:$('#connection-banner'),showHelp:(title,description)=>{openModal(title,description,async()=>$('#modal').close());$('#modal-submit').textContent=t('Close');},onPush:()=>{if(!state.me)return Promise.resolve();taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onResume:()=>{composer.update();if(!state.me)return Promise.resolve();taskBoard.availabilityChanged();return chatSync.refresh();}});
 const pushClient=createPushClient({api,experience:appExperience,language:()=>getLanguage()});
 const notifications=createNotifications({enablePush:()=>pushClient.enable(),hasPush:()=>pushClient.enabled(),registration:()=>appExperience.ready(),bell:$('#notification-toggle'),soundButton:$('#sound-toggle'),onChange:()=>{if(state.me)renderThreads();},onOpen:id=>{showView('conversations');selectThread(id).catch(error=>toast(error.message));},isReading:id=>state.view==='conversations'&&state.selected===id&&!document.hidden&&document.hasFocus(),notifyError:toast});
-const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:()=>{taskBoard.onRealtimeEvent();return chatSync.pushRefresh();},onState:connected=>{state.realtimeBrowser=connected;chatSync.setRealtime(connected);taskBoard.setRealtimeState(connected);}});
+const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:onBrowserEvent,onState:connected=>{state.realtimeBrowser=connected;chatSync.setRealtime(connected);taskBoard.setRealtimeState(connected);}});
 const taskBoard = createTaskBoardHost({
   root: $('#tasks'),
   t,
@@ -363,6 +427,7 @@ async function loadMessages(forceScroll = false) {
   const threadId = state.selected, cursor = state.cursor, me = state.me;
   const result = await allPages(`/threads/${threadId}`, cursor);
   if (state.me !== me || state.selected !== threadId || state.cursor !== cursor) return;
+  realtimeTiming.covered(threadId, Number(result.next_cursor), 'response', { rows: result.items.length });
   $('#chat-title').textContent = chatName(result.last.thread,state.me.id);
   $('#chat-members').textContent = conversationSubtitle(result.last.thread);
   $('#chat-avatar').replaceChildren(...conversationAvatar(result.last.thread).childNodes); $('#chat-avatar').className = conversationAvatar(result.last.thread).className;
@@ -380,7 +445,10 @@ async function loadMessages(forceScroll = false) {
   if (result.items.length || forceScroll) {
     state.messages.push(...result.items); state.cursor = result.next_cursor;
     renderMessages(forceScroll);
+    const reached = Number(state.cursor);
+    afterPaint(() => realtimeTiming.covered(threadId, reached, 'render'));
   }
+  if (result.items.length && cursor !== '0') await syncOpenEntry(threadId, result.last.thread, result.items, Number(cursor)).catch(() => {});
   await loadActivity(threadId);
 }
 $('#join-discussion').addEventListener('click', async () => {

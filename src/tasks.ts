@@ -1,7 +1,7 @@
 import type { AgentAvailability, Approval, ApprovalCategory, ApprovalEffectLease, AvailabilityState, Env, Goal, GoalSchedule, NewMessage, Principal, StageApprovalMode, Task, TaskEvent, TaskEventKind, TaskSettings, TaskStatus } from './types';
 import { ApiError, body, fail, hash, id, str } from './security';
 import { D1MessageStore } from './store';
-import { notifyAgents, notifyBrowsers } from './realtime';
+import { browserMessageHints, notifyAgents, notifyBrowsers, realtimeTiming } from './realtime';
 import { notifyPush } from './push';
 import { enqueueWakeWebhooks } from './wake-webhook';
 import { assertTaskWakeClaimable, cancelAgentWakesForLimitStatements, cancelTaskWakeStatements, claimTaskWakeStatements, wakeForAssignment } from './wake-requests';
@@ -97,15 +97,20 @@ export async function putMessage(env: Env, ctx: ExecutionContext | undefined, or
   const result = await new D1MessageStore(env.DB).put(message, guards);
   if (result.replayed) await enqueueWakeWebhooks(env, message.recipients);
   else {
+    const committedAt = Date.now();
+    // Browsers start right after commit; a slow Agent hub must not delay web tabs.
+    const browsers = env.NOTIFICATIONS ? (async () => {
+      const members = (await env.DB.prepare('SELECT principal_id FROM thread_members WHERE thread_id=?').bind(message.thread_id).all<{ principal_id: string }>()).results;
+      const hint = browserMessageHints(env) ? { thread_id: message.thread_id, seq: result.message.seq, ...(realtimeTiming(env) ? { commit_at: committedAt } : {}) } : undefined;
+      if (hint && realtimeTiming(env)) console.log(JSON.stringify({ code: 'rt_timing', stage: 'commit', seq: hint.seq, at: committedAt }));
+      await notifyBrowsers(env, members.map(m => m.principal_id), hint);
+    })().catch(() => console.warn(JSON.stringify({ code: 'browser_notification_deferred' }))) : null;
     const owned = message.conversationWake || message.assignmentEventSeq !== undefined
       ? new Set((await env.DB.prepare('SELECT principal_id FROM executor_owned_deliveries WHERE message_seq=?')
         .bind(result.message.seq).all<{ principal_id: string }>()).results.map(row => row.principal_id))
       : null;
     await notifyAgents(env, owned ? message.recipients.filter(recipient => !owned.has(recipient)) : message.recipients);
-    if (env.NOTIFICATIONS) {
-      const members = (await env.DB.prepare('SELECT principal_id FROM thread_members WHERE thread_id=?').bind(message.thread_id).all<{ principal_id: string }>()).results;
-      await notifyBrowsers(env, members.map(m => m.principal_id));
-    }
+    await browsers;
     const job = notifyPush(env, message.recipients, message.thread_id, origin).catch(() => console.warn(JSON.stringify({ code: 'browser_push_deferred' })));
     if (ctx) ctx.waitUntil(job); else await job;
     if (message.conversationWake && owned?.size) {

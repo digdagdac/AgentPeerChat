@@ -189,3 +189,39 @@ test('stopping before a scheduled refresh starts does not send a request', async
   f.sync.stop(); await initial;
   assert.equal(f.env.calls, 0);
 });
+
+import { createCatchUp, createRealtimeTiming, messageHint } from '../public/chat-sync.js';
+test('message hints need a thread id and positive seq; bare or malformed hints fall back',()=>{
+ assert.deepEqual(messageHint({type:'mailbox_changed',thread_id:'thr_a',seq:4}),{thread_id:'thr_a',seq:4});
+ for(const frame of [{type:'mailbox_changed'},{thread_id:'thr_a'},{thread_id:'',seq:1},{thread_id:'thr_a',seq:'4'},{thread_id:'thr_a',seq:0},null])assert.equal(messageHint(frame),null);
+});
+test('catch-up keeps one request per room and catches up once to the newest seq',async()=>{
+ const gates=[],calls=[];let held=0;
+ const catchUp=createCatchUp({load:(room,target)=>{calls.push([room,target]);const gate=deferred();gates.push(gate);return gate.promise.then(()=>held=Math.max(held,target));}});
+ const first=catchUp.request('a',1);for(let seq=2;seq<=20;seq++)catchUp.request('a',seq);
+ catchUp.request('b',3);
+ assert.deepEqual(calls,[['a',1],['b',3]],'a burst never opens a second request for the same room');
+ gates[0].resolve();await settle();
+ assert.deepEqual(calls.at(-1),['a',20],'the follow-up jumps straight to the newest seq');
+ gates[2].resolve();gates[1].resolve();await first;assert.equal(calls.length,3);assert.equal(catchUp.pending('a'),false);
+});
+test('catch-up stops when a pass makes no progress and starts fresh for later hints',async()=>{
+ let held=5,calls=0;const catchUp=createCatchUp({load:async()=>{calls++;return held;}});
+ await catchUp.request('a',9);assert.equal(calls,2,'one retry, then polling owns the gap');
+ held=9;await catchUp.request('a',9);assert.equal(calls,3);
+ const failing=createCatchUp({load:async()=>{throw Object.assign(new Error('x'),{status:500});}});
+ await assert.rejects(failing.request('a',1));assert.equal(failing.pending('a'),false,'a failed request never blocks the room');
+});
+test('a stale or duplicate hint at or below the held seq costs no request when the loader checks first',async()=>{
+ let calls=0,held=7;const catchUp=createCatchUp({load:async(room,target)=>{if(held>=target)return held;calls++;held=target;return held;}});
+ await catchUp.request('a',7);await catchUp.request('a',3);assert.equal(calls,0);
+ await catchUp.request('a',8);assert.equal(calls,1);
+});
+test('timing records only instrumented frames and keeps times, states and row counts',()=>{
+ let clock=100;const sink={};const timing=createRealtimeTiming({now:()=>clock,sink});
+ timing.frame({type:'mailbox_changed',thread_id:'thr_a',seq:3});assert.equal(timing.size(),0);
+ timing.frame({type:'mailbox_changed',thread_id:'thr_a',seq:4,timing:{commit_at:10,do_at:20}});
+ clock=150;timing.covered('thr_b',9,'response',{rows:1});assert.equal(timing.size(),1,'another room never closes the record');
+ timing.covered('thr_a',4,'response',{rows:2});clock=170;timing.covered('thr_a',4,'render');
+ assert.deepEqual(sink.__apcRealtimeTiming,[{seq:4,thread_id:'thr_a',commit_at:10,do_at:20,frame_at:100,response_at:150,rows:2,render_at:170}]);
+});

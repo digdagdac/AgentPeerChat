@@ -1,12 +1,19 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env, Principal } from './types';
-import { validStreamKey, validBrowserKey } from './realtime';
+import { validStreamKey, validBrowserKey, type BrowserHint } from './realtime';
 import { notificationSnapshot } from './receiving';
 import { WakeWebhook } from './wake-webhook';
 import { WakeVerification } from './wake-verification';
 import { nextExecutorWake, recoverExecutorWakes, type WebhookHint } from './executor-webhooks';
 
 const executorSweepInterval = 60_000;
+// Only the Worker reaches /notify. Malformed bodies fall back to the bare hint.
+async function browserHint(request: Request): Promise<BrowserHint | undefined> {
+  if (!request.headers.get('Content-Type')?.includes('application/json')) return undefined;
+  const value = await request.json<Record<string, unknown>>().catch(() => null);
+  if (!value || typeof value.thread_id !== 'string' || value.thread_id.length > 80 || !Number.isSafeInteger(value.seq)) return undefined;
+  return { thread_id: value.thread_id, seq: value.seq as number, ...(Number.isSafeInteger(value.commit_at) ? { commit_at: value.commit_at as number } : {}) };
+}
 
 // One notification coordinator per principal. All durable messages remain in D1.
 export class MailboxHub extends DurableObject<Env> {
@@ -109,17 +116,21 @@ export class MailboxHub extends DurableObject<Env> {
         try { await this.wake.enqueue(principal); }
         catch { console.warn(JSON.stringify({ code: 'wake_webhook_deferred' })); }
       }
-      await this.notifySockets();
+      await this.notifySockets(principal ? undefined : await browserHint(request));
       return new Response(null, { status: 204 });
     }
     return new Response(null, { status: 404 });
   }
-  private async notifySockets() {
+  private async notifySockets(hint?: BrowserHint) {
+    const arrived = Date.now();
+    if (hint?.commit_at !== undefined) console.log(JSON.stringify({ code: 'rt_timing', stage: 'do', seq: hint.seq, at: arrived }));
     for (const socket of this.ctx.getWebSockets()) {
         try {
           const { principal, token, browser } = socket.deserializeAttachment() as { principal: string; token: string; browser?:boolean };
           if (!await (browser ? validBrowserKey(this.env, principal, token) : validStreamKey(this.env, principal, token))) socket.close(4401, 'Connection revoked');
-          else socket.send(JSON.stringify({ type: 'mailbox_changed' }));
+          // Agent sockets keep the bare signal; only revalidated browser sessions get the hint.
+          else socket.send(JSON.stringify(browser && hint ? { type: 'mailbox_changed', thread_id: hint.thread_id, seq: hint.seq,
+            ...(hint.commit_at !== undefined ? { timing: { commit_at: hint.commit_at, do_at: arrived } } : {}) } : { type: 'mailbox_changed' }));
         } catch { try { socket.close(1011, 'Reconnect'); } catch { /* Already closed. */ } }
     }
   }

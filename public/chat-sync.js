@@ -1,3 +1,48 @@
+// A realtime frame names one committed message: {thread_id, seq}. Old servers send
+// a bare hint, which keeps the full refresh path.
+export function messageHint(frame){
+  return frame&&typeof frame.thread_id==='string'&&frame.thread_id&&Number.isSafeInteger(frame.seq)&&frame.seq>0?{thread_id:frame.thread_id,seq:frame.seq}:null;
+}
+// One request in flight per room. Hints that arrive meanwhile only raise the target;
+// the room then catches up once to the newest seq. load(key,target) returns the seq
+// the room now holds (or null); a pass without progress stops, leaving polling to it.
+export function createCatchUp({load}){
+  const rooms=new Map();
+  function request(key,seq){
+    let room=rooms.get(key);
+    if(!room){room={target:0,running:null};rooms.set(key,room);}
+    room.target=Math.max(room.target,seq);
+    if(room.running)return room.running;
+    room.running=(async()=>{
+      let previous=-1;
+      try{
+        for(;;){
+          const reached=await load(key,room.target);
+          if(reached==null||reached>=room.target||reached<=previous)break;
+          previous=reached;
+        }
+      }finally{room.running=null;}
+    })();
+    return room.running;
+  }
+  return {request,pending:key=>!!rooms.get(key)?.running,clear(){rooms.clear();}};
+}
+// Temporary commit→render instrumentation (item 105). Frames carry `timing` only when
+// the server runs with REALTIME_TIMING=1; records hold times, states and row counts.
+export function createRealtimeTiming({now=()=>Date.now(),sink=globalThis,limit=1000}={}){
+  const open=new Map();
+  function frame(value){
+    if(!value?.timing||!Number.isSafeInteger(value.seq))return;
+    open.set(value.seq,{seq:value.seq,thread_id:value.thread_id,commit_at:value.timing.commit_at,do_at:value.timing.do_at,frame_at:now()});
+  }
+  function mark(seqs,stage,extra={}){
+    for(const seq of seqs){const record=open.get(seq);if(!record||record[stage+'_at'])continue;record[stage+'_at']=now();Object.assign(record,extra);
+      if(stage==='render'){open.delete(seq);const list=sink.__apcRealtimeTiming??=[];list.push(record);if(list.length>limit)list.shift();}}
+  }
+  // Every hinted seq up to `reached` in this room is now loaded or rendered.
+  function covered(threadId,reached,stage,extra){mark([...open.values()].filter(r=>r.thread_id===threadId&&r.seq<=reached).map(r=>r.seq),stage,extra);}
+  return {frame,covered,size:()=>open.size};
+}
 // Poll only while the page can receive updates. Resume events bypass the poll delay.
 // A live realtime stream pushes every new message, so polling only backs it up.
 export function createChatSync({

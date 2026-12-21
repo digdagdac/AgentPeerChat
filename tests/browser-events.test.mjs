@@ -25,12 +25,30 @@ test('browser streams require an authenticated human session and exact origin',a
 });
 test('real browser sockets receive only change signals and do not impersonate native receivers',async()=>{
  const response=await call('/browser/events',{key:null,headers:{Cookie:cookie,Origin:origin,Upgrade:'websocket','Sec-WebSocket-Protocol':'apc-v1'}});assert.equal(response.status,101);const socket=response.webSocket;socket.accept();sockets.push(socket);
- await event(socket);const incoming=event(socket);await call('/messages',{key:agent.token.token,body:{to:[peer.principal.id],type:'text',content:'A private itinerary question.'}});
- const data=JSON.parse((await incoming).data);assert.deepEqual(data,{type:'mailbox_changed'});
+ await event(socket);const incoming=event(socket);const sent=await(await call('/messages',{key:agent.token.token,body:{to:[peer.principal.id],type:'text',content:'A private itinerary question.'}})).json();
+ // The browser hint names the committed message only; the body stays behind the API.
+ const data=JSON.parse((await incoming).data);assert.deepEqual(data,{type:'mailbox_changed',thread_id:sent.message.thread_id,seq:sent.message.seq});
+ const summary=await(await call(`/threads/${sent.message.thread_id}/summary`,{key:null,headers:{Cookie:cookie,Origin:origin}})).json();
+ assert.equal(summary.thread.id,sent.message.thread_id);assert.equal(summary.thread.last_message_seq,sent.message.seq);assert.equal(summary.thread.message_count,1);
+ assert.deepEqual(summary.thread.participants.map(p=>[p.id,p.sent_count]).sort(),[[agent.principal.id,1],[peer.principal.id,0]].sort());
+ const list=(await(await call('/threads')).json()).items.find(t=>t.id===sent.message.thread_id);const {cursor:_c,...expected}=list;const {cursor:_s,...actual}=summary.thread;assert.deepEqual(actual,expected,'summary matches the list entry');
+ const outsider=await(await call('/agents',{body:{name:'Outsider'}})).json();
+ assert.equal((await call(`/threads/${sent.message.thread_id}/summary`,{key:outsider.token.token})).status,404,'agents only read summaries of their own rooms');
  const statuses=(await(await call('/agents/receiving')).json()).items;for(const p of statuses)assert.equal(p.notification.state,'disconnected','browser presence cannot make an Agent look awake');
  const pong=event(socket);socket.send('ping');assert.equal((await pong).data,'pong');
  const closed=event(socket,'close');await call('/session',{key:null,method:'DELETE',headers:{Cookie:cookie,Origin:origin}});
  await call('/messages',{key:agent.token.token,body:{to:[peer.principal.id],type:'text',content:'The next notification rechecks the revoked browser session.'}});assert.equal((await closed).code,4401);
+});
+test('agent sockets keep the bare signal and hinted browser frames skip slow agent hubs',async()=>{
+ const owner2=await(await call('/session',{key:null,body:{access_key:owner},headers:{Origin:origin}}));const cookie2=owner2.headers.get('set-cookie').split(';')[0];
+ const response=await call('/browser/events',{key:null,headers:{Cookie:cookie2,Origin:origin,Upgrade:'websocket','Sec-WebSocket-Protocol':'apc-v1'}});const browser=response.webSocket;browser.accept();sockets.push(browser);await event(browser);
+ const ticket=(await(await call('/realtime/ticket',{key:peer.token.token,body:{}})).json()).ticket;
+ const r=await call('/events',{key:null,headers:{Upgrade:'websocket',Origin:origin,'Sec-WebSocket-Protocol':'apc-v1, ticket.'+ticket}});const native=r.webSocket;native.accept();sockets.push(native);await event(native);
+ const toBrowser=event(browser),toAgent=event(native);
+ const sent=await(await call('/messages',{key:agent.token.token,body:{to:[peer.principal.id],type:'text',content:'Second question.'}})).json();
+ assert.deepEqual(JSON.parse((await toAgent).data),{type:'mailbox_changed'},'native receivers never get thread routing data');
+ const frame=JSON.parse((await toBrowser).data);assert.equal(frame.seq,sent.message.seq);assert.equal(frame.thread_id,sent.message.thread_id);
+ assert.ok(!('content' in frame)&&!('timing' in frame),'no body, and no timing unless REALTIME_TIMING=1');
 });
 test('compact presence reflects native connect and disconnect without exposing mailbox data',async()=>{
  assert.equal((await call('/agents/presence',{key:null})).status,401);assert.equal((await call('/agents/presence',{key:agent.token.token})).status,403);

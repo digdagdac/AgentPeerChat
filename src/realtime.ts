@@ -64,12 +64,24 @@ export async function validBrowserKey(env: Env, principal: string, token: string
       AND issuer.active=1 AND issuer.can_help_owner_login=1 AND issuer_key.revoked_at IS NULL
       AND (issuer_key.expires_at IS NULL OR issuer_key.expires_at>?)))`).bind(token,principal,now,now,now).first();
 }
-export async function notifyBrowsers(env: Env, members: string[]) {
+// A committed-message hint for browser tabs. It carries routing data only (never a
+// body); the tab reads the message through the authenticated API.
+export type BrowserHint = { thread_id: string; seq: number; commit_at?: number };
+// Temporary commit→render instrumentation (item 105). Off unless REALTIME_TIMING=1.
+export const realtimeTiming = (env: Env) => env.REALTIME_TIMING === '1';
+// Rollback switch: BROWSER_MESSAGE_HINTS=0 sends the legacy bare hint, so tabs fall
+// back to the full refresh path.
+export const browserMessageHints = (env: Env) => env.BROWSER_MESSAGE_HINTS !== '0';
+export async function notifyBrowsers(env: Env, members: string[], hint?: BrowserHint) {
   if (!env.NOTIFICATIONS) return;
+  // Targets are exactly the browsers already allowed to read this thread: the owner,
+  // and human members. The hint goes only to these same targets.
   const rows = await env.DB.prepare(`SELECT id FROM principals WHERE active=1 AND
     (kind='owner' OR (kind='human' AND id IN (${members.map(()=>'?').join(',') || 'NULL'})))`).bind(...members).all<{id:string}>();
+  const payload = hint ? JSON.stringify(hint) : undefined;
   await Promise.all(rows.results.map(async person => {
-    try { await env.NOTIFICATIONS!.getByName('browser:'+person.id).fetch(new Request('https://notifications/notify',{method:'POST'})); }
+    try { await env.NOTIFICATIONS!.getByName('browser:'+person.id).fetch(new Request('https://notifications/notify',{method:'POST',
+      ...(payload ? { body: payload, headers: { 'Content-Type': 'application/json' } } : {})})); }
     catch { console.warn(JSON.stringify({code:'browser_notification_deferred'})); }
   }));
 }
