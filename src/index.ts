@@ -18,7 +18,7 @@ import { wakeRoutes } from './wake-routes';
 import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests, recoverUndispatchedWakes } from './wake-requests';
 import { roomRoutes, linkedTasks } from './rooms';
 import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, replyLimitRoutes } from './reply-limits';
-import { THREAD_LIST_SQL, THREAD_SENT_COUNTS_SQL, THREAD_SUMMARY_SQL, withSentCounts } from './thread-list';
+import { THREAD_LIST_SQL, THREAD_SUMMARY_SQL, sentCountsSQL, withSentCounts } from './thread-list';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -47,7 +47,7 @@ async function threadAccess(env: Env, threadId: string, principal: Principal) {
 }
 type ListRow = { id: string; cursor: number; participants: string; last_message: string | null };
 async function listItems(env: Env, page: ListRow[]) {
-  const counts = page.length ? (await env.DB.prepare(THREAD_SENT_COUNTS_SQL(page.length)).bind(...page.map(row => row.id))
+  const counts = page.length ? (await env.DB.prepare(sentCountsSQL(env.SENT_COUNTS_SOURCE, page.length)).bind(...page.map(row => row.id))
     .all<{ thread_id: string; sender_id: string; sent_count: number }>()).results : [];
   return withSentCounts(page.map(row => ({ ...row, last_message: row.last_message ? JSON.parse(row.last_message) : null, participants: JSON.parse(row.participants) as { id: string; name: string }[] })), counts);
 }

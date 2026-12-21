@@ -620,3 +620,11 @@ test('v2 PM digest returns authoritative state, next rules, unavailable agents, 
     await post(`/goals/${goal.id}/cancel`);
   }
 });
+
+test('task notices and system DMs are counted per sender exactly like the message history', async () => {
+  const row = await db.prepare(`SELECT (SELECT COUNT(*) FROM messages) AS messages,
+    (SELECT COUNT(*) FROM (SELECT thread_id, sender_id, COUNT(*) FROM messages GROUP BY thread_id, sender_id EXCEPT SELECT thread_id, sender_id, sent_count FROM thread_sender_counts)) +
+    (SELECT COUNT(*) FROM (SELECT thread_id, sender_id, sent_count FROM thread_sender_counts EXCEPT SELECT thread_id, sender_id, COUNT(*) FROM messages GROUP BY thread_id, sender_id)) AS mismatches`).first();
+  assert.ok(row.messages > 0, 'earlier task flows wrote system messages');
+  assert.equal(row.mismatches, 0);
+});

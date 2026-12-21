@@ -540,6 +540,61 @@ test('thread list counts messages per thread and per sender without mixing threa
   assert.ok(paged.items[0].participants.every(p => Number.isInteger(p.sent_count)));
 });
 
+test('sender counter matches history across joins, retries, races, failed batches and backfill reruns', async () => {
+  const mismatches = async () => (await db.prepare(`SELECT
+    (SELECT COUNT(*) FROM (SELECT thread_id, sender_id, COUNT(*) FROM messages GROUP BY thread_id, sender_id EXCEPT SELECT thread_id, sender_id, sent_count FROM thread_sender_counts)) +
+    (SELECT COUNT(*) FROM (SELECT thread_id, sender_id, sent_count FROM thread_sender_counts EXCEPT SELECT thread_id, sender_id, COUNT(*) FROM messages GROUP BY thread_id, sender_id)) AS n`).first()).n;
+  // The list must report exactly what the old per-message aggregate reports.
+  const listMatchesHistory = async () => {
+    for (const item of (await call('/threads?limit=100')).data.items) for (const person of item.participants) {
+      const expected = (await db.prepare('SELECT COUNT(*) AS n FROM messages WHERE thread_id = ? AND sender_id = ?').bind(item.id, person.id).first()).n;
+      assert.equal(person.sent_count, expected, `${item.id} ${person.id}`);
+    }
+  };
+  assert.equal(await mismatches(), 0, 'history written by earlier tests is counted exactly');
+  const agents = [];
+  for (const name of ['Counter one', 'Counter two', 'Counter three']) { const created = (await call('/agents', { method: 'POST', body: { name } })).data; agents.push({ id: created.principal.id, key: created.token.token }); }
+  const [one, two, three] = agents;
+  const send = (who, body, idempotency = crypto.randomUUID()) => call('/messages', { method: 'POST', key: who.key, idempotency, body: { type: 'text', ...body } });
+  const counted = async (thread, who) => (await db.prepare('SELECT sent_count FROM thread_sender_counts WHERE thread_id = ? AND sender_id = ?').bind(thread, who).first())?.sent_count ?? 0;
+  // New room, instant DM, and the owner auto-joining a group on its first message.
+  const room = (await call('/threads', { method: 'POST', key: one.key, body: { title: 'Counter room', members: [two.id] } })).data.thread.id;
+  assert.equal((await send(one, { thread_id: room, content: 'first' })).status, 201);
+  const instant = (await send(two, { to: [three.id], content: 'instant' })).data.message.thread_id;
+  assert.equal((await send(three, { thread_id: instant, content: 'back' })).status, 201);
+  assert.equal((await call('/messages', { method: 'POST', idempotency: 'counter-owner-join', body: { thread_id: room, type: 'text', content: 'owner joins' } })).status, 201);
+  assert.equal(await counted(room, ownerId), 1);
+  // Idempotent retries and a concurrent burst with one key insert exactly once.
+  for (let i = 0; i < 2; i++) assert.equal((await send(two, { thread_id: room, content: 'retry' }, 'counter-retry')).status, i ? 200 : 201);
+  const raced = await Promise.all(Array.from({ length: 5 }, () => send(three, { to: [one.id], content: 'race' }, 'counter-race')));
+  assert.equal(raced.filter(r => r.status === 201).length, 1); assert.ok(raced.every(r => [200, 201].includes(r.status)));
+  assert.equal(await counted(raced.find(r => r.status === 201).data.message.thread_id, three.id), 1);
+  // A failed batch and a rejected duplicate leave no count behind.
+  const before = await counted(room, one.id);
+  const insert = (id, key) => db.prepare("INSERT INTO messages(id,thread_id,sender_id,type,content,idempotency_key,request_hash) VALUES (?,?,?,'text','\"x\"',?,'h')").bind(id, room, one.id, key);
+  await assert.rejects(db.batch([insert('msg_counter_fail', 'counter-fail'), db.prepare("SELECT json_extract('not json', '$')")]));
+  const usedKey = (await db.prepare('SELECT idempotency_key FROM messages WHERE thread_id = ? AND sender_id = ?').bind(room, one.id).first()).idempotency_key;
+  await assert.rejects(insert('msg_counter_dup', usedKey).run());
+  assert.equal(await counted(room, one.id), before);
+  // Leaving keeps history counted; rejoining continues from it.
+  await db.prepare('DELETE FROM thread_members WHERE thread_id = ? AND principal_id = ?').bind(room, two.id).run();
+  await listMatchesHistory();
+  await db.prepare('INSERT INTO thread_members(thread_id, principal_id) VALUES (?, ?)').bind(room, two.id).run();
+  assert.equal((await send(two, { thread_id: room, content: 'rejoined' })).status, 201);
+  const sent = async (thread, who) => (await call('/threads?limit=100')).data.items.find(item => item.id === thread).participants.find(p => p.id === who.id).sent_count;
+  assert.equal(await sent(room, two), 2);
+  await call(`/threads/${room}/members`, { method: 'POST', key: one.key, body: { members: [three.id] } });
+  assert.equal(await sent(room, three), 0, 'a participant who never sent reads 0');
+  assert.equal(await mismatches(), 0); await listMatchesHistory();
+  // An interrupted backfill is simply rerun: it sets each pair to the history count.
+  const backfill = (await readFile('migrations/0029_thread_sender_counts.sql', 'utf8')).split('*/').at(-1).trim();
+  await db.prepare('DELETE FROM thread_sender_counts WHERE thread_id = ?').bind(room).run();
+  await db.prepare('UPDATE thread_sender_counts SET sent_count = sent_count + 7 WHERE thread_id = ?').bind(instant).run();
+  assert.notEqual(await mismatches(), 0);
+  await db.exec(backfill.replaceAll('\n', ' '));
+  assert.equal(await mismatches(), 0); await listMatchesHistory();
+});
+
 test('principal cap is enforced atomically, so the directory never silently truncates new identities', async () => {
   const count = (await db.prepare('SELECT COUNT(*) AS n FROM principals').first()).n;
   const statements = Array.from({ length: 199 - count }, (_, n) => db.prepare("INSERT INTO principals(id, name, kind) VALUES (?, ?, 'agent')").bind(`cap_${n}`, `Capacity ${n}`));
