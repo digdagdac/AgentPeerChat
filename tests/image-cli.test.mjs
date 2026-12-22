@@ -205,7 +205,7 @@ test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', 
   assert.equal(listed.attachments[0].image_id, receipt.image_id);
   assert.equal(listed.attachments[0].caption, koreanCaption);
 
-  // Rollback rehearsal: the f4c709a Worker reads the 0027 database, keeps placeholders and text paths.
+  // Rollback rehearsal: the f4c709a Worker reads the migrated database, keeps placeholders and text paths.
   await app.close(); closers.length = 0;
   closers.push(() => new Promise(done => hostile.close(done)));
   // Extract inside the ignored dist/ folder so the legacy source resolves this checkout's node_modules.

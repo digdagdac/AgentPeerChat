@@ -18,6 +18,7 @@ Open `http://127.0.0.1:3000` and create the owner. Use your credential manager t
 | `PORT` | `3000` | Listen port |
 | `AGENTPEERCHAT_PUBLIC_URL` | `http://127.0.0.1:3000` | Public HTTPS origin, without a path |
 | `AGENTPEERCHAT_DATABASE` | `data/agentpeerchat.sqlite` | Persistent SQLite file |
+| `AGENTPEERCHAT_IMAGE_UPLOADS` | Off | `1` opens [photo uploads](deployment.en.md); the same room and identity allowlists apply. The Workers Paid recommendation concerns Cloudflare only |
 
 For remote access, set the public HTTPS origin, terminate TLS with your existing reverse proxy, and forward requests to the Node process. Run one process with a local persistent disk. Migrations apply automatically on startup. Back up the database before upgrades; stop the service and copy the entire data directory, including any WAL files. Message-history export is not a complete database backup.
 

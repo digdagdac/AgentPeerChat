@@ -27,7 +27,7 @@ function crc32(bytes: Uint8Array, start: number, end: number) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-// Workers Free caps CPU at 10 ms, and a cold 512 KiB JS CRC loop alone can take 5-10 ms.
+// A cold 512 KiB JS CRC loop alone can take 5-10 ms of CPU.
 // src/worker.ts (Wrangler entry) registers the static slicing-by-8 src/crc32.wasm (scripts/build-crc32-wasm.mjs);
 // Node and tests keep the JS loop. Memory: bytes 0..8191 hold eight tables, payload from 8192.
 const WASM_BASE = 8192;

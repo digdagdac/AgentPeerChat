@@ -1,4 +1,4 @@
-import { notifyBrowserIds } from './realtime';
+import { browserMessageHints, notifyBrowserIds, realtimeTiming } from './realtime';
 import { checkReplyLimit, limitedResponse, recordLimited, replyLimitChecks, type ReplyLimit } from './reply-limits';
 import { fail, hash, id, owner, str, validToken, type Identity } from './security';
 import { D1MessageStore, decodeMessage, type MessageRow } from './store';
@@ -95,8 +95,8 @@ function retryResponse(resetsAt: number) {
     { 'Retry-After': String(Math.max(1, Math.ceil((resetsAt - Date.now()) / 1000))) });
 }
 
-// Base64 TEXT keeps the no-KV fallback (Node SQLite, D1 without IMAGE_KV) off D1's slow
-// JSON int-array BLOB path. Native toBase64/fromBase64 when present, plain fallback otherwise.
+// Base64 TEXT keeps photo bytes off D1's slow JSON int-array BLOB path.
+// Native toBase64/fromBase64 when present, plain fallback otherwise.
 type Base64Bytes = Uint8Array & { toBase64?: () => string };
 const nativeFromBase64 = (Uint8Array as unknown as { fromBase64?: (text: string) => Uint8Array<ArrayBuffer> }).fromBase64;
 function toBase64(bytes: Uint8Array) {
@@ -220,22 +220,22 @@ const storedImage = `FROM message_images i JOIN messages m
   ON m.id = i.message_id AND m.thread_id = i.thread_id AND m.sender_id = i.sender_id`;
 
 // One D1 batch after authentication: existence/ACL, read rate check, metadata, then the
-// rate increment. Bytes come from IMAGE_KV only after D1 has authorized this viewer.
+// rate increment. The same batch that authorizes this viewer returns the bytes.
 async function getPhoto(request: Request, env: Env, viewer: Identity, imageId: string) {
   const origin = request.headers.get('Origin'), site = request.headers.get('Sec-Fetch-Site');
   if ((origin && origin !== new URL(request.url).origin) || site === 'cross-site' || site === 'same-site') return notFound();
   if (!principalAllowed(env, viewer)) return notFound();
-  const nowMs = Date.now(), now = new Date(nowMs).toISOString(), kv = env.IMAGE_KV;
+  const nowMs = Date.now(), now = new Date(nowMs).toISOString();
   const active = `WHERE i.image_id = ? AND i.removed_at IS NULL AND i.purged_at IS NULL AND i.expires_at > ?
     AND i.thread_id IN (SELECT value FROM json_each(?)) AND ${memberAccess('i.thread_id')}`;
   const args = [imageId, now, JSON.stringify(allowList(env.AGENTPEERCHAT_IMAGE_ROOMS)), ...viewerArgs(viewer, now)];
   const rates = [rate('read-minute', viewer.principal.id, nowMs, minute, 30), rate('read-day', '', nowMs, day, 5000)];
   const cte = rateRows(rates);
-  const [gate, found] = await env.DB.batch<{ found: number; retry: number | null } & Pick<ImageRow, 'mime' | 'byte_length'> & { payload?: string }>([
+  const [gate, found] = await env.DB.batch<{ found: number; retry: number | null } & Pick<ImageRow, 'mime' | 'byte_length'> & { payload: string }>([
     env.DB.prepare(`${cte} SELECT EXISTS (SELECT 1 ${storedImage} ${active}) AS found, (SELECT MAX(r.resets_at) ${rateHits}) AS retry`)
       .bind(...rates.flat(), ...args),
-    env.DB.prepare(`${cte} SELECT i.mime, i.byte_length${kv ? '' : ', b.payload'} ${storedImage}
-      ${kv ? '' : 'JOIN image_payloads b ON b.image_id = i.image_id'} ${active} AND NOT EXISTS (SELECT 1 ${rateHits})`)
+    env.DB.prepare(`${cte} SELECT i.mime, i.byte_length, b.payload ${storedImage}
+      JOIN image_payloads b ON b.image_id = i.image_id ${active} AND NOT EXISTS (SELECT 1 ${rateHits})`)
       .bind(...rates.flat(), ...args),
     env.DB.prepare(`${cte} ${rateWrite} WHERE EXISTS (SELECT 1 ${storedImage} ${active}) AND NOT EXISTS (SELECT 1 ${rateHits}) ${increment}`)
       .bind(...rates.flat(), ...args)
@@ -244,12 +244,7 @@ async function getPhoto(request: Request, env: Env, viewer: Identity, imageId: s
   if (gate.results[0].retry) return retryResponse(gate.results[0].retry);
   const row = found.results[0];
   if (!row) return notFound();
-  let bytes: Uint8Array<ArrayBuffer>;
-  if (kv) {
-    const stored = await kv.get(imageId, 'arrayBuffer');
-    if (!stored) return notFound();
-    bytes = new Uint8Array(stored);
-  } else bytes = fromBase64(row.payload ?? '');
+  const bytes = fromBase64(row.payload);
   if (bytes.length !== row.byte_length) throw new Error('Image payload length mismatch');
   return new Response(bytes, { headers: {
     'Content-Type': row.mime, 'Content-Length': String(bytes.length),
@@ -276,13 +271,8 @@ function purgeStatements(env: Env, target: string, args: string[], now: string, 
       WHERE image_id IN (SELECT image_id FROM (${picked})) RETURNING image_id`).bind(...(removed ? [now, now] : [now]), ...args)
   ];
 }
-// D1 is committed first, so the photo already reads as 404 everywhere; the KV delete only frees bytes.
-async function dropStoredBytes(env: Env, ids: string[]) {
-  if (env.IMAGE_KV) await Promise.all(ids.map(imageId => env.IMAGE_KV!.delete(imageId)
-    .catch(() => console.warn(JSON.stringify({ code: 'image_bytes_delete_deferred' })))));
-}
 
-// Expired KV bytes need no delete: each put carries an absolute expiration at the D1 expires_at.
+// The */15 cron, uploads and the owner route all run this bounded pass.
 export async function cleanupImages(env: Env, nowMs = Date.now()) {
   const results = await env.DB.batch([
     ...purgeStatements(env, 'expires_at <= ?', [new Date(nowMs).toISOString()], new Date(nowMs).toISOString(), false),
@@ -309,7 +299,6 @@ async function deletePhoto(request: Request, env: Env, viewer: Identity, imageId
     ...purgeStatements(env, `${eligible} AND image_id = (${receipt}) AND expires_at > ?`,
       [...args, principal.id, key, now], now, true)
   ]);
-  if (removed.results.length) await dropStoredBytes(env, removed.results.map(row => row.image_id));
   if (!access.results.length) return notFound();
   if (previous.results[0]?.image_id && previous.results[0].image_id !== imageId) return conflict();
   if (removed.results.length) await notify(access.results[0].thread_id).catch(() => {});
@@ -320,11 +309,10 @@ const storageFull = (): never => fail(409, 'image_storage_full', 'Photo storage 
 const browserRecipients = `SELECT id FROM principals WHERE active = 1 AND (kind = 'owner' OR (kind = 'human'
   AND id IN (SELECT principal_id FROM thread_members WHERE thread_id = ?)))`;
 
-// Workers Free CPU budget (10 ms): one pre-gate D1 batch before reading the body, one write
-// batch after it, photo bytes in IMAGE_KV (binary, no D1 JSON serialization). Without
-// IMAGE_KV the bytes stay inside the same atomic D1/SQLite batch as Base64 TEXT.
+// One pre-gate D1 batch before reading the body, one write batch after it. Metadata and
+// bytes commit in that same atomic batch, so a rejected upload stores nothing.
 async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread: string) {
-  const principal = viewer.principal, kv = env.IMAGE_KV;
+  const principal = viewer.principal;
   // The allowlists survive closing uploads, so known receipts and existing images can still be read.
   if (!roomAllowed(env, thread) || !principalAllowed(env, viewer)) return uploadDenied();
   const key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128), start = Date.now();
@@ -334,27 +322,19 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
   const lease = 'EXISTS (SELECT 1 FROM receiver_leases WHERE principal_id = ? AND fence = ? AND expires_at > ?)';
   const leaseArgs = fence ? [principal.id, fence, start] : [];
   const attempts = [rate('attempt-hour', principal.id, start, hour, 32), rate('attempt-day', '', start, day, 800)];
-  const quotas = [rate('upload-hour', principal.id, start, hour, 8),
-    rate('upload-day', principal.id, start, day, 20), rate('upload-global', '', start, day, 200)];
   // An attempt is counted only for a member that may send here and still holds its receiver lease.
   const attemptGuard = `${memberAccess('?')} AND ${open ? '1' : `EXISTS (${receiptSql})`} AND ${fence ? lease : '1'}`;
   const attemptArgs = [thread, ...viewerArgs(viewer, startIso), ...(open ? [] : [principal.id, key]), ...leaseArgs];
   type Gate = { allowed: number; receipt_id: string | null; receipt_hash: string | null; lease: number;
-    retry: number | null; upload_retry: number | null; p_images: number | null; p_bytes: number | null; t_bytes: number | null; g_bytes: number | null };
+    retry: number | null };
   const [gateResult, , limitResult] = await env.DB.batch<Gate & ReplyLimit>([
-    env.DB.prepare(`${rateRows(attempts)}, quota(scope, subject, resets_at, max_count) AS (VALUES ${quotas.map(() => '(?, ?, ?, ?)').join(',')})
+    env.DB.prepare(`${rateRows(attempts)}
       SELECT ${memberAccess('?')} AS allowed,
       (SELECT id FROM messages WHERE sender_id = ? AND idempotency_key = ?) AS receipt_id,
       (SELECT request_hash FROM messages WHERE sender_id = ? AND idempotency_key = ?) AS receipt_hash,
       ${fence ? lease : '1'} AS lease,
-      (SELECT MAX(r.resets_at) ${rateHits}) AS retry,
-      (SELECT MAX(q.resets_at) FROM quota q JOIN image_rates saved USING (scope, subject, resets_at) WHERE saved.count >= q.max_count) AS upload_retry,
-      (SELECT images FROM image_storage WHERE scope = 'principal' AND subject = ?) AS p_images,
-      (SELECT bytes FROM image_storage WHERE scope = 'principal' AND subject = ?) AS p_bytes,
-      (SELECT bytes FROM image_storage WHERE scope = 'thread' AND subject = ?) AS t_bytes,
-      (SELECT bytes FROM image_storage WHERE scope = 'global' AND subject = '') AS g_bytes`)
-      .bind(...attempts.flat(), ...quotas.flat(), thread, ...viewerArgs(viewer, startIso), principal.id, key, principal.id, key,
-        ...leaseArgs, principal.id, principal.id, thread),
+      (SELECT MAX(r.resets_at) ${rateHits}) AS retry`)
+      .bind(...attempts.flat(), thread, ...viewerArgs(viewer, startIso), principal.id, key, principal.id, key, ...leaseArgs),
     env.DB.prepare(`${rateRows(attempts)} ${rateWrite} WHERE NOT EXISTS (SELECT 1 ${rateHits}) AND ${attemptGuard} ${increment}`)
       .bind(...attempts.flat(), ...attemptArgs),
     ...(principal.kind === 'agent' ? [env.DB.prepare('SELECT * FROM room_reply_limits WHERE thread_id = ?').bind(thread)] : [])
@@ -380,17 +360,9 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
   if (!open) return uploadDenied();
 
   const size = image.bytes.length, cap = globalCap(env);
-  // Read-only pre-checks so a rejected upload never spends a KV write; the write batch re-decides.
-  if (kv && gate.upload_retry) return retryResponse(gate.upload_retry);
-  const full = (gate.p_images ?? 0) >= 40 || (gate.p_bytes ?? 0) + size > 16 * MiB ||
-    (gate.t_bytes ?? 0) + size > 32 * MiB || (gate.g_bytes ?? 0) + size > cap;
-  // The Node server has no cron, so it keeps purging expired photos on upload; Workers rely
-  // on the */15 cron and purge here only when a cap is actually reached.
-  let purged = 0;
-  if (!kv || full) {
-    try { purged = (await cleanupImages(env)).purged; } catch { console.warn(JSON.stringify({ code: 'image_expiry_deferred' })); }
-  }
-  if (kv && full && !purged) return storageFull();
+  // Expired photos stop counting toward the caps before this upload is judged. The Node
+  // server has no cron, so uploads are also its regular expiry pass.
+  try { await cleanupImages(env); } catch { console.warn(JSON.stringify({ code: 'image_expiry_deferred' })); }
   const nowMs = Date.now(), now = new Date(nowMs).toISOString();
   const imageId = id('img'), messageId = id('msg');
   const rates = [rate('upload-hour', principal.id, nowMs, hour, 8),
@@ -411,15 +383,7 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
       OR COALESCE((SELECT bytes FROM image_storage WHERE scope = 'global' AND subject = ''), 0) + ? > ? THEN -3
     ELSE 1 END AS permission`;
   const saved = 'EXISTS (SELECT 1 FROM messages WHERE id = ?)';
-  const expiresMs = nowMs + 14 * day, expiry = new Date(expiresMs).toISOString();
-  if (kv) {
-    // Absolute expiration matches D1 expires_at, so expiry needs no KV delete operations.
-    try { await kv.put(imageId, image.bytes, { expiration: Math.ceil(expiresMs / 1000) }); }
-    catch {
-      console.warn(JSON.stringify({ code: 'image_bytes_write_failed' }));
-      return fail(503, 'image_storage_unavailable', 'Photo storage is temporarily unavailable. Try again later.');
-    }
-  }
+  const expiry = new Date(nowMs + 14 * day).toISOString();
   const batch = [
     env.DB.prepare(decision).bind(...bindings),
     env.DB.prepare('INSERT INTO messages(id, thread_id, sender_id, type, content, idempotency_key, request_hash, reply_to, created_at) ' +
@@ -436,26 +400,21 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
     env.DB.prepare(`${rateRows(rates)} ${rateWrite} WHERE ${saved} ${increment}`).bind(...rates.flat(), messageId),
     env.DB.prepare(`UPDATE threads SET message_count = message_count + 1, last_message_seq = (SELECT seq FROM messages WHERE id = ?)
       WHERE id = ? AND ${saved}`).bind(messageId, thread, messageId),
-    ...(kv ? [] : [env.DB.prepare(`INSERT INTO image_payloads(image_id, payload) SELECT ?, ? WHERE ${saved}`)
-      .bind(imageId, toBase64(image.bytes), messageId)]),
+    env.DB.prepare(`INSERT INTO image_payloads(image_id, payload) SELECT ?, ? WHERE ${saved}`)
+      .bind(imageId, toBase64(image.bytes), messageId),
     // Last: the browser recipients, so notifying needs no further D1 round trip.
     ...(env.NOTIFICATIONS ? [env.DB.prepare(`${browserRecipients} AND ${saved}`).bind(thread, messageId)] : [])
   ];
-  // A KV object without its committed D1 row is unreachable (D1 authorizes every read) and
-  // self-expires; it is still deleted right away so rejected uploads leave no bytes behind.
-  const rollback = () => kv ? dropStoredBytes(env, [imageId]) : Promise.resolve();
   let results: D1Result<Record<string, unknown>>[];
   try { results = await env.DB.batch<Record<string, unknown>>(batch); }
   catch (error) {
     const raced = await receipt.first<{ id: string; request_hash: string }>().catch(() => null);
-    if (raced?.id !== messageId) await rollback();
     if (raced) return replay(raced);
     throw error;
   }
   const [gateRow, inserted] = results;
   const row = inserted.results[0] as MessageRow | undefined;
   if (!row) {
-    await rollback();
     const raced = await receipt.first<{ id: string; request_hash: string }>();
     if (raced) return replay(raced);
     switch ((gateRow.results[0] as { permission?: number } | undefined)?.permission) {
@@ -478,7 +437,8 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
   const message = decodeMessage(row);
   message.attachments = [attachment({ image_id: imageId, message_id: messageId, sender_id: principal.id, thread_id: thread,
     mime: image.mime, byte_length: size, width: image.width, height: image.height, caption, expires_at: expiry, removed_at: null }, now)];
-  if (env.NOTIFICATIONS) await notifyBrowserIds(env, results.at(-1)!.results.map(person => String(person.id)))
+  if (env.NOTIFICATIONS) await notifyBrowserIds(env, results.at(-1)!.results.map(person => String(person.id)),
+    browserMessageHints(env) ? { thread_id: thread, seq: message.seq, ...(realtimeTiming(env) ? { commit_at: Date.now() } : {}) } : undefined)
     .catch(() => console.warn(JSON.stringify({ code: 'image_notification_deferred' })));
   return json({ message, replayed: false }, 201);
 }

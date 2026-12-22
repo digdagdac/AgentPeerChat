@@ -41,16 +41,6 @@ if (!database.database_id) {
   database = config.d1_databases.find(db => db.binding === 'DB');
   if (!database?.database_id) throw new Error('D1 was not bound. Set the new database UUID in wrangler.jsonc before retrying.');
 }
-// Photo bytes live in a Workers KV namespace (included in the Free plan); D1 keeps metadata.
-const photoBytes = config.kv_namespaces?.find(namespace => namespace.binding === 'IMAGE_KV');
-if (photoBytes && !photoBytes.id) {
-  const created = spawnSync(process.execPath, ['node_modules/wrangler/bin/wrangler.js', 'kv', 'namespace', 'create', `${database.database_name}-images`], { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8' });
-  const namespace = created.status === 0 && /"id":\s*"([0-9a-f]{32})"/.exec(created.stdout || '')?.[1];
-  if (!namespace) throw new Error('IMAGE_KV was not created. Create a KV namespace and set its id for the IMAGE_KV binding in wrangler.jsonc before retrying.');
-  photoBytes.id = namespace;
-  await writeFile('wrangler.jsonc', JSON.stringify(config, null, 2) + '\n');
-  console.log('Created the photo storage KV namespace and saved its id in wrangler.jsonc.');
-}
 wrangler('d1', 'migrations', 'apply', 'DB', '--remote');
 const deployed=wrangler('deploy', '--secrets-file', path);
 if(ownerAt!==-1){

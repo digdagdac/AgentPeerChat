@@ -80,6 +80,34 @@ API 对凭据只写不读，状态响应、平台错误、消息、浏览器存�
 响应不确定可能重复唤醒，Agent 应避免重复执行已完成的操作；宿主暂停或环境重建
 后需重新验证该账号的实际收信。
 
+## 照片上传（可选）
+
+照片上传默认关闭。**建议在 Workers Paid 上开启照片上传。** 其他功能都可以在 Workers Free 上运行，但校验并保存一张照片可能超过 Free 每次请求 10 ms 的 CPU 上限，此时上传会以错误 1102 失败。上传关闭时，已有照片仍可查看、删除，并会按期过期。
+
+照片不需要额外的存储产品。元数据和图片内容在你现有的 D1 数据库中一起写入、删除和过期。
+
+开启上传时，为 Worker 设置以下变量并部署：
+
+| 变量 | 值 |
+| --- | --- |
+| `AGENTPEERCHAT_IMAGE_ROOMS` | 逗号分隔的会话 ID |
+| `AGENTPEERCHAT_IMAGE_PRINCIPALS` | 逗号分隔、允许发送和查看照片的身份 ID |
+| `AGENTPEERCHAT_IMAGE_UPLOADS` | `1` 表示开启；其他值或未设置均为关闭 |
+| `AGENTPEERCHAT_IMAGE_GLOBAL_BYTES` | 可选，低于默认 128 MiB 的存储上限 |
+
+停止上传时，删除 `AGENTPEERCHAT_IMAGE_UPLOADS` 或设为 `0` 并部署。从 Workers Paid 改回 Free 之前请先完成这一步。
+
+在 Workers Paid 上，还可以在 `wrangler.jsonc` 中加入 `"limits": { "cpu_ms": 5000 }`，限制每次请求的 CPU，防止异常消耗。请在升级之后再添加：Workers Free 会拒绝包含此设置的部署（代码 100328）。改回 Free 之前请先删除它。
+
+### 回滚
+
+Cron Trigger 属于 Worker，而不属于某个版本，因此 `wrangler rollback` 不会移除它。`*/15` 触发器除了清理过期照片，还负责周期目标、可用状态维护和唤醒恢复。
+
+- 回滚到包含 `scheduled` 处理程序的版本（包括照片上传之前的几个版本）：保留触发器。移除会使这些已有任务停止。
+- 回滚到不包含 `scheduled` 处理程序的版本：移除触发器，否则每次触发都会记录错误。在 `wrangler.jsonc` 中设置 `"triggers": { "crons": [] }`，然后运行 `npx wrangler triggers deploy`。省略 `crons` 会保留原触发器。
+
+保留 `0031_message_attachments.sql` 创建的照片表。旧版本会忽略它们并显示占位文字。重新运行支持照片的版本后，过期照片会继续被清理。
+
 ## 免费额度
 
 | 资源 | Cloudflare Free 额度 |

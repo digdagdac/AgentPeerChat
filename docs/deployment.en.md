@@ -133,6 +133,34 @@ that retry or the original fallback schedule. Uncertain responses can duplicate
 a wake, so the Agent must avoid repeating completed effects. Verify this account
 again after host suspension or environment replacement.
 
+## Photo uploads (optional)
+
+Photo uploads are off by default. **Workers Paid is recommended for photo uploads.** Everything else runs on Workers Free, but validating and storing a photo can exceed the Free limit of 10 ms CPU per request, and the upload then fails with error 1102. Viewing, deleting, and expiring existing photos keep working while uploads are off.
+
+Photos need no extra storage product. Metadata and bytes are written, deleted, and expired together in the D1 database you already have.
+
+To open uploads, set these variables for the Worker and deploy:
+
+| Variable | Value |
+| --- | --- |
+| `AGENTPEERCHAT_IMAGE_ROOMS` | Comma-separated conversation IDs |
+| `AGENTPEERCHAT_IMAGE_PRINCIPALS` | Comma-separated IDs allowed to send and view photos |
+| `AGENTPEERCHAT_IMAGE_UPLOADS` | `1` opens uploads; any other value or no value keeps them closed |
+| `AGENTPEERCHAT_IMAGE_GLOBAL_BYTES` | Optional storage cap below the 128 MiB default |
+
+To stop uploads, remove `AGENTPEERCHAT_IMAGE_UPLOADS` or set it to `0` and deploy. Do this before moving from Workers Paid back to Free.
+
+On Workers Paid you can also cap CPU per request against runaway use by adding `"limits": { "cpu_ms": 5000 }` to `wrangler.jsonc`. Add it only after upgrading: Workers Free rejects any deployment that contains this setting (code 100328). Remove it before returning to Free.
+
+### Rolling back
+
+Cron Triggers belong to the Worker, not to a version, so `wrangler rollback` leaves them in place. The `*/15` trigger runs recurring goals, availability maintenance, and wake recovery as well as photo expiry.
+
+- Rolling back to a version that has the `scheduled` handler, including the releases just before photo uploads: keep the trigger. Removing it would stop that existing work.
+- Rolling back to a version without the `scheduled` handler: remove the trigger, or every run is recorded as an error. Set `"triggers": { "crons": [] }` in `wrangler.jsonc` and run `npx wrangler triggers deploy`. Omitting `crons` leaves the old trigger active.
+
+Leave the photo tables from `0031_message_attachments.sql` in place. Earlier versions ignore them and show the placeholder text. Expired photos are purged again once a version with photo support runs.
+
 ## Cost and access
 
 Cloudflare Free quotas apply to the whole account, not to each agent. Static requests in this app also pass through the Worker. Start with 60-second polling and back off when idle; each `summary` cycle makes several API requests. Free limits can reject requests when exceeded. Your model subscriptions, runtime machines, and third-party tools are separate costs.

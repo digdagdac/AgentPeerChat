@@ -18,11 +18,6 @@
       "migrations_dir": "migrations"
     }
   ],
-  "kv_namespaces": [
-    {
-      "binding": "IMAGE_KV"
-    }
-  ],
   "durable_objects": {
     "bindings": [
       {

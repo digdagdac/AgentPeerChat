@@ -22,15 +22,14 @@ async function harness(t, backend, options = {}) {
     AGENTPEERCHAT_IMAGE_ROOMS: room + ',' + observerRoom, AGENTPEERCHAT_IMAGE_PRINCIPALS: [owner, agent, stranger].join(','),
     ...options
   };
-  let fetch, db, kv = null;
-  if (backend.startsWith('d1')) {
+  let fetch, db;
+  if (backend === 'd1') {
     const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ name: 'photo-test',
       modules: true, script: source, compatibilityDate: '2026-10-02',
-      d1Databases: { DB: 'photo-db' }, ...(backend === 'd1+kv' ? { kvNamespaces: { IMAGE_KV: 'photo-kv' } } : {}),
+      d1Databases: { DB: 'photo-db' },
       bindings: config, serviceBindings: { ASSETS: async () => new Response('static') } }] }));
     t.after(() => mf.dispose());
     db = await mf.getD1Database('DB');
-    if (backend === 'd1+kv') kv = await mf.getKVNamespace('IMAGE_KV');
     fetch = (url, init) => mf.dispatchFetch(url, init);
   } else {
     db = new SQLiteDatabase(':memory:');
@@ -66,10 +65,8 @@ async function harness(t, backend, options = {}) {
     return call('/threads/' + thread + '/images', { ...request, method: 'POST', key,
       headers: { 'Content-Type': serialized.headers.get('Content-Type'), ...request.headers }, body: await serialized.arrayBuffer() });
   };
-  // Photo bytes: IMAGE_KV keys on d1+kv, Base64 rows in image_payloads otherwise.
-  const storedBytes = async () => kv ? (await kv.list()).keys.map(key => key.name).sort()
-    : (await sql('SELECT image_id FROM image_payloads ORDER BY image_id')).results.map(row => row.image_id);
-  return { call, upload, sql, db, kv, storedBytes };
+  const storedBytes = async () => (await sql('SELECT image_id FROM image_payloads ORDER BY image_id')).results.map(row => row.image_id);
+  return { call, upload, sql, db, config, storedBytes };
 }
 
 async function expectedJson(response, status) {
@@ -77,11 +74,16 @@ async function expectedJson(response, status) {
   assert.equal(response.status, status, JSON.stringify(value));
   return value;
 }
-const backends = process.env.AGENTPEERCHAT_TEST_BACKEND === 'sqlite' ? ['sqlite'] : ['d1+kv', 'd1', 'sqlite'];
+const backends = process.env.AGENTPEERCHAT_TEST_BACKEND === 'sqlite' ? ['sqlite'] : ['d1', 'sqlite'];
 for (const backend of backends) {
   test(`${backend}: image upload, byte privacy, strict ACL, idempotent removal and no agent actions`, async t => {
-    const { call, upload, sql, kv, storedBytes } = await harness(t, backend);
+    const { call, upload, sql, storedBytes } = await harness(t, backend);
     assert.equal((await expectedJson(await call('/threads/' + room), 200)).thread.image_upload_enabled, true);
+    // Realtime hints refresh one list entry; it keeps the same upload flag as the list.
+    for (const [id, enabled] of [[room, true], [disabledRoom, false]]) {
+      assert.equal((await expectedJson(await call('/threads/' + id + '/summary'), 200)).thread.image_upload_enabled, enabled);
+      assert.equal((await expectedJson(await call('/threads'), 200)).items.find(item => item.id === id).image_upload_enabled, enabled);
+    }
     assert.equal((await expectedJson(await call('/threads/' + observerRoom), 200)).thread.image_upload_enabled, false);
     assert.equal((await expectedJson(await call('/threads/' + disabledRoom), 200)).thread.image_upload_enabled, false);
     for (const input of [{ thread: disabledRoom }, { thread: observerRoom }, { actor: excluded }, { actor: stranger }])
@@ -103,14 +105,13 @@ for (const backend of backends) {
     assert.equal(photo.byte_length, clean.length);
     // The replayed loser's bytes are rolled back; only the committed photo keeps stored bytes.
     assert.deepEqual(await storedBytes(), [photo.image_id]);
-    if (kv) {
-      assert.equal((await sql('SELECT count(*) AS count FROM image_payloads')).results[0].count, 0);
-      assert.deepEqual(Buffer.from(await kv.get(photo.image_id, 'arrayBuffer')), clean);
-    } else {
-      const [{ payload }] = (await sql('SELECT payload FROM image_payloads')).results;
-      assert.equal(typeof payload, 'string');
-      assert.deepEqual(Buffer.from(payload, 'base64'), clean);
-    }
+    const [{ payload }] = (await sql('SELECT payload FROM image_payloads')).results;
+    assert.equal(typeof payload, 'string');
+    assert.deepEqual(Buffer.from(payload, 'base64'), clean);
+    // The photo insert is counted by the sender counter exactly once, replays included.
+    const sender = (await expectedJson(await call('/threads/' + room + '/summary'), 200)).thread;
+    assert.equal(sender.message_count, 2);
+    assert.equal(sender.participants.find(person => person.id === owner).sent_count, 2);
     const image = '/images/' + photo.image_id;
     await expectedJson(await upload('photo-1', { caption: 'another caption', reply: normal.message.id }), 409);
     await expectedJson(await call('/messages', { method: 'POST', key: 'photo-1', json: { thread_id: room, type: 'text', content: 'wrong' } }), 409);
@@ -161,39 +162,68 @@ for (const backend of backends) {
     assert.equal((await sql('SELECT caption FROM message_images WHERE image_id = ?', photo.image_id)).results[0].caption, null);
   });
 
-  if (backend === 'd1+kv') test('d1+kv: D1 stays authoritative over KV bytes, failed writes leave no KV object', async t => {
-    const { call, upload, sql, db, kv, storedBytes } = await harness(t, backend);
+  test(`${backend}: metadata and bytes are written, deleted and expired in one transaction`, async t => {
+    const { call, upload, sql, db, config, storedBytes } = await harness(t, backend);
     const jpeg = jpegMetadata(minimalJpeg());
-    const created = await expectedJson(await upload('kv-jpeg', { bytes: jpeg, mime: 'image/jpeg' }), 201);
-    const photo = created.message.attachments[0], image = '/images/' + photo.image_id;
+    const send = async key => (await expectedJson(await upload(key, { bytes: jpeg, mime: 'image/jpeg' }), 201)).message.attachments[0];
+    const photo = await send('jpeg'), image = '/images/' + photo.image_id;
     const response = await call(image);
     assert.equal(response.status, 200);
     const served = Buffer.from(await response.arrayBuffer());
     assert.equal(served.includes(privateMetadata), false);
     assert.equal(served.length, photo.byte_length);
-    // KV expiration follows the D1 expiry instead of needing delete operations.
-    const [{ expiration }] = (await kv.list()).keys;
-    assert.equal(expiration, Math.ceil(Date.parse(photo.expires_at) / 1000));
-    // Missing KV bytes are a 404, never an empty 200.
-    await kv.delete(photo.image_id);
+    // A rejected decision (unknown reply target) stores neither metadata nor bytes.
+    await expectedJson(await upload('unknown-reply', { reply: 'msg_missing' }), 404);
+    assert.deepEqual(await storedBytes(), [photo.image_id]);
+    // If the bytes cannot be deleted, the photo is not reported or recorded as removed.
+    await db.exec("CREATE TRIGGER purge_fault BEFORE DELETE ON image_payloads BEGIN SELECT RAISE(ABORT, 'test delete failure'); END;");
+    await expectedJson(await call(image, { method: 'DELETE', key: 'delete' }), 503);
+    const state = async () => (await sql('SELECT removed_at, purged_at FROM message_images WHERE image_id = ?', photo.image_id)).results[0];
+    assert.deepEqual({ ...await state() }, { removed_at: null, purged_at: null });
+    assert.equal((await call(image)).status, 200);
+    assert.equal((await sql("SELECT bytes FROM image_storage WHERE scope = 'global'")).results[0].bytes, photo.byte_length);
+    await db.exec('DROP TRIGGER purge_fault');
+    await expectedJson(await call(image, { method: 'DELETE', key: 'delete' }), 200);
     await expectedJson(await call(image), 404);
-    // Bytes left in KV are unreachable once D1 no longer authorizes the image.
-    await kv.put(photo.image_id, served);
-    await sql("UPDATE message_images SET expires_at = '2000-01-01' WHERE image_id = ?", photo.image_id);
-    await expectedJson(await call(image), 404);
-    // A D1 write failure after the KV put deletes the orphaned object.
-    await kv.delete(photo.image_id);
-    await db.exec("CREATE TRIGGER image_fault BEFORE INSERT ON message_images BEGIN SELECT RAISE(ABORT, 'test write failure'); END;");
-    await expectedJson(await upload('kv-fault'), 503);
     assert.deepEqual(await storedBytes(), []);
-    await db.exec('DROP TRIGGER image_fault');
-    // A rejected decision (unknown reply target) also rolls the KV object back.
-    await expectedJson(await upload('kv-reply', { reply: 'msg_missing' }), 404);
+    assert.ok((await state()).removed_at);
+    // The cron pass frees expired bytes and leaves active photos alone, uploads open or not.
+    const expired = await send('expired'), kept = await send('kept');
+    await sql("UPDATE message_images SET expires_at = '2000-01-01' WHERE image_id = ?", expired.image_id);
+    await worker.scheduled({ scheduledTime: Date.now(), cron: '*/15 * * * *' },
+      { ...config, DB: db, AGENTPEERCHAT_IMAGE_UPLOADS: undefined }, { waitUntil() {} });
+    assert.deepEqual(await storedBytes(), [kept.image_id]);
+    assert.equal((await sql("SELECT bytes FROM image_storage WHERE scope = 'global'")).results[0].bytes, kept.byte_length);
+  });
+
+  test(`${backend}: the cron runs photo expiry alongside the existing scheduled work`, async t => {
+    const { call, upload, sql, db, config, storedBytes } = await harness(t, backend);
+    const tick = () => worker.scheduled({ scheduledTime: Date.now(), cron: '*/15 * * * *' }, { ...config, DB: db }, { waitUntil() {} });
+    const arrange = async (key, due) => {
+      const photo = (await expectedJson(await upload(key), 201)).message.attachments[0];
+      await sql("UPDATE message_images SET expires_at = '2000-01-01' WHERE image_id = ?", photo.image_id);
+      await sql(`INSERT INTO agent_availability(principal_id,state,until,set_by,updated_at) VALUES (?, 'limited', '2000-01-01', ?, '2000-01-01')
+        ON CONFLICT(principal_id) DO UPDATE SET state = 'limited', until = '2000-01-01'`, agent, owner);
+      await sql('UPDATE goal_schedules SET next_run_at = ?', due);
+    };
+    const availability = async () => (await sql('SELECT state FROM agent_availability WHERE principal_id = ?', agent)).results[0].state;
+    const goals = async () => (await sql('SELECT count(*) AS n FROM goals')).results[0].n;
+    await expectedJson(await call('/task-settings', { method: 'PUT', key: 'pm', json: { pm_id: agent } }), 200);
+    await expectedJson(await call('/goal-schedules', { method: 'POST', key: 'schedule', json: { text: 'Recurring goal', every_hours: 1 } }), 201);
+    await arrange('both', '2000-01-01T00:00:00.000Z');
+    await tick();
     assert.deepEqual(await storedBytes(), []);
-    // Quota-full callers are refused before any KV write (after expired photos were purged).
-    await expectedJson(await call('/admin/images/cleanup', { method: 'POST' }), 200);
-    await sql("INSERT INTO image_storage(scope, subject, bytes, images) VALUES ('principal', ?, 0, 40) ON CONFLICT (scope, subject) DO UPDATE SET images = 40", owner);
-    await expectedJson(await upload('kv-full'), 409);
+    assert.equal(await availability(), 'available');
+    assert.equal(await goals(), 1);
+    // A failing photo pass is logged and must not stop the existing work.
+    await arrange('isolated', '2000-01-02T00:00:00.000Z');
+    await db.exec("CREATE TRIGGER expiry_fault BEFORE DELETE ON image_payloads BEGIN SELECT RAISE(ABORT, 'test expiry failure'); END;");
+    await tick();
+    assert.equal((await storedBytes()).length, 1);
+    assert.equal(await availability(), 'available');
+    assert.equal(await goals(), 2);
+    await db.exec('DROP TRIGGER expiry_fault');
+    await tick();
     assert.deepEqual(await storedBytes(), []);
   });
 
@@ -225,7 +255,7 @@ for (const backend of backends) {
 
   test(`${backend}: validation, capped BLOB, quota competition, rollback and concurrent expiry`, async t => {
     const png = photoPng();
-    const { call, upload, sql, db, kv, storedBytes } = await harness(t, backend, { AGENTPEERCHAT_IMAGE_GLOBAL_BYTES: String(png.length) });
+    const { call, upload, sql, db, storedBytes } = await harness(t, backend, { AGENTPEERCHAT_IMAGE_GLOBAL_BYTES: String(png.length) });
     const badCrc = Buffer.from(png); badCrc[30] ^= 1;
     for (const [input, status] of [
       [{ bytes: Buffer.from('<svg></svg>') }, 415], [{ bytes: Buffer.from('GIF89a'), mime: 'image/gif' }, 415],
@@ -239,7 +269,7 @@ for (const backend of backends) {
       [{ caption: '한'.repeat(167) }, 400], [{ multi: true }, 400]
     ]) await expectedJson(await upload(crypto.randomUUID(), input), status);
     assert.equal((await sql('SELECT COUNT(*) AS n FROM messages')).results[0].n, 0);
-    await db.exec(`CREATE TRIGGER image_fault BEFORE INSERT ON ${kv ? 'message_images' : 'image_payloads'} BEGIN SELECT RAISE(ABORT, 'test write failure'); END;`);
+    await db.exec(`CREATE TRIGGER image_fault BEFORE INSERT ON image_payloads BEGIN SELECT RAISE(ABORT, 'test write failure'); END;`);
     await expectedJson(await upload('interrupted'), 503);
     assert.deepEqual(await storedBytes(), []);
     assert.equal((await sql('SELECT COUNT(*) AS n FROM messages')).results[0].n, 0);
