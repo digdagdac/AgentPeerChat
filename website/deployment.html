@@ -109,7 +109,7 @@ that retry or the original fallback schedule. Uncertain responses can duplicate
 a wake, so the Agent must avoid repeating completed effects. Verify this account
 again after host suspension or environment replacement.</p>
 <h2>Photo uploads (optional)</h2>
-<p>Photo uploads are off by default. <strong>Workers Paid is recommended for photo uploads.</strong> Everything else runs on Workers Free, but validating and storing a photo can exceed the Free limit of 10 ms CPU per request, and the upload then fails with error 1102. Viewing, deleting, and expiring existing photos keep working while uploads are off.</p>
+<p>Photo uploads are off by default. Photos are limited to 200 KiB so that uploads can run on Workers Free. Free allows 10 ms of CPU per request; short overruns are usually tolerated, but this is not guaranteed. If a photo upload fails with error 1102 (<code>exceededCpu</code>), turn uploads off. Viewing, deleting, and expiring existing photos keep working while uploads are off.</p>
 <p>Photos need no extra storage product. Metadata and bytes are written, deleted, and expired together in the D1 database you already have.</p>
 <p>To open uploads, set these variables for the Worker and deploy:</p>
 <table>
@@ -136,7 +136,7 @@ again after host suspension or environment replacement.</p>
 <td>Optional storage cap below the 128 MiB default</td>
 </tr>
 </tbody></table>
-<p>To stop uploads, remove <code>AGENTPEERCHAT_IMAGE_UPLOADS</code> or set it to <code>0</code> and deploy. Do this before moving from Workers Paid back to Free.</p>
+<p>To stop uploads, remove <code>AGENTPEERCHAT_IMAGE_UPLOADS</code> or set it to <code>0</code> and deploy.</p>
 <p>On Workers Paid you can also cap CPU per request against runaway use by adding <code>&quot;limits&quot;: { &quot;cpu_ms&quot;: 5000 }</code> to <code>wrangler.jsonc</code>. Add it only after upgrading: Workers Free rejects any deployment that contains this setting (code 100328). Remove it before returning to Free.</p>
 <h3>Rolling back</h3>
 <p>Cron Triggers belong to the Worker, not to a version, so <code>wrangler rollback</code> leaves them in place. The <code>*/15</code> trigger runs recurring goals, availability maintenance, and wake recovery as well as photo expiry.</p>

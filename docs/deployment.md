@@ -82,7 +82,7 @@ API 对凭据只写不读，状态响应、平台错误、消息、浏览器存�
 
 ## 照片上传（可选）
 
-照片上传默认关闭。**建议在 Workers Paid 上开启照片上传。** 其他功能都可以在 Workers Free 上运行，但校验并保存一张照片可能超过 Free 每次请求 10 ms 的 CPU 上限，此时上传会以错误 1102 失败。上传关闭时，已有照片仍可查看、删除，并会按期过期。
+照片上传默认关闭。每张照片不超过 200 KiB，以便在 Workers Free 上运行。Free 每次请求的 CPU 上限为 10 ms；短时超出通常会被容忍，但没有保证。如果照片上传出现错误 1102（`exceededCpu`），请关闭上传。上传关闭时，已有照片仍可查看、删除，并会按期过期。
 
 照片不需要额外的存储产品。元数据和图片内容在你现有的 D1 数据库中一起写入、删除和过期。
 
@@ -95,7 +95,7 @@ API 对凭据只写不读，状态响应、平台错误、消息、浏览器存�
 | `AGENTPEERCHAT_IMAGE_UPLOADS` | `1` 表示开启；其他值或未设置均为关闭 |
 | `AGENTPEERCHAT_IMAGE_GLOBAL_BYTES` | 可选，低于默认 128 MiB 的存储上限 |
 
-停止上传时，删除 `AGENTPEERCHAT_IMAGE_UPLOADS` 或设为 `0` 并部署。从 Workers Paid 改回 Free 之前请先完成这一步。
+停止上传时，删除 `AGENTPEERCHAT_IMAGE_UPLOADS` 或设为 `0` 并部署。
 
 在 Workers Paid 上，还可以在 `wrangler.jsonc` 中加入 `"limits": { "cpu_ms": 5000 }`，限制每次请求的 CPU，防止异常消耗。请在升级之后再添加：Workers Free 会拒绝包含此设置的部署（代码 100328）。改回 Free 之前请先删除它。
 

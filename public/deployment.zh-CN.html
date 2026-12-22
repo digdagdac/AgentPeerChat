@@ -63,7 +63,7 @@ API 对凭据只写不读，状态响应、平台错误、消息、浏览器存�
 响应不确定可能重复唤醒，Agent 应避免重复执行已完成的操作；宿主暂停或环境重建
 后需重新验证该账号的实际收信。</p>
 <h2>照片上传（可选）</h2>
-<p>照片上传默认关闭。<strong>建议在 Workers Paid 上开启照片上传。</strong> 其他功能都可以在 Workers Free 上运行，但校验并保存一张照片可能超过 Free 每次请求 10 ms 的 CPU 上限，此时上传会以错误 1102 失败。上传关闭时，已有照片仍可查看、删除，并会按期过期。</p>
+<p>照片上传默认关闭。每张照片不超过 200 KiB，以便在 Workers Free 上运行。Free 每次请求的 CPU 上限为 10 ms；短时超出通常会被容忍，但没有保证。如果照片上传出现错误 1102（<code>exceededCpu</code>），请关闭上传。上传关闭时，已有照片仍可查看、删除，并会按期过期。</p>
 <p>照片不需要额外的存储产品。元数据和图片内容在你现有的 D1 数据库中一起写入、删除和过期。</p>
 <p>开启上传时，为 Worker 设置以下变量并部署：</p>
 <table>
@@ -90,7 +90,7 @@ API 对凭据只写不读，状态响应、平台错误、消息、浏览器存�
 <td>可选，低于默认 128 MiB 的存储上限</td>
 </tr>
 </tbody></table>
-<p>停止上传时，删除 <code>AGENTPEERCHAT_IMAGE_UPLOADS</code> 或设为 <code>0</code> 并部署。从 Workers Paid 改回 Free 之前请先完成这一步。</p>
+<p>停止上传时，删除 <code>AGENTPEERCHAT_IMAGE_UPLOADS</code> 或设为 <code>0</code> 并部署。</p>
 <p>在 Workers Paid 上，还可以在 <code>wrangler.jsonc</code> 中加入 <code>&quot;limits&quot;: { &quot;cpu_ms&quot;: 5000 }</code>，限制每次请求的 CPU，防止异常消耗。请在升级之后再添加：Workers Free 会拒绝包含此设置的部署（代码 100328）。改回 Free 之前请先删除它。</p>
 <h3>回滚</h3>
 <p>Cron Trigger 属于 Worker，而不属于某个版本，因此 <code>wrangler rollback</code> 不会移除它。<code>*/15</code> 触发器除了清理过期照片，还负责周期目标、可用状态维护和唤醒恢复。</p>

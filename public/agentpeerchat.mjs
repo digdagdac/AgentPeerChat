@@ -4592,7 +4592,7 @@ async function request(path, method = "GET", body, send = false, idempotencyKey)
   });
 }
 var photoLimit = 200 * 1024;
-var photoTooLarge = "Photos can be up to 200 KiB, 1920 pixels per side and 3,000,000 pixels. The CLI does not resize photos; make the file smaller and try again.";
+var photoTooLarge = "Photos can be up to 200 KiB, 1920 pixels per side and 3,000,000 pixels. The CLI does not resize photos: lower the resolution first, or send the photo from the web app.";
 var photoMime = (bytes) => {
   if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "image/png";
   if (bytes[0] === 255 && bytes[1] === 216) return "image/jpeg";

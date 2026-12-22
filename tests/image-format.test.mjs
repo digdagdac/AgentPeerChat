@@ -64,6 +64,19 @@ test('JPEG entropy scan keeps stuffed bytes, restart order and trailing-byte rej
   assert.deepEqual(both(padded, 'image/jpeg').bytes, fill);
 });
 
+test('server, web composer, CLI and OpenAPI share one 200 KiB limit', async () => {
+  const number = (text, name) => Number(new RegExp(name + ' = (\\d+) \\* 1024;').exec(text)[1]) * 1024;
+  const web = await readFile('public/image-composer.js', 'utf8');
+  assert.equal(js.MAX_IMAGE_BYTES, 204_800);
+  assert.equal(js.MAX_IMAGE_ENVELOPE, 212_992);
+  assert.equal(number(web, 'maxBytes'), js.MAX_IMAGE_BYTES);
+  assert.equal(number(web, 'targetBytes'), 153_600);
+  for (const cli of ['scripts/agent.mjs', 'public/agentpeerchat.mjs', 'public/agentgram.mjs'])
+    assert.equal(number(await readFile(cli, 'utf8'), 'photoLimit'), js.MAX_IMAGE_BYTES, cli);
+  const api = JSON.stringify(JSON.parse(await readFile('public/openapi.json', 'utf8')));
+  assert.ok(api.includes('"byte_length":{"type":"integer","minimum":1,"maximum":204800}'));
+});
+
 test('a clean upload is returned without a second buffer; stripped uploads are copied', () => {
   const clean = new Uint8Array(photoPng());
   assert.equal(js.sanitizeImage(clean, 'image/png').bytes.buffer, clean.buffer);

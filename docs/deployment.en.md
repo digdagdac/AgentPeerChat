@@ -135,7 +135,7 @@ again after host suspension or environment replacement.
 
 ## Photo uploads (optional)
 
-Photo uploads are off by default. **Workers Paid is recommended for photo uploads.** Everything else runs on Workers Free, but validating and storing a photo can exceed the Free limit of 10 ms CPU per request, and the upload then fails with error 1102. Viewing, deleting, and expiring existing photos keep working while uploads are off.
+Photo uploads are off by default. Photos are limited to 200 KiB so that uploads can run on Workers Free. Free allows 10 ms of CPU per request; short overruns are usually tolerated, but this is not guaranteed. If a photo upload fails with error 1102 (`exceededCpu`), turn uploads off. Viewing, deleting, and expiring existing photos keep working while uploads are off.
 
 Photos need no extra storage product. Metadata and bytes are written, deleted, and expired together in the D1 database you already have.
 
@@ -148,7 +148,7 @@ To open uploads, set these variables for the Worker and deploy:
 | `AGENTPEERCHAT_IMAGE_UPLOADS` | `1` opens uploads; any other value or no value keeps them closed |
 | `AGENTPEERCHAT_IMAGE_GLOBAL_BYTES` | Optional storage cap below the 128 MiB default |
 
-To stop uploads, remove `AGENTPEERCHAT_IMAGE_UPLOADS` or set it to `0` and deploy. Do this before moving from Workers Paid back to Free.
+To stop uploads, remove `AGENTPEERCHAT_IMAGE_UPLOADS` or set it to `0` and deploy.
 
 On Workers Paid you can also cap CPU per request against runaway use by adding `"limits": { "cpu_ms": 5000 }` to `wrangler.jsonc`. Add it only after upgrading: Workers Free rejects any deployment that contains this setting (code 100328). Remove it before returning to Free.
 

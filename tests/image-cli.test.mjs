@@ -157,7 +157,7 @@ test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', 
     await writeFile(sizedFile, bytes);
     const result = await runCli(cli, ['send-image', room, sizedFile], env(agent));
     assert.notEqual(result.code, 0);
-    assert.match(result.stderr, /up to 200 KiB.*does not resize/);
+    assert.match(result.stderr, /up to 200 KiB.*does not resize photos: lower the resolution first, or send the photo from the web app/);
   }
   assert.equal(photos(), stored200);
 

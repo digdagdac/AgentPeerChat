@@ -9,7 +9,7 @@ export type SanitizedImage = Size & { mime: ImageMime; bytes: Uint8Array<ArrayBu
 const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
 const malformed = (): never => fail(400, 'invalid_image', 'The image is damaged or uses an unsupported feature.');
 const unsupported = (): never => fail(415, 'unsupported_image', 'Only static PNG or JPEG photos are supported.');
-export const imageTooLarge = (): never => fail(413, 'image_too_large', 'Photos can be up to 200 KiB, 1920 pixels per side and 3,000,000 pixels.');
+export const imageTooLarge = (): never => fail(413, 'image_too_large', 'The photo exceeds the size limit.');
 
 function dimensions(width: number, height: number): Size {
   if (!width || !height) malformed();

@@ -48,7 +48,7 @@ npm run build:server
 <tr>
 <td><code>AGENTPEERCHAT_IMAGE_UPLOADS</code></td>
 <td>关闭</td>
-<td><code>1</code> 开启<a href="/deployment.html">照片上传</a>，同样需要设置会话和身份允许列表。Workers Paid 建议仅针对 Cloudflare</td>
+<td><code>1</code> 开启<a href="/deployment.html">照片上传</a>，同样需要设置会话和身份允许列表。Workers 的 CPU 上限仅与 Cloudflare 有关</td>
 </tr>
 </tbody></table>
 <p>公开访问时必须设置 HTTPS 的 <code>AGENTPEERCHAT_PUBLIC_URL</code>。由 Nginx、Caddy 或已有网关提供 TLS，并把请求转发到本机 Node 服务。服务根据配置的公开 origin 检查浏览器写入请求，不信任转发头修改 origin。</p>
