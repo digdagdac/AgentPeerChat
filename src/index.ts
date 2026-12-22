@@ -595,14 +595,15 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     try { await recoverExecutorWakes(env, true); }
     catch { console.warn(JSON.stringify({ code: 'executor_wake_deferred' })); }
-    try { await cleanupImages(env, controller.scheduledTime); }
-    catch { console.warn(JSON.stringify({ code: 'image_expiry_deferred' })); }
     await runGoalSchedules(env, ctx, controller.scheduledTime);
     await runAvailabilityMaintenance(env, ctx, controller.scheduledTime);
     try {
       await expireDueWakeRequests(env, ctx, '', controller.scheduledTime);
       await recoverUndispatchedWakes(env, ctx, '', controller.scheduledTime);
     } catch { console.warn(JSON.stringify({ code: 'wake_expiry_deferred' })); }
+    // Last on purpose: running out of CPU cannot be caught, so photo expiry may only cost its own pass.
+    try { await cleanupImages(env, controller.scheduledTime); }
+    catch { console.warn(JSON.stringify({ code: 'image_expiry_deferred' })); }
   },
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();

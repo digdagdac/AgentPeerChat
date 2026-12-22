@@ -198,7 +198,18 @@ for (const backend of backends) {
 
   test(`${backend}: the cron runs photo expiry alongside the existing scheduled work`, async t => {
     const { call, upload, sql, db, config, storedBytes } = await harness(t, backend);
-    const tick = () => worker.scheduled({ scheduledTime: Date.now(), cron: '*/15 * * * *' }, { ...config, DB: db }, { waitUntil() {} });
+    const statements = [];
+    const recorded = { prepare(text) { statements.push(text); return db.prepare(text); }, batch: list => db.batch(list) };
+    const tick = async () => {
+      statements.length = 0;
+      await worker.scheduled({ scheduledTime: Date.now(), cron: '*/15 * * * *' }, { ...config, DB: recorded }, { waitUntil() {} });
+      // Running out of CPU cannot be caught, so every existing step must be finished before photo expiry starts.
+      const photo = statements.map(text => /\b(?:message_images|image_(?:storage|payloads|rates))\b/.test(text)), first = photo.indexOf(true);
+      assert.ok(first > 0);
+      assert.equal(photo.slice(first).every(Boolean), true, 'photo expiry is the last scheduled step');
+      for (const step of ['goal_schedules', 'agent_availability', 'wake_requests'])
+        assert.ok(statements.slice(0, first).some(text => text.includes(step)), step + ' runs before photo expiry');
+    };
     const arrange = async (key, due) => {
       const photo = (await expectedJson(await upload(key), 201)).message.attachments[0];
       await sql("UPDATE message_images SET expires_at = '2000-01-01' WHERE image_id = ?", photo.image_id);
