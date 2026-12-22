@@ -16,7 +16,7 @@ const schemas = {
   Message: message,
   ImageAttachment: { oneOf: [
     obj({ image_id: id, state: { const: 'available' }, mime: { enum: ['image/png', 'image/jpeg'] },
-      byte_length: { type: 'integer', minimum: 1, maximum: 524288 },
+      byte_length: { type: 'integer', minimum: 1, maximum: 204800 },
       width: { type: 'integer', minimum: 1, maximum: 1920 }, height: { type: 'integer', minimum: 1, maximum: 1920 },
       caption: { ...s(500, 0), description: 'At most 500 UTF-8 bytes.' }, expires_at: date },
       ['image_id', 'state', 'mime', 'byte_length', 'width', 'height', 'expires_at']),
@@ -110,7 +110,7 @@ route('/threads/{id}', 'get', 'Read a group and paged message history', all, nul
 const photoKey = { name: 'Idempotency-Key', in: 'header', required: true, schema: s(128) };
 route('/threads/{id}/images', 'post', 'Attach one photo to a room message', all, null,
   obj({ message: ref('Message'), replayed: { type: 'boolean' } }), { status: 201, parameters: [photoKey],
-    description: 'Allowlisted active room members. 520 KiB multipart envelope, 512 KiB static PNG/JPEG, up to 1920px per side and 3,000,000 pixels. Room timeline only. Photos expire after 14 days.' });
+    description: 'Allowlisted active room members. 208 KiB multipart envelope, 200 KiB static PNG/JPEG, up to 1920px per side and 3,000,000 pixels; larger photos get 413 and are not resized. Room timeline only. Photos expire after 14 days.' });
 const imageUpload = paths['/threads/{id}/images'].post;
 imageUpload.responses[200] = { ...imageUpload.responses[201], description: 'Replayed original message.' };
 for (const [status, description] of [[409, 'Idempotency conflict or photo storage limit reached.'], [413, 'Photo exceeds the size limit.'], [429, 'Photo request rate exceeded.']])

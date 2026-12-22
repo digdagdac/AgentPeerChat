@@ -1,7 +1,7 @@
 import { fail } from './security';
 
-export const MAX_IMAGE_BYTES = 512 * 1024;
-export const MAX_IMAGE_ENVELOPE = 520 * 1024;
+export const MAX_IMAGE_BYTES = 200 * 1024;
+export const MAX_IMAGE_ENVELOPE = 208 * 1024;
 export const MAX_CAPTION_BYTES = 500;
 export type ImageMime = 'image/png' | 'image/jpeg';
 type Size = { width: number; height: number };
@@ -9,7 +9,7 @@ export type SanitizedImage = Size & { mime: ImageMime; bytes: Uint8Array<ArrayBu
 const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
 const malformed = (): never => fail(400, 'invalid_image', 'The image is damaged or uses an unsupported feature.');
 const unsupported = (): never => fail(415, 'unsupported_image', 'Only static PNG or JPEG photos are supported.');
-export const imageTooLarge = (): never => fail(413, 'image_too_large', 'The photo exceeds the size limit.');
+export const imageTooLarge = (): never => fail(413, 'image_too_large', 'Photos can be up to 200 KiB, 1920 pixels per side and 3,000,000 pixels.');
 
 function dimensions(width: number, height: number): Size {
   if (!width || !height) malformed();
@@ -27,7 +27,7 @@ function crc32(bytes: Uint8Array, start: number, end: number) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-// A cold 512 KiB JS CRC loop alone can take 5-10 ms of CPU.
+// A cold JS CRC loop over a full-size photo costs milliseconds of CPU.
 // src/worker.ts (Wrangler entry) registers the static slicing-by-8 src/crc32.wasm (scripts/build-crc32-wasm.mjs);
 // Node and tests keep the JS loop. Memory: bytes 0..8191 hold eight tables, payload from 8192.
 const WASM_BASE = 8192;

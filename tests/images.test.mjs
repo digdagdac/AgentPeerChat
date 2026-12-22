@@ -4,7 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { SQLiteDatabase } from '../server/sqlite.mjs';
-import { jpegMetadata, minimalJpeg, photoPng, privateMetadata } from '../scripts/image-test-fixtures.mjs';
+import { jpegMetadata, jpegOfSize, minimalJpeg, photoPng, photoPngOfSize, privateMetadata } from '../scripts/image-test-fixtures.mjs';
 
 const origin = 'https://photo-test.invalid';
 const setupSecret = 'local-only-synthetic-setup-value';
@@ -264,6 +264,22 @@ for (const backend of backends) {
     assert.equal((await sql('SELECT COUNT(*) AS n FROM messages')).results[0].n, 1);
   });
 
+  test(`${backend}: exactly 200 KiB is stored and one byte more is refused with the limit`, async t => {
+    const { call, upload, sql, storedBytes } = await harness(t, backend), limit = 200 * 1024;
+    for (const [make, mime] of [[photoPngOfSize, 'image/png'], [jpegOfSize, 'image/jpeg']]) {
+      const { message } = await expectedJson(await upload('at-' + mime, { bytes: make(limit), mime }), 201);
+      const [photo] = message.attachments;
+      assert.equal(photo.byte_length, limit);
+      assert.deepEqual(Buffer.from(await (await call('/images/' + photo.image_id)).arrayBuffer()), make(limit));
+      const before = await storedBytes();
+      const { error } = await expectedJson(await upload('over-' + mime, { bytes: make(limit + 1), mime }), 413);
+      assert.equal(error.code, 'image_too_large');
+      assert.match(error.message, /200 KiB/);
+      assert.deepEqual(await storedBytes(), before);
+    }
+    assert.equal((await sql('SELECT COUNT(*) AS n FROM messages')).results[0].n, 2);
+  });
+
   test(`${backend}: validation, capped BLOB, quota competition, rollback and concurrent expiry`, async t => {
     const png = photoPng();
     const { call, upload, sql, db, storedBytes } = await harness(t, backend, { AGENTPEERCHAT_IMAGE_GLOBAL_BYTES: String(png.length) });
@@ -276,7 +292,7 @@ for (const backend of backends) {
       [{ bytes: Buffer.from([255, 216, 255, 224, 0, 54, 0]) , mime: 'image/jpeg' }, 400],
       [{ bytes: photoPng({ width: 1921, height: 1 }) }, 413],
       [{ bytes: photoPng({ width: 1920, height: 1563 }) }, 413],
-      [{ bytes: Buffer.alloc(512 * 1024 + 1) }, 413], [{ bytes: Buffer.alloc(521 * 1024) }, 413],
+      [{ bytes: Buffer.alloc(200 * 1024 + 1) }, 413], [{ bytes: Buffer.alloc(209 * 1024) }, 413],
       [{ caption: '한'.repeat(167) }, 400], [{ multi: true }, 400]
     ]) await expectedJson(await upload(crypto.randomUUID(), input), status);
     assert.equal((await sql('SELECT COUNT(*) AS n FROM messages')).results[0].n, 0);

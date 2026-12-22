@@ -1,12 +1,12 @@
 import { getLocale, t } from './i18n.js';
 
 const unsupported = 'Only static PNG or JPEG photos are supported.';
-const oversized = 'This photo exceeds the 512 KiB limit. Resize it or choose a smaller PNG or JPEG.';
+const oversized = 'This photo exceeds the 200 KiB limit. Resize it or choose a smaller PNG or JPEG.';
 const damaged = 'Could not read this image file. It may be damaged or unsupported.';
 const unavailable = 'Photo attachments are not enabled in this conversation.';
 const maxCaption = 'Photo captions can be up to 500 bytes.';
-const targetBytes = 384 * 1024;
-const maxBytes = 512 * 1024;
+const targetBytes = 150 * 1024;
+const maxBytes = 200 * 1024;
 const prefix = [137, 80, 78, 71, 13, 10, 26, 10];
 
 export const photoSize = photo => `${photo.mime === 'image/png' ? 'PNG' : 'JPEG'} · ${new Intl.NumberFormat(getLocale(), { maximumFractionDigits: 1 }).format(photo.byte_length / 1024)} KiB`;

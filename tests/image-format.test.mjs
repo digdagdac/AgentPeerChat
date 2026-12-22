@@ -27,7 +27,7 @@ test('committed crc32.wasm is the generated module and matches node:zlib.crc32',
 });
 
 test('WASM and JS CRC32 sanitize PNG identically, including CRC failures', () => {
-  const clean = photoPng(), dirty = photoPng({ metadata: true }), big = photoPng({ padding: 400_000, randomize: true });
+  const clean = photoPng(), dirty = photoPng({ metadata: true }), big = photoPng({ padding: 150_000, randomize: true });
   assert.deepEqual(both(dirty, 'image/png').bytes, clean);
   assert.equal(both(dirty, 'image/png').bytes.includes(privateMetadata), false);
   assert.deepEqual(both(clean, 'image/png').bytes, clean);

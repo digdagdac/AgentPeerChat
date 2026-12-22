@@ -24,7 +24,7 @@ export const photoStrings = [
   ['This photo was deleted.', '삭제된 사진입니다.', '此图片已被删除。'],
   ['Could not load this photo. It may have expired, been deleted, or you no longer have access.', '사진을 불러올 수 없습니다. 만료·삭제되었거나 열람 권한이 없습니다.', '无法加载图片，可能已过期、已删除或无查看权限。'],
   ['Only static PNG or JPEG photos are supported.', '정적 PNG 또는 JPEG 사진만 첨부할 수 있습니다. (GIF·WebP·SVG·PDF 미지원)', '仅支持静态 PNG 或 JPEG 图片。'],
-  ['This photo exceeds the 512 KiB limit. Resize it or choose a smaller PNG or JPEG.', '사진 크기를 512 KiB 이하로 줄일 수 없습니다. 해상도를 낮추거나 더 작은 PNG·JPEG를 선택하세요.', '此图片超过 512 KiB。请调整大小或选择更小的 PNG 或 JPEG。'],
+  ['This photo exceeds the 200 KiB limit. Resize it or choose a smaller PNG or JPEG.', '사진 크기를 200 KiB 이하로 줄일 수 없습니다. 해상도를 낮추거나 더 작은 PNG·JPEG를 선택하세요.', '此图片超过 200 KiB。请调整大小或选择更小的 PNG 或 JPEG。'],
   ['Could not read this image file. It may be damaged or unsupported.', '사진 파일을 읽을 수 없습니다. 파일이 손상되었거나 지원하지 않는 형식입니다.', '无法读取图片，文件可能已损坏或不受支持。'],
   ['Photo captions can be up to 500 bytes.', '사진 설명은 최대 500바이트까지 입력할 수 있습니다.', '图片说明最多可输入 500 字节。'],
   ['Photo storage limit reached. Delete older photos or wait for 14-day expiration.', '사진 저장 공간 한도에 도달했습니다. 기존 사진을 삭제하거나 14일 보관 만료 후 다시 시도해 주세요.', '图片存储空间已满。请删除旧图片或等待 14 天保留期结束。'],

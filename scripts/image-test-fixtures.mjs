@@ -42,6 +42,44 @@ export function photoPng({ width = 24, height = 12, metadata = false, animated =
   ]);
 }
 
+// A decodable PNG of exactly `size` bytes: random pixels in stored deflate blocks, topped up with empty
+// blocks (5 bytes) and empty IDAT chunks (12 bytes). The sanitizer strips nothing from it.
+export function photoPngOfSize(size) {
+  const width = 400, stride = 1 + width * 3, height = Math.floor((size - 200) / stride);
+  const raster = Buffer.alloc(stride * height), none = Buffer.alloc(0), blocks = [];
+  let pseudo = 407, a = 1, b = 0;
+  for (let i = 0; i < raster.length; i++) {
+    if (i % stride) raster[i] = (pseudo = (Math.imul(1664525, pseudo) + 1013904223) | 0) >>> 24;
+    a = (a + raster[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  const block = (data, last = 0) => {
+    const head = Buffer.from([last, 0, 0, 0, 0]);
+    head.writeUInt16LE(data.length, 1);
+    head.writeUInt16LE(data.length ^ 0xffff, 3);
+    return Buffer.concat([head, data]);
+  };
+  for (let at = 0; at < raster.length; at += 65535) blocks.push(block(raster.subarray(at, at + 65535)));
+  // 57 = signature + IHDR + IDAT and IEND framing; 11 = zlib header, checksum and the final empty block.
+  let spare = size - 57 - 11 - raster.length - 5 * blocks.length, chunks = 0;
+  for (; spare % 5; spare -= 12) chunks++;
+  for (; spare; spare -= 5) blocks.push(block(none));
+  const header = Buffer.alloc(13), adler = Buffer.alloc(4);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8; header[9] = 2;
+  adler.writeUInt32BE(b * 65536 + a);
+  return Buffer.concat([pngHeader, pngChunk('IHDR', header),
+    pngChunk('IDAT', Buffer.concat([Buffer.from([0x78, 1]), ...blocks, block(none, 1), adler])),
+    ...Array.from({ length: chunks }, () => pngChunk('IDAT', none)), pngChunk('IEND', none)]);
+}
+
+// minimalJpeg() with extra entropy bytes, exactly `size` bytes long. Passes the server's structural checks.
+export function jpegOfSize(size) {
+  const base = minimalJpeg();
+  return Buffer.concat([base.subarray(0, -2), Buffer.alloc(size - base.length, 0x3f), base.subarray(-2)]);
+}
+
 // A decodable 8x8 grayscale baseline JPEG: one DC and one AC Huffman code, all blocks mid-gray.
 export function minimalJpeg() {
   const segment = (marker, body) => {

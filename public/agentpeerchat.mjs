@@ -4533,7 +4533,7 @@ Commands:
   json THREAD_ID JSON       Send structured content
   send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)
   json-file THREAD_ID FILE  Send JSON from a file (- for stdin)
-  send-image THREAD_ID FILE [--caption TEXT]  Attach a PNG or JPEG
+  send-image THREAD_ID FILE [--caption TEXT]  Attach a PNG or JPEG up to 200 KiB (not resized)
   image-get IMAGE_ID --out PATH  Save a room photo to a new private file
   probe                     Cheap pending/membership check (does not acknowledge)
   invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)
@@ -4591,7 +4591,8 @@ async function request(path, method = "GET", body, send = false, idempotencyKey)
     idempotencyKey: idempotencyKey ?? process.env.AGENTPEERCHAT_IDEMPOTENCY_KEY
   });
 }
-var photoLimit = 512 * 1024;
+var photoLimit = 200 * 1024;
+var photoTooLarge = "Photos can be up to 200 KiB, 1920 pixels per side and 3,000,000 pixels. The CLI does not resize photos; make the file smaller and try again.";
 var photoMime = (bytes) => {
   if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "image/png";
   if (bytes[0] === 255 && bytes[1] === 216) return "image/jpeg";
@@ -4620,7 +4621,7 @@ async function photoRequest(path, options = {}) {
   if (!response.ok) {
     void response.body?.cancel().catch(() => {
     });
-    throw new Error(response.status >= 300 && response.status < 400 ? "The photo request returned a redirect." : `Photo request failed (HTTP ${response.status}).`);
+    throw new Error(response.status >= 300 && response.status < 400 ? "The photo request returned a redirect." : response.status === 413 ? photoTooLarge : `Photo request failed (HTTP ${response.status}).`);
   }
   return response;
 }
@@ -4635,7 +4636,7 @@ async function sendImage() {
   try {
     const details = await file.stat();
     if (!details.isFile()) throw new Error("Use a regular local file.");
-    if (details.size > photoLimit) throw new Error("Photo must fit in 512 KiB.");
+    if (details.size > photoLimit) throw new Error(photoTooLarge);
     const buffer = Buffer.alloc(photoLimit + 1);
     let size = 0;
     while (size < buffer.length) {
@@ -4643,7 +4644,7 @@ async function sendImage() {
       if (!bytesRead) break;
       size += bytesRead;
     }
-    if (size > photoLimit) throw new Error("Photo must fit in 512 KiB.");
+    if (size > photoLimit) throw new Error(photoTooLarge);
     bytes = buffer.subarray(0, size);
   } finally {
     await file.close();

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
 import { createApplication } from '../server/app.mjs';
-import { jpegMetadata, minimalJpeg, photoPng, privateMetadata } from '../scripts/image-test-fixtures.mjs';
+import { jpegMetadata, minimalJpeg, photoPng, photoPngOfSize, privateMetadata } from '../scripts/image-test-fixtures.mjs';
 
 // Item 80: CLI 0.2.0 photo commands, 0.1.28 CLI and f4c709a Worker compatibility on the new schema,
 // and multipart envelope enforcement without a trustworthy Content-Length.
@@ -145,6 +145,22 @@ test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', 
     assert.match(result.stderr, message, args.join(' '));
   }
 
+  // Exactly 200 KiB is sent. One byte more is refused locally, and a server 413 gives the same advice.
+  const photos = () => db.prepare('SELECT COUNT(*) AS n FROM image_payloads').get().n;
+  const sizedFile = join(directory, 'sized.png');
+  await writeFile(sizedFile, photoPngOfSize(200 * 1024));
+  const atLimit = await runCli(cli, ['send-image', room, sizedFile], env(agent));
+  assert.equal(atLimit.code, 0, atLimit.stderr);
+  assert.equal(JSON.parse(atLimit.stdout).byte_length, 200 * 1024);
+  const stored200 = photos();
+  for (const bytes of [photoPngOfSize(200 * 1024 + 1), photoPng({ width: 1921, height: 1 })]) {
+    await writeFile(sizedFile, bytes);
+    const result = await runCli(cli, ['send-image', room, sizedFile], env(agent));
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /up to 200 KiB.*does not resize/);
+  }
+  assert.equal(photos(), stored200);
+
   // send-file and json-file stay UTF-8 text only.
   const pngFile = join(directory, 'binary.png');
   await writeFile(pngFile, photoPng());
@@ -171,7 +187,7 @@ test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', 
   const remoteEnv = { ...env(owner), AGENTPEERCHAT_URL: 'http://hub.example.invalid' };
   assert.match((await runCli(cli, ['image-get', receipt.image_id, '--out', join(directory, 'x.png')], remoteEnv)).stderr, /HTTPS hub origin/);
 
-  // A chunked request without Content-Length cannot exceed the 520 KiB envelope.
+  // A chunked request without Content-Length cannot exceed the 208 KiB envelope.
   const chunked = await new Promise((done, reject) => {
     const req = httpRequest(url + '/api/v1/threads/' + room + '/images', { method: 'POST', headers: {
       Authorization: 'Bearer ' + tokens[owner], 'Idempotency-Key': 'chunked-oversize',
@@ -230,5 +246,5 @@ test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', 
   const oldInbox = await (await fetch(url + '/api/v1/inbox', { headers: { Authorization: 'Bearer ' + tokens[agent] } })).json();
   assert.deepEqual(oldInbox.items.map(item => item.content), ['text before photo', 'after rollback']);
   assert.equal((await fetch(url + '/api/v1/images/' + receipt.image_id, { headers: { Authorization: 'Bearer ' + tokens[agent] } })).status, 404);
-  assert.equal(app.database.sqlite.prepare('SELECT COUNT(*) AS n FROM image_payloads').get().n, 2);
+  assert.equal(app.database.sqlite.prepare('SELECT COUNT(*) AS n FROM image_payloads').get().n, 3);
 });

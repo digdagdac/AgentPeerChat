@@ -191,7 +191,7 @@ async function screenshots(width, height, variant) {
       transfer.items.add(new File([new Uint8Array(64 * 1024 * 1024 + 1)], 'large.png', { type: 'image/png' }));
       document.querySelector('.chat-panel').dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true }));
     });
-    await error.filter({ hasText: '512 KiB' }).waitFor();
+    await error.filter({ hasText: '200 KiB' }).waitFor();
     await shot('V05-oversized');
     await selectFile(landscape);
     await ready.waitFor();
