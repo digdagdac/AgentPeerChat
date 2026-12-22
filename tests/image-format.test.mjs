@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
 import { build } from 'esbuild';
 import { wasmBytes, verify } from '../scripts/build-crc32-wasm.mjs';
-import { jpegMetadata, minimalJpeg, photoPng, privateMetadata } from '../scripts/image-test-fixtures.mjs';
+import { chromaChunk, cicpChunk, droppedPngChunks, exifChunk, gammaChunk, iccpChunk, jpegMetadata, minimalJpeg, photoPng, photoPngOfSize,
+  pngChunk, pngChunkTypes, privateMetadata, quadrantPng } from '../scripts/image-test-fixtures.mjs';
 
 // Two copies of the module: one keeps the JS CRC32 (Node/SQLite path), one uses src/crc32.wasm (Workers path).
 const source = (await build({ entryPoints: ['src/image-format.ts'], bundle: true, format: 'esm', platform: 'browser', write: false })).outputFiles[0].text;
@@ -75,6 +76,60 @@ test('server, web composer, CLI and OpenAPI share one 200 KiB limit', async () =
     assert.equal(number(await readFile(cli, 'utf8'), 'photoLimit'), js.MAX_IMAGE_BYTES, cli);
   const api = JSON.stringify(JSON.parse(await readFile('public/openapi.json', 'utf8')));
   assert.ok(api.includes('"byte_length":{"type":"integer","minimum":1,"maximum":204800}'));
+});
+
+const composer = (await build({ entryPoints: ['public/image-composer.js'], bundle: true, format: 'esm', platform: 'browser', write: false })).outputFiles[0].text;
+const { keepsPng } = await import('data:text/javascript;base64,' + Buffer.from(composer).toString('base64'));
+const dropped = droppedPngChunks.map(([type, content]) => pngChunk(type, content));
+
+test('PNG metadata never survives the server: text, time, EXIF, profiles and private chunks', () => {
+  const clean = quadrantPng();
+  for (const extra of [...dropped, exifChunk(), cicpChunk, iccpChunk()])
+    assert.deepEqual(both(quadrantPng({ before: [extra] }), 'image/png').bytes, clean, extra.toString('latin1', 4, 8));
+  const all = both(quadrantPng({ before: [...dropped, exifChunk(), iccpChunk()], after: dropped }), 'image/png').bytes;
+  assert.deepEqual(all, clean);
+  assert.deepEqual(pngChunkTypes(all), ['IHDR', 'IDAT', 'IEND']);
+  assert.equal(both(Buffer.concat([clean, Buffer.from(privateMetadata)]), 'image/png').status, 400, 'data after IEND');
+  assert.equal(both(quadrantPng({ before: [pngChunk('PRVT', Buffer.from(privateMetadata))] }), 'image/png').status, 400, 'unknown critical chunk');
+});
+
+test('the web composer sends a PNG as it is only when the server accepts it and keeps its look', () => {
+  const originals = { plain: quadrantPng(), 'at the byte limit': photoPngOfSize(204_800), '1920 wide': quadrantPng({ width: 1920, height: 30 }),
+    '3,000,000 pixels': quadrantPng({ width: 1875, height: 1600 }), metadata: quadrantPng({ before: dropped, after: dropped }),
+    '16-bit': quadrantPng({ depth: 16 }), interlaced: quadrantPng({ interlace: 1 }), palette: quadrantPng({ color: 3 }), gray: quadrantPng({ color: 0 }),
+    alpha: quadrantPng({ color: 6 }), 'split data': quadrantPng({ split: 7 }), gamma: quadrantPng({ before: [gammaChunk] }), chroma: quadrantPng({ before: [chromaChunk] }) };
+  const damaged = quadrantPng(); damaged[45] ^= 1;
+  const textCrc = quadrantPng({ before: [dropped[0]] }); textCrc[45] ^= 1;
+  const redrawn = { 'one byte over': photoPngOfSize(204_801), '1921 wide': quadrantPng({ width: 1921, height: 30 }), '1921 high': quadrantPng({ width: 30, height: 1921 }),
+    '1920x1600': quadrantPng({ width: 1920, height: 1600 }), 'just over 3,000,000 pixels': quadrantPng({ width: 1920, height: 1563 }),
+    iCCP: quadrantPng({ before: [iccpChunk()] }), cICP: quadrantPng({ before: [cicpChunk] }), eXIf: quadrantPng({ before: [exifChunk(1)] }),
+    animated: photoPng({ animated: true }), 'trailing data': Buffer.concat([quadrantPng(), Buffer.from('x')]), 'bad CRC': damaged, 'bad text CRC': textCrc,
+    'unknown critical chunk': quadrantPng({ before: [pngChunk('PRVT', Buffer.alloc(1))] }), 'two gamma chunks': quadrantPng({ before: [gammaChunk, gammaChunk] }),
+    'gamma after the palette': quadrantPng({ color: 3, before: [gammaChunk] }), 'chunk inside the data': quadrantPng({ after: [dropped[0], pngChunk('IDAT', Buffer.alloc(1))] }),
+    'too many chunks': quadrantPng({ before: Array(4096).fill(dropped[0]) }), jpeg: minimalJpeg(), empty: Buffer.alloc(0) };
+  for (const [name, bytes] of Object.entries(originals)) {
+    assert.equal(keepsPng(bytes), true, name);
+    assert.equal(both(bytes, 'image/png').mime, 'image/png', name);
+  }
+  for (const [name, bytes] of Object.entries(redrawn)) assert.equal(keepsPng(bytes), false, name);
+  // Damage any part of any sample: whatever the composer would still send, the server must accept.
+  let seed = 11, sent = 0;
+  const next = n => (seed = (Math.imul(1103515245, seed) + 12345) >>> 0) % n;
+  const samples = Object.entries(originals).filter(([, bytes]) => bytes.length < 5000).map(([, bytes]) => bytes);
+  for (let round = 0; round < 4000; round++) {
+    const parts = [], source = samples[next(samples.length)];
+    for (let at = 8; at < source.length; at += source.readUInt32BE(at) + 12) parts.push([source.toString('latin1', at + 4, at + 8), Buffer.from(source.subarray(at + 8, at + 8 + source.readUInt32BE(at)))]);
+    const i = next(parts.length), j = next(parts.length), [type, content] = parts[i];
+    [() => parts.splice(i, 1), () => parts.splice(j, 0, parts[i]), () => { [parts[i], parts[j]] = [parts[j], parts[i]]; },
+      () => { if (content.length) content[next(Math.min(content.length, 14))] = next(256); },
+      () => { parts[i] = [type, content.subarray(0, next(content.length + 1))]; },
+      () => parts.splice(i, 0, [['PLTE', 'tRNS', 'sRGB', 'pHYs', 'gAMA', 'teXt', 'text'][next(7)], Buffer.alloc(next(12), next(4))])][next(6)]();
+    const bytes = Buffer.concat([source.subarray(0, 8), ...parts.map(part => pngChunk(...part))]);
+    if (!keepsPng(bytes)) continue;
+    sent++;
+    assert.equal(both(bytes, 'image/png').mime, 'image/png', bytes.toString('hex').slice(0, 600));
+  }
+  assert.ok(sent > 200 && sent < 3500, String(sent));
 });
 
 test('a clean upload is returned without a second buffer; stripped uploads are copied', () => {

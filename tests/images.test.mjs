@@ -4,7 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { SQLiteDatabase } from '../server/sqlite.mjs';
-import { jpegMetadata, jpegOfSize, minimalJpeg, photoPng, photoPngOfSize, privateMetadata } from '../scripts/image-test-fixtures.mjs';
+import { droppedPngChunks, exifChunk, iccpChunk, pngChunk, quadrantPng, jpegMetadata, jpegOfSize, minimalJpeg, photoPng, photoPngOfSize, privateMetadata } from '../scripts/image-test-fixtures.mjs';
 
 const origin = 'https://photo-test.invalid';
 const setupSecret = 'local-only-synthetic-setup-value';
@@ -277,6 +277,25 @@ for (const backend of backends) {
       assert.deepEqual(await storedBytes(), before);
     }
     assert.equal((await sql('SELECT COUNT(*) AS n FROM messages')).results[0].n, 2);
+  });
+
+  test(`${backend}: stored and served PNG bytes keep no metadata, and data after the end is refused`, async t => {
+    const { call, upload, sql } = await harness(t, backend), clean = quadrantPng();
+    const chunks = droppedPngChunks.map(([type, content]) => pngChunk(type, content));
+    const { message } = await expectedJson(await upload('metadata', { bytes: quadrantPng({ before: [...chunks, exifChunk(), iccpChunk()], after: chunks }) }), 201);
+    const [{ payload }] = (await sql('SELECT payload FROM image_payloads')).results;
+    const served = Buffer.from(await (await call('/images/' + message.attachments[0].image_id)).arrayBuffer());
+    for (const bytes of [Buffer.from(payload, 'base64'), served]) {
+      assert.deepEqual(bytes, clean);
+      for (const [type, content] of [...droppedPngChunks, ['eXIf', Buffer.from(privateMetadata)], ['iCCP', Buffer.from('Display P3')]]) {
+        assert.equal(bytes.includes(type), false, type);
+        assert.equal(bytes.includes(content), false, type);
+      }
+    }
+    assert.equal(message.attachments[0].byte_length, clean.length);
+    for (const bytes of [Buffer.concat([clean, Buffer.from(privateMetadata)]), quadrantPng({ before: [pngChunk('PRVT', Buffer.from(privateMetadata))] })])
+      assert.equal((await expectedJson(await upload(crypto.randomUUID(), { bytes }), 400)).error.code, 'invalid_image');
+    assert.equal((await sql('SELECT COUNT(*) AS n FROM image_payloads')).results[0].n, 1);
   });
 
   test(`${backend}: validation, capped BLOB, quota competition, rollback and concurrent expiry`, async t => {

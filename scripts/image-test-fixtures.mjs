@@ -42,6 +42,71 @@ export function photoPng({ width = 24, height = 12, metadata = false, animated =
   ]);
 }
 
+// Four solid quadrants, so a test can check colors and orientation. Supports every PNG kind the server takes.
+const quadrants = [[200, 40, 40], [40, 200, 40], [40, 40, 200], [200, 200, 40]];
+export function quadrantPng({ width = 40, height = 24, color = 2, depth = 8, interlace = 0, before = [], after = [], split = 0 } = {}) {
+  const header = Buffer.alloc(13), none = Buffer.alloc(0), wide = depth === 16 ? 2 : 1;
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = depth; header[9] = color; header[12] = interlace;
+  const pixels = quadrants.map(([r, g, b], i) => color === 3 ? [i] : color === 0 ? [r] : color === 4 ? [r, 255] : color === 6 ? [r, g, b, 255] : [r, g, b])
+    .map(samples => Buffer.from(samples.flatMap(value => wide === 2 ? [value, value] : [value])));
+  const passes = interlace ? [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] : [[0, 0, 1, 1]];
+  const rows = [];
+  for (const [left, top, dx, dy] of passes) for (let y = top; y < height && left < width; y += dy) {
+    rows.push(Buffer.from([0]));
+    for (let x = left; x < width; x += dx) rows.push(pixels[(y >= height / 2) * 2 + (x >= width / 2)]);
+  }
+  const data = deflateSync(Buffer.concat(rows)), size = split || data.length, parts = [];
+  for (let at = 0; at < data.length; at += size) parts.push(pngChunk('IDAT', data.subarray(at, at + size)));
+  return Buffer.concat([pngHeader, pngChunk('IHDR', header),
+    ...(color === 3 ? [pngChunk('PLTE', Buffer.from(quadrants.flat())), pngChunk('tRNS', Buffer.from([255, 255]))] : []),
+    ...before, ...parts, ...after, pngChunk('IEND', none)]);
+}
+
+// Metadata the server drops without changing how a photo looks. Each entry carries recognizable content.
+export const droppedPngChunks = [
+  ['tEXt', Buffer.from('Author\0' + privateMetadata)],
+  ['iTXt', Buffer.from('XML:com.adobe.xmp\0\0\0\0\0' + privateMetadata)],
+  ['zTXt', Buffer.concat([Buffer.from('Comment\0\0'), deflateSync(Buffer.from(privateMetadata))])],
+  ['tIME', Buffer.from([7, 234, 12, 22, 13, 37, 59])],
+  ['bKGD', Buffer.from([0, 11, 0, 22, 0, 33])],
+  ['prVt', Buffer.from('private ' + privateMetadata)]
+];
+export const exifChunk = (orientation = 6) => pngChunk('eXIf', Buffer.concat([
+  Buffer.from([0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0]), Buffer.from('GPS ' + privateMetadata)]));
+export const cicpChunk = pngChunk('cICP', Buffer.from([12, 13, 0, 1]));
+// A minimal Display P3 ICC profile.
+export function iccpChunk() {
+  const fixed = (...values) => { const out = Buffer.alloc(values.length * 4); values.forEach((v, i) => out.writeInt32BE(Math.round(v * 65536), i * 4)); return out; };
+  const tag = (type, body) => Buffer.concat([Buffer.from(type + '\0\0\0\0', 'latin1'), body]);
+  const text = value => { const s = Buffer.from(value, 'utf16le').swap16(), head = Buffer.alloc(20); head.writeUInt32BE(1); head.writeUInt32BE(12, 4); head.write('enUS', 8); head.writeUInt32BE(s.length, 12); head.writeUInt32BE(28, 16); return tag('mluc', Buffer.concat([head, s])); };
+  const curve = tag('para', Buffer.concat([Buffer.from([0, 3, 0, 0]), fixed(2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045)]));
+  const tags = [['desc', text('Display P3')], ['cprt', text(privateMetadata)], ['wtpt', tag('XYZ ', fixed(0.9642, 1, 0.8249))],
+    ['rXYZ', tag('XYZ ', fixed(0.51512, 0.2412, -0.00105))], ['gXYZ', tag('XYZ ', fixed(0.29198, 0.69225, 0.04189))],
+    ['bXYZ', tag('XYZ ', fixed(0.1571, 0.06657, 0.78407))], ['rTRC', curve], ['gTRC', curve], ['bTRC', curve]];
+  const table = Buffer.alloc(4 + tags.length * 12), bodies = [];
+  let at = 128 + table.length;
+  table.writeUInt32BE(tags.length);
+  tags.forEach(([name, body], i) => {
+    const padded = Buffer.concat([body, Buffer.alloc(-body.length & 3)]);
+    table.write(name, 4 + i * 12); table.writeUInt32BE(at, 8 + i * 12); table.writeUInt32BE(body.length, 12 + i * 12);
+    bodies.push(padded); at += padded.length;
+  });
+  const head = Buffer.alloc(128);
+  head.writeUInt32BE(at); head.writeUInt32BE(0x04000000, 8); head.write('mntrRGB XYZ ', 12); head.write('acsp', 36); fixed(0.9642, 1, 0.8249).copy(head, 68);
+  return pngChunk('iCCP', Buffer.concat([Buffer.from('Display P3\0\0'), deflateSync(Buffer.concat([head, table, ...bodies]))]));
+}
+const uint32s = (...values) => { const out = Buffer.alloc(values.length * 4); values.forEach((v, i) => out.writeUInt32BE(v, i * 4)); return out; };
+export const gammaChunk = pngChunk('gAMA', uint32s(100000));
+export const chromaChunk = pngChunk('cHRM', uint32s(31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000));
+
+export function pngChunkTypes(bytes) {
+  const types = [];
+  for (let at = 8; at + 12 <= bytes.length; at += bytes.readUInt32BE(at) + 12) types.push(bytes.toString('latin1', at + 4, at + 8));
+  return types;
+}
+
 // A decodable PNG of exactly `size` bytes: random pixels in stored deflate blocks, topped up with empty
 // blocks (5 bytes) and empty IDAT chunks (12 bytes). The sanitizer strips nothing from it.
 export function photoPngOfSize(size) {

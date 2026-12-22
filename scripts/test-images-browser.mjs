@@ -6,7 +6,8 @@ import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
 import worker from '../dist/server/worker.mjs';
 import { createApplication } from '../server/app.mjs';
-import { jpegMetadata, photoPng, privateMetadata } from './image-test-fixtures.mjs';
+import { chromaChunk, cicpChunk, droppedPngChunks, exifChunk, gammaChunk, iccpChunk, jpegMetadata, photoPng, photoPngOfSize,
+  pngChunk, pngChunkTypes, privateMetadata, quadrantPng } from './image-test-fixtures.mjs';
 
 const shotDir = resolve(process.argv[2] ?? join(tmpdir(), 'agentpeerchat-photo-screenshots'));
 const work = await mkdtemp(join(tmpdir(), 'agentpeerchat-photo-web-'));
@@ -114,6 +115,75 @@ async function screenshots(width, height, variant) {
   };
   async function modalFocus() {
     assert.equal(await page.evaluate(() => document.activeElement.id), 'lightbox-close');
+  }
+  // A small enough PNG is uploaded byte for byte; every other file is redrawn. Both must look like the source.
+  async function originals() {
+    const extras = droppedPngChunks.map(([type, content]) => pngChunk(type, content));
+    const wide = await renderFixture(2000, 1000), photo = await renderFixture(320, 700, 'image/jpeg');
+    const cases = [
+      ['plain', quadrantPng(), true], ['204800 bytes', photoPngOfSize(204_800), true], ['1920 px', quadrantPng({ width: 1920, height: 40 }), true],
+      ['3000000 pixels', quadrantPng({ width: 1875, height: 1600 }), true], ['metadata', quadrantPng({ before: extras, after: extras }), true],
+      ['16-bit', quadrantPng({ depth: 16 }), true], ['interlaced', quadrantPng({ interlace: 1 }), true], ['palette', quadrantPng({ color: 3 }), true],
+      ['gAMA only', quadrantPng({ before: [gammaChunk] }), true], ['cHRM only', quadrantPng({ before: [chromaChunk] }), true],
+      ['gAMA and cHRM', quadrantPng({ before: [gammaChunk, chromaChunk] }), true],
+      ['204801 bytes', photoPngOfSize(204_801), false], ['1921 px', quadrantPng({ width: 1921, height: 40 }), false], ['2000x1000', wide, false],
+      ['1920x1600', quadrantPng({ width: 1920, height: 1600 }), false], ['1920x1563', quadrantPng({ width: 1920, height: 1563 }), false],
+      ['iCCP', quadrantPng({ before: [iccpChunk()] }), false], ['cICP', quadrantPng({ before: [cicpChunk] }), false],
+      ['eXIf rotated', quadrantPng({ before: [exifChunk(6)] }), false], ['bad text CRC', (() => { const bytes = quadrantPng({ before: extras }); bytes[45] ^= 1; return bytes; })(), false],
+      ['jpeg', photo, false, 'image/jpeg']
+    ];
+    const draw = (a, b) => page.evaluate(async files => {
+      const [a, b] = await Promise.all(files.map(async data => {
+        const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(data), char => char.charCodeAt(0))]), { imageOrientation: 'from-image' });
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height), ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        const at = (x, y) => [...ctx.getImageData(Math.floor(bitmap.width * x), Math.floor(bitmap.height * y), 1, 1).data];
+        return { size: [bitmap.width, bitmap.height], corners: [at(.25, .25), at(.75, .25), at(.25, .75), at(.75, .75)], all: ctx.getImageData(0, 0, bitmap.width, bitmap.height).data };
+      }));
+      const same = a.all.length === b.all.length && a.all.every((value, i) => value === b.all[i]);
+      return { from: a.size, to: b.size, corners: a.corners, same, drift: Math.max(...a.corners.flat().map((value, i) => Math.abs(value - b.corners.flat()[i]))) };
+    }, [a, b].map(bytes => bytes.toString('base64')));
+    await page.evaluate(() => {
+      const append = FormData.prototype.append;
+      FormData.prototype.append = function (name, value, ...rest) {
+        if (name === 'image') window.testUpload = value;
+        return append.call(this, name, value, ...rest);
+      };
+    });
+    for (const [name, bytes, asIs, mime = 'image/png'] of cases) {
+      db.exec('DELETE FROM image_rates');
+      await selectFile(bytes, mime);
+      await ready.waitFor();
+      const reply = page.waitForResponse(response => response.url().endsWith('/threads/' + room + '/images') && response.request().method() === 'POST');
+      await send.click();
+      const response = await reply;
+      assert.equal(response.status(), 201, name);
+      await strip.waitFor({ state: 'hidden' });
+      const posted = Buffer.from(await page.evaluate(async () => [...new Uint8Array(await window.testUpload.arrayBuffer())]));
+      assert.equal(posted.equals(bytes), asIs, name);
+      const [image] = (await response.json()).message.attachments;
+      const stored = Buffer.from(await (await api('/images/' + image.image_id)).arrayBuffer());
+      const look = await draw(bytes, stored);
+      // The profile and the rotation really change the source, so an equal result proves they were applied.
+      if (['iCCP', 'cICP'].includes(name)) assert.ok(look.corners[0][0] > 210 && look.corners[0][1] < 30, name + ' profile ' + look.corners[0]);
+      if (name === 'eXIf rotated') assert.deepEqual(look.corners[0].slice(0, 3), [40, 40, 200], name);
+      if (asIs) assert.ok(look.same && image.mime === 'image/png', name + ' pixels');
+      else if (name !== '204801 bytes') assert.ok(look.drift <= (image.mime === 'image/png' ? 2 : 12), name + ' look ' + JSON.stringify(look));
+      if (image.mime === 'image/png') assert.ok(pngChunkTypes(stored).every(type => ['IHDR', 'PLTE', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'pHYs', 'IDAT', 'IEND'].includes(type)), name);
+      for (const [type, content] of droppedPngChunks) assert.equal(stored.includes(content), false, name + ' ' + type);
+      assert.equal(stored.includes(privateMetadata), false, name);
+      assert.ok(Math.max(...look.to) <= 1920 && look.to[0] * look.to[1] <= 3_000_000 && stored.length <= 204_800, name);
+      console.log(`  ${asIs ? 'original' : 'redrawn '} ${name}: ${bytes.length} B ${look.from.join('x')} -> ${image.mime} ${stored.length} B ${look.to.join('x')}${asIs ? ', same pixels' : ', drift ' + look.drift}`);
+    }
+    const broken = quadrantPng({ width: 200, height: 200 }), start = broken.indexOf('IDAT');
+    const undecodable = Buffer.concat([broken.subarray(0, start - 4), pngChunk('IDAT', Buffer.concat([Buffer.from([0x78, 0x9c]), Buffer.alloc(60, 0xff)])), pngChunk('IEND', Buffer.alloc(0))]);
+    for (const [name, bytes, text] of [['animated', photoPng({ animated: true }), '정적 PNG 또는 JPEG'],
+      ['undecodable', undecodable, '읽을 수 없습니다'], ['trailing data', Buffer.concat([quadrantPng(), Buffer.from(privateMetadata)]), '읽을 수 없습니다']]) {
+      await selectFile(bytes);
+      await error.filter({ hasText: text }).waitFor();
+      assert.equal(await strip.isVisible(), false, name);
+      console.log('  refused  ' + name);
+    }
   }
   try {
     const login = await context.request.post(base + '/api/v1/session', { headers: { Origin: base }, data: { access_key: accessKey } });
@@ -293,12 +363,25 @@ async function screenshots(width, height, variant) {
       await locale.selectOption(lang);
       assert.equal(await attach.getAttribute('aria-label'), label);
       await shot('V10-' + lang);
+      await page.evaluate(() => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([new Uint8Array(64 * 1024 * 1024 + 1)], 'large.png', { type: 'image/png' }));
+        document.querySelector('.chat-panel').dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true }));
+      });
+      await error.filter({ hasText: lang === 'en' ? 'exceeds the 200 KiB limit' : '超过 200 KiB' }).waitFor();
+      await shot('V05-oversized-' + lang);
     }
     await select('검수 에이전트');
     await caption.fill('Existing DM text');
     await send.click();
     await page.locator('.bubble').filter({ hasText: 'Existing DM text' }).waitFor();
     await shot('V10-dm');
+    if (width !== 390) {
+      await locale.selectOption('ko');
+      await select('사진 검수 작업방');
+      await attach.waitFor();
+      await originals();
+    }
     assert.deepEqual(errors, []);
     console.log(`${variant}: V01–V10 passed`);
   } finally { await context.close(); await application.close(); }
