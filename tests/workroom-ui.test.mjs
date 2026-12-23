@@ -88,3 +88,13 @@ test('receipt-pending wake states, reasons, and hold reasons localize to natural
   assert.equal(localizeHoldReason('evidence_access_lost'), '인계 근거 열람 권한 상실');
   assert.equal(localizeHoldReason('evidence_mismatch'), '인계 근거 해시 불일치');
 });
+
+test('workroom flow strip is height-capped and scrolls so the team chat stays visible', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../public/workroom.css', import.meta.url), 'utf8');
+  const base = css.match(/\.workroom-pipeline\s*\{([^}]*)\}/)?.[1] ?? '';
+  assert.match(base, /max-height:\s*min\(\s*\d+px\s*,\s*\d+vh\s*\)/, 'desktop flow strip needs a max-height');
+  assert.match(base, /overflow-y:\s*auto/, 'desktop flow strip must scroll instead of pushing the chat');
+  const mobile = css.slice(css.indexOf('@media (max-width: 800px)'));
+  assert.match(mobile, /\.workroom-pipeline\s*\{[^}]*max-height:\s*min\(\s*\d+px\s*,\s*\d+vh\s*\)/, 'mobile flow strip needs a tighter max-height');
+});

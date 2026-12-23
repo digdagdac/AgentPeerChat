@@ -32,6 +32,12 @@
   background-size: 16px 16px;
   border-bottom: 1px solid var(--wr-line-soft);
   padding: 10px 18px 8px;
+  /* Many parallel stages stack vertically. Cap the flow strip and scroll it so the
+     team chat below always keeps most of the room height. */
+  max-height: min(180px, 26vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 .workroom-pipeline[hidden] { display: none !important; }
 .wr-track {
@@ -302,7 +308,7 @@
   .workroom-tabs { padding: 0 4px; gap: 0; justify-content: space-between; overflow-x: auto; }
   .wr-tab { padding: 8px 6px; font-size: 11.5px; gap: 4px; flex: 0 1 auto; }
   .wr-tab-mobile-only { display: inline-flex; }
-  .workroom-pipeline { padding: 6px 8px; }
+  .workroom-pipeline { padding: 6px 8px; max-height: min(116px, 18vh); }
   .workroom-pipeline .wr-ring { width: 34px; height: 34px; font-size: 12px; }
   .workroom-pipeline .wr-corner { width: 15px; height: 15px; font-size: 9px; }
   .workroom-pipeline .wr-node { min-width: 72px; padding: 2px 6px; gap: 2px; }
