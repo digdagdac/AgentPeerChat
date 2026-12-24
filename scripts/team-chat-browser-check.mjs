@@ -2,6 +2,7 @@
 //   node scripts/team-chat-browser-check.mjs <chromium|firefox|webkit> [outputDirectory]
 // TEAM_CHAT_ASSETS serves another copy of public/ (for a before/after run), TEAM_CHAT_OLD_ASSETS the
 // release that an already installed app starts from, TEAM_CHAT_EXECUTABLE a browser outside Playwright's cache.
+// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,press.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -80,7 +81,7 @@ try {
   browser = await playwright[engine].launch({ executablePath: process.env.TEAM_CHAT_EXECUTABLE || undefined });
   const viewport = { width: 1280, height: 720 };
   async function open({ hash = '', init, size = viewport, context, at = main } = {}) {
-    context ??= await browser.newContext({ viewport: size, locale: 'ko-KR' });
+    context ??= await browser.newContext({ viewport: size, locale: 'ko-KR' }); context.setDefaultTimeout(10000);
     await context.addInitScript(() => { try { localStorage.setItem('agentgram.language', 'ko'); } catch {} });
     if (init) await context.addInitScript(init);
     const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message)); page.errors = errors;
@@ -89,31 +90,53 @@ try {
   const signIn = options => open({ ...options, hash: '#access_key=' + ownerKey });
   const listed = page => page.waitForFunction(n => document.querySelectorAll('.thread-item').length >= n, titles.length, { timeout: 8000 }).then(() => true, () => false);
   const view = page => page.evaluate(() => {
-    const shown = node => !!node && node.getClientRects().length > 0, list = document.querySelector('#message-list'), box = list.getBoundingClientRect();
+    const shown = node => !!node && node.getClientRects().length > 0, list = document.querySelector('#message-list');
+    if (!list) return { list: [], ids: [], bodyShown: false, height: 0, visibleBubbles: 0, latestShown: false, page: document.title };
+    const box = list.getBoundingClientRect();
     const rows = [...list.querySelectorAll('.message')], bubbles = rows.filter(row => { const r = row.querySelector('.bubble').getBoundingClientRect(); return Math.min(r.bottom, box.bottom, innerHeight) - Math.max(r.top, box.top, 0) >= 12; });
     return { list: [...document.querySelectorAll('.thread-item strong')].map(n => n.textContent).sort(), listShown: shown(document.querySelector('#thread-list')), title: document.querySelector('#chat-title').textContent,
-      ids: rows.map(row => row.dataset.messageId), bodyShown: shown(list), height: Math.round(box.height), visibleBubbles: bubbles.length, search: document.querySelector('#thread-search').value, login: shown(document.querySelector('#onboarding')) };
+      ids: rows.map(row => row.dataset.messageId), bodyShown: shown(list), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight), height: Math.round(box.height), visibleBubbles: bubbles.length, latestShown: rows.length > 0 && bubbles.includes(rows.at(-1)), search: document.querySelector('#thread-search').value, login: shown(document.querySelector('#onboarding')) };
   });
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   async function compare(name, page, id = room, { list = true } = {}) {
     const wanted = await messagesOf(id);
-    await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 8000 }).catch(() => {});
+    await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 15000 }).catch(() => {});
     await sleep(300); const seen = await view(page);
-    const listOk = !list || same(seen.list, titles), bodyOk = same(seen.ids, wanted) && seen.bodyShown && seen.visibleBubbles > 0 && seen.height >= 120;
-    record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
+    const listOk = !list || same(seen.list, titles), bodyOk = same(seen.ids, wanted) && seen.bodyShown && seen.latestShown && seen.height >= 120;
+    record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, latestShown: seen.latestShown, ...(seen.latestShown ? {} : { below: seen.below }), ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(seen.page ? { page: seen.page } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
     await page.screenshot({ path: join(out, name.replace(/[^a-z0-9]+/gi, '-') + '.png') });
   }
   const pick = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first().click();
-  const step = async (name, action) => { try { await action(); } catch (error) { const last = browser.contexts().flatMap(c => c.pages()).at(-1); record(name, false, { error: error.message.split('\n')[0], view: await last?.evaluate(() => document.querySelector('.chat-active').innerText.slice(0, 200)).catch(() => null) }); } };
+  const step = async (name, action) => { try { await action(); } catch (error) { record(name, false, { error: error.message.split('\n')[0] }); } };
 
   const flow = async () => {
   const page = await signIn({ at: cut }); await listed(page);
   await step('new profile', async () => { await pick(page, '합성 팀 대화'); await compare('new profile', page); });
   await step('live message', async () => { await sleep(1500); await say(room, '새 메시지 도착', agents[1].key); await compare('live message', page); });
   await step('reload', async () => { await page.reload(); await listed(page); await compare('reload', page); });
-  await step('reconnect', async () => {
+  // The second cut hits a page that is still loading.
+  for (const name of ['reconnect', 'reconnect while loading']) await step(name, async () => {
+    if (name !== 'reconnect') { await page.reload(); await listed(page); }
     cut.down = true; for (const socket of cut.sockets) socket.destroy(); await sleep(500);
-    cut.down = false; await say(room, '끊긴 동안 온 메시지', agents[2].key); await compare('reconnect', page);
+    cut.down = false; await say(room, '끊긴 동안 온 메시지', agents[2].key); await compare(name, page);
+  });
+  await step('server back after a failed load', async () => {
+    cut.down = true; for (const socket of cut.sockets) socket.destroy(); await page.reload().catch(() => {}); await sleep(1500);
+    cut.down = false; await compare('server back after a failed load', page);
+    if (!(await page.locator('#message-list').count())) {
+      await page.click('#offline-retry'); await sleep(3000);
+      record('retry button on the offline page', await page.locator('#message-list').count() > 0);
+      await page.goto('about:blank'); await page.goto(cut.base + '/#thread=' + room);
+    }
+    await listed(page);
+  });
+  await step('reading older messages', async () => {
+    const list = page.locator('#message-list'); await list.evaluate(node => { node.scrollTop -= 1500; }); await sleep(500);
+    const before = await list.evaluate(node => node.scrollTop); await say(room, '읽는 동안 온 메시지', agents[3].key); await sleep(1500);
+    const after = await list.evaluate(node => node.scrollTop), jump = await page.locator('#jump-latest').isVisible();
+    record('reading older messages', before === after && jump && !(await view(page)).latestShown, { before, after, jump });
+    // Press the left part: the button must stay under the pointer until the release.
+    if (jump) await page.click('#jump-latest', { position: { x: 12, y: 12 } }); await compare('jump to latest', page);
   });
   await step('direct chat', async () => { await pick(page, '합성 도츠'); await compare('direct chat', page, dm); });
   await step('reload after search', async () => {
@@ -164,15 +187,19 @@ try {
     if (!previous) return;
     const at = await origin(); at.assets = previous;
     await step('installed app after a release', async () => {
-      const app = await signIn({ at }); await listed(app); await pick(app, '합성 고정 방');
+      const app = await signIn({ at }); await listed(app); await sleep(1500); await pick(app, '합성 고정 방');
       const controlled = await app.evaluate(async () => { if (!('serviceWorker' in navigator)) return false; for (let i = 0; i < 40 && !navigator.serviceWorker.controller; i++) await new Promise(done => setTimeout(done, 100)); return !!navigator.serviceWorker.controller; });
       const caches = () => app.evaluate(async () => 'caches' in window ? caches.keys() : []);
-      const before = await caches(); at.assets = current; await app.reload(); await sleep(2500); await listed(app); await compare('installed app after a release', app, still);
+      const before = await caches(); at.assets = current; await app.reload();
+      // The app reloads itself once the new service worker takes over.
+      for (let i = 0; i < 40; i++) { const names = await caches().catch(() => []); if (names.length === 1 && names[0] !== before[0]) break; await sleep(250); }
+      await sleep(1000); await listed(app); await compare('installed app after a release', app, still);
       const after = await caches(); record('old app cache is replaced', controlled && before.length === 1 && after.length === 1 && before[0] !== after[0], { controlled, before, after });
       await app.reload(); await listed(app); await compare('installed app second open', app, still); await app.context().close();
     });
   };
-  await Promise.all([flow(), background(), sizes(), fresh(), release(), press()].filter(Boolean).map(group => group.catch(error => record('group', false, { error: error.message }))));
+  const groups = { flow, background, sizes, fresh, release, press }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  await Promise.all(only.map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
 } finally {
   await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }
   await writeFile(join(out, 'results.json'), JSON.stringify({ engine, version: browser?.version(), assets: current, results }, null, 2));
