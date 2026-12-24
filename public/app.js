@@ -72,10 +72,15 @@ const workroom=createWorkroomUI({
   }
 });
 const replyLimit=createReplyLimitStrip({api:(path,options)=>api(path,options),t,root:$('#reply-limit'),isOwner:()=>state.me?.kind==='owner',nameOf:humanName});
-$('#jump-latest').addEventListener('click',()=>{const list=$('#message-list');list.scrollTop=list.scrollHeight;$('#jump-latest').hidden=true;});
+$('#jump-latest').addEventListener('click',()=>{const list=$('#message-list');atLatest=true;list.scrollTop=list.scrollHeight;$('#jump-latest').hidden=true;});
 $('#message-list').addEventListener('scroll',()=>{const list=$('#message-list');if(list.scrollHeight-list.scrollTop-list.clientHeight<100)$('#jump-latest').hidden=true;});
 $('#show-archived').addEventListener('change',renderThreads);
 
+// The flow strip, a banner or the keyboard can shrink the list after it was scrolled to the end.
+// A scroll event that arrives before the observer still describes the old height, so it does not count.
+let atLatest = true, listHeight = 0;
+$('#message-list').addEventListener('scroll', () => { const list = $('#message-list'); if (list.clientHeight === listHeight) atLatest = list.scrollHeight - list.scrollTop - list.clientHeight < 100; });
+new ResizeObserver(() => { const list = $('#message-list'); listHeight = list.clientHeight; if (atLatest) list.scrollTop = list.scrollHeight; }).observe($('#message-list'));
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $('#toast').hidden = true; }, 4500); }
 async function api(path, options = {}) {
   const { method = 'GET', data, key, formData } = options;
@@ -403,7 +408,13 @@ function showView(view) {
 }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => showView(button.dataset.view)));
 $('#thread-search').addEventListener('input', renderThreads);
+// Replacing a row between press and release loses its click, so a redraw waits for the release.
+let listPressed = false, listStale = false;
+$('#thread-list').addEventListener('pointerdown', () => { listPressed = true; });
+for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { if (listPressed) setTimeout(() => { listPressed = false; if (listStale) renderThreads(); }); });
 function renderThreads() {
+  if (listPressed) { listStale = true; return; }
+  listStale = false;
   $('#thread-count').textContent = String(state.threads.length);
   const scope = state.threads.filter(thread=>{const archived=archivedConversation(thread,state.principals);return $('#show-archived').checked||!archived;});
   $('#thread-count').textContent = String(scope.length);
@@ -429,7 +440,7 @@ let selection = 0;
 async function selectThread(threadId) {
   $('#conversations').classList.add('chat-open');
   photos.clear();
-  composer.select(threadId); $('#jump-latest').hidden=true;
+  composer.select(threadId); $('#jump-latest').hidden=true; atLatest = true;
   try{localStorage.setItem('agentpeerchat.last-thread.'+state.me.id,threadId);}catch{}
   history.replaceState(null,'',location.pathname+location.search+'#thread='+encodeURIComponent(threadId));
   state.selected = threadId; state.currentThread = null; state.messages = []; state.cursor = '0'; state.receiptCounts.clear(); state.receivingCheckedAt = 0; $('#chat-receiving').textContent = '';
@@ -567,7 +578,7 @@ async function messageReceipts(message) {
 function renderMessages(forceScroll=false) {
   if(!state.currentThread)return;
   photos.retain(state.messages);
-  const list=$('#message-list'),scroll=list.scrollTop,atBottom=list.scrollHeight-scroll-list.clientHeight<100;
+  const list=$('#message-list'),scroll=list.scrollTop,atBottom=atLatest;
   const previousCount=list.querySelectorAll('.message').length;list.replaceChildren();
   if(!state.messages.length){const empty=el('div','conversation-start');empty.append(conversationAvatar(state.currentThread),el('h2','',chatName(state.currentThread,state.me.id)),el('p','',t(state.currentThread.image_upload_enabled === true ? 'Start the conversation with a text message or a PNG or JPEG photo.' : 'A fresh conversation. Send the first message.')));list.append(empty);}
   let previousDay,previous;

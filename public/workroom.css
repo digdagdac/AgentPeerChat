@@ -110,6 +110,16 @@
 .wr-arrow-line.warn::after { border-left-color: var(--wr-warn); }
 .wr-arrow-label { font-size: 10px; color: var(--wr-muted); white-space: nowrap; }
 
+/* A short window takes height from the flow strip first, then scrolls the column.
+   It never squeezes the open tab. --app-height also follows the on-screen keyboard. */
+.chat-active { overflow-y: auto; }
+.workroom-pipeline { flex-shrink: 1; min-height: 64px; }
+.message-list, .workroom-pane { min-height: clamp(120px, calc(var(--app-height, 100dvh) - 440px), 240px); }
+@media (max-height: 560px) {
+  .chat-header { height: 60px; min-height: 60px; padding-block: 8px; }
+  .wr-non-transition-hint { display: none; }
+}
+
 /* Center Tabs (Desktop 3 tabs, Mobile 4 tabs) */
 .workroom-tabs {
   display: flex; align-items: center; gap: 4px; padding: 0 24px;
@@ -140,7 +150,7 @@
 
 /* Center Tab Panes (Artifacts / Activity) */
 .workroom-pane {
-  flex: 1; min-height: 0; overflow-y: auto; padding: 16px 28px 24px;
+  flex: 1; overflow-y: auto; padding: 16px 28px 24px;
   display: flex; flex-direction: column; gap: 10px;
 }
 .workroom-pane[hidden] { display: none !important; }

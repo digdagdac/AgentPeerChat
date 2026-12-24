@@ -122,7 +122,8 @@ export function createChatSync({
     if (timer) schedule();
   }
   return {
-    start() { stop(); active = true; return requestRefresh(); },
+    // The first load also runs in a tab that starts hidden: enter() needs the list to reopen a room.
+    start() { stop(); active = true; return requestRefresh({background:true}); },
     stop, refresh: requestRefresh, pushRefresh: () => requestRefresh({background:true}), availabilityChanged, setRealtime, snapshot
   };
 }
