@@ -85,6 +85,16 @@ test('hidden tabs pause polling and returning to the tab refreshes immediately',
   assert.equal(f.delay(), 30000);
 });
 
+test('a tab that starts hidden loads once, then waits to be shown before polling', async () => {
+  const f = fixture(); f.env.visible = false;
+  await f.sync.start();
+  assert.equal(f.env.calls, 1);
+  assert.equal(f.timers.size, 0);
+  f.env.visible = true; f.sync.availabilityChanged(); await settle();
+  assert.equal(f.env.calls, 2);
+  assert.equal(f.timers.size, 1);
+  f.sync.stop();
+});
 test('offline startup waits for connectivity and does not poll until also visible', async () => {
   const f = fixture();
   f.env.online = false;

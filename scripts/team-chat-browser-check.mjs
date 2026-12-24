@@ -1,0 +1,183 @@
+// Compares the team chat on screen with the API in one browser engine, against an isolated local Worker.
+//   node scripts/team-chat-browser-check.mjs <chromium|firefox|webkit> [outputDirectory]
+// TEAM_CHAT_ASSETS serves another copy of public/ (for a before/after run), TEAM_CHAT_OLD_ASSETS the
+// release that an already installed app starts from, TEAM_CHAT_EXECUTABLE a browser outside Playwright's cache.
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import * as playwright from 'playwright';
+
+const engine = process.argv[2] ?? 'chromium', out = resolve(process.argv[3] ?? join(tmpdir(), 'agentpeerchat-team-chat', engine));
+const current = resolve(process.env.TEAM_CHAT_ASSETS ?? 'public'), previous = process.env.TEAM_CHAT_OLD_ASSETS && resolve(process.env.TEAM_CHAT_OLD_ASSETS);
+const work = await mkdtemp(join(tmpdir(), 'agentpeerchat-team-chat-')), secret = randomBytes(24).toString('hex');
+await mkdir(out, { recursive: true });
+const wrangler = resolve('node_modules/wrangler/bin/wrangler.js'), env = { ...process.env, WRANGLER_SEND_METRICS: 'false' };
+const freePort = async () => { const s = net.createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const { port } = s.address(); await new Promise(r => s.close(r)); return port; };
+const run = args => new Promise((done, fail) => { const child = spawn(process.execPath, [wrangler, ...args], { env, stdio: 'ignore' }); child.on('exit', code => code ? fail(Error(`wrangler ${args[0]} exited ${code}`)) : done()); });
+await run(['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', join(work, 'd1')]);
+const upstream = await freePort(), inspector = await freePort();
+const worker = spawn(process.execPath, [wrangler, 'dev', '--ip', '127.0.0.1', '--port', String(upstream), '--inspector-port', String(inspector), '--persist-to', join(work, 'd1'), '--var', `SETUP_SECRET:${secret}`, '--show-interactive-dev-session=false'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+let workerLog = ''; for (const stream of [worker.stdout, worker.stderr]) stream.on('data', data => { workerLog += data; });
+
+// One origin in front of the Worker: it can swap releases, cut the network and record failed requests.
+// Each group of checks gets its own origin, so the groups can run side by side.
+const types = { js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', html: 'text/html; charset=utf-8', png: 'image/png', webmanifest: 'application/manifest+json' };
+const gateways = [];
+async function origin() {
+const proxy = { assets: current, down: false, sockets: new Set() };
+const gateway = http.createServer(async (request, response) => {
+  if (proxy.down) { request.socket.destroy(); return; }
+  const path = new URL(request.url, 'http://local').pathname;
+  if (!path.startsWith('/api/')) {
+    const name = path === '/' ? 'index.html' : path.slice(1), type = types[name.split('.').at(-1)];
+    if (type && !name.includes('..')) try { const bytes = await readFile(join(proxy.assets, name)); response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=0, must-revalidate' }); response.end(bytes); return; } catch {}
+    response.writeHead(404); response.end(); return;
+  }
+  const forward = http.request({ host: '127.0.0.1', port: upstream, path: request.url, method: request.method, headers: request.headers }, reply => { response.writeHead(reply.statusCode, reply.headers); reply.pipe(response); });
+  forward.on('error', () => response.destroy()); request.pipe(forward);
+});
+gateway.on('upgrade', (request, socket, head) => {
+  if (proxy.down) { socket.destroy(); return; }
+  const peer = net.connect(upstream, '127.0.0.1', () => { peer.write(`${request.method} ${request.url} HTTP/1.1\r\n${request.rawHeaders.reduce((text, value, i) => text + value + (i % 2 ? '\r\n' : ': '), '')}\r\n`); peer.write(head); socket.pipe(peer).pipe(socket); });
+  proxy.sockets.add(socket); socket.on('close', () => { proxy.sockets.delete(socket); peer.destroy(); }); socket.on('error', () => peer.destroy()); peer.on('error', () => socket.destroy());
+});
+await new Promise(done => gateway.listen(0, '127.0.0.1', done)); gateways.push(gateway);
+proxy.base = `http://127.0.0.1:${gateway.address().port}`; return proxy;
+}
+const direct = `http://127.0.0.1:${upstream}`, main = await origin(), cut = await origin(), sleep = ms => new Promise(done => setTimeout(done, ms));
+const results = [];
+const record = (name, ok, detail = {}) => { results.push({ name, ok: !!ok, ...detail }); console.log(`${ok ? 'PASS' : 'FAIL'} ${engine} ${name} ${JSON.stringify(detail)}`); };
+
+let browser;
+try {
+  for (let i = 0; ; i++) { try { if ((await fetch(direct + '/api/v1/status')).ok) break; } catch {} if (i > 150) throw Error('Worker did not start: ' + workerLog.slice(-1500)); await sleep(200); }
+  const api = async (path, { method, body, key = ownerKey } = {}) => {
+    const response = await fetch(direct + '/api/v1' + path, { method: method ?? (body ? 'POST' : 'GET'), headers: { ...(key ? { Authorization: 'Bearer ' + key } : {}), 'Idempotency-Key': crypto.randomUUID(), ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
+    const value = await response.json(); if (!response.ok) throw Error(`${path} ${response.status} ${JSON.stringify(value)}`); return value;
+  };
+  let ownerKey; ownerKey = (await api('/setup', { key: null, body: { name: '합성 소유자', setup_secret: secret } })).access_key;
+  const agents = []; for (const name of ['합성 도츠', '합성 피클', '합성 그록', '합성 부이']) { const made = await api('/agents', { body: { name } }); agents.push({ id: made.principal.id, key: made.token.token }); }
+  const say = (thread_id, content, key) => api('/messages', { key, body: { thread_id, type: 'text', content } });
+  const room = (await api('/threads', { body: { title: '합성 팀 대화', members: agents.map(a => a.id) } })).thread.id;
+  const plain = (await api('/threads', { body: { title: '합성 일반 방', members: agents.slice(0, 2).map(a => a.id) } })).thread.id;
+  const dm = (await api('/threads', { body: { kind: 'direct', members: [agents[0].id] } })).thread.id;
+  for (let i = 1; i <= 120; i++) await say(room, `팀 대화 ${i}\n확인용 **합성** 본문입니다.`, i % 3 ? agents[i % 4].key : undefined);
+  await say(plain, '일반 방 본문'); await say(dm, 'DM 본문');
+  await api(`/threads/${room}/lead`, { method: 'PUT', body: { principal_id: agents[0].id, allowed_task_kinds: ['build'], assignment_limit: 50, reset_period: 'day' } });
+  await api(`/threads/${room}/plan`, { body: { text: '병렬 합성 작업', tasks: Array.from({ length: 8 }, (_, i) => ({ title: `병렬 단계 ${i + 1}`, kind: 'build', assignee_id: agents[i % 4].id })) } });
+  const messagesOf = async id => { const all = []; let after = '0', page; do { page = await api(`/threads/${id}?after=${after}&limit=100`); all.push(...page.items); after = page.next_cursor; } while (page.has_more); return all.map(m => m.id); };
+  // Same 8 parallel stages, never written to again, for the groups that only read.
+  const still = (await api('/threads', { body: { title: '합성 고정 방', members: agents.map(a => a.id) } })).thread.id;
+  for (let i = 1; i <= 30; i++) await say(still, `고정 방 ${i}\n확인용 **합성** 본문입니다.`, i % 3 ? agents[i % 4].key : undefined);
+  await api(`/threads/${still}/plan`, { body: { text: '병렬 합성 작업', tasks: Array.from({ length: 8 }, (_, i) => ({ title: `병렬 단계 ${i + 1}`, kind: 'build', assignee_id: agents[i % 4].id })) } });
+  const me = (await api('/me')).principal.id;
+  const titles = (await api('/threads?after=0&limit=100')).items.map(t => t.kind === 'direct' ? t.participants.filter(p => p.id !== me).map(p => p.name).join(', ') : t.title).sort();
+
+  browser = await playwright[engine].launch({ executablePath: process.env.TEAM_CHAT_EXECUTABLE || undefined });
+  const viewport = { width: 1280, height: 720 };
+  async function open({ hash = '', init, size = viewport, context, at = main } = {}) {
+    context ??= await browser.newContext({ viewport: size, locale: 'ko-KR' });
+    await context.addInitScript(() => { try { localStorage.setItem('agentgram.language', 'ko'); } catch {} });
+    if (init) await context.addInitScript(init);
+    const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message)); page.errors = errors;
+    await page.goto(at.base + '/' + hash); return page;
+  }
+  const signIn = options => open({ ...options, hash: '#access_key=' + ownerKey });
+  const listed = page => page.waitForFunction(n => document.querySelectorAll('.thread-item').length >= n, titles.length, { timeout: 8000 }).then(() => true, () => false);
+  const view = page => page.evaluate(() => {
+    const shown = node => !!node && node.getClientRects().length > 0, list = document.querySelector('#message-list'), box = list.getBoundingClientRect();
+    const rows = [...list.querySelectorAll('.message')], bubbles = rows.filter(row => { const r = row.querySelector('.bubble').getBoundingClientRect(); return Math.min(r.bottom, box.bottom, innerHeight) - Math.max(r.top, box.top, 0) >= 12; });
+    return { list: [...document.querySelectorAll('.thread-item strong')].map(n => n.textContent).sort(), listShown: shown(document.querySelector('#thread-list')), title: document.querySelector('#chat-title').textContent,
+      ids: rows.map(row => row.dataset.messageId), bodyShown: shown(list), height: Math.round(box.height), visibleBubbles: bubbles.length, search: document.querySelector('#thread-search').value, login: shown(document.querySelector('#onboarding')) };
+  });
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  async function compare(name, page, id = room, { list = true } = {}) {
+    const wanted = await messagesOf(id);
+    await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 8000 }).catch(() => {});
+    await sleep(300); const seen = await view(page);
+    const listOk = !list || same(seen.list, titles), bodyOk = same(seen.ids, wanted) && seen.bodyShown && seen.visibleBubbles > 0 && seen.height >= 120;
+    record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
+    await page.screenshot({ path: join(out, name.replace(/[^a-z0-9]+/gi, '-') + '.png') });
+  }
+  const pick = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first().click();
+  const step = async (name, action) => { try { await action(); } catch (error) { const last = browser.contexts().flatMap(c => c.pages()).at(-1); record(name, false, { error: error.message.split('\n')[0], view: await last?.evaluate(() => document.querySelector('.chat-active').innerText.slice(0, 200)).catch(() => null) }); } };
+
+  const flow = async () => {
+  const page = await signIn({ at: cut }); await listed(page);
+  await step('new profile', async () => { await pick(page, '합성 팀 대화'); await compare('new profile', page); });
+  await step('live message', async () => { await sleep(1500); await say(room, '새 메시지 도착', agents[1].key); await compare('live message', page); });
+  await step('reload', async () => { await page.reload(); await listed(page); await compare('reload', page); });
+  await step('reconnect', async () => {
+    cut.down = true; for (const socket of cut.sockets) socket.destroy(); await sleep(500);
+    cut.down = false; await say(room, '끊긴 동안 온 메시지', agents[2].key); await compare('reconnect', page);
+  });
+  await step('direct chat', async () => { await pick(page, '합성 도츠'); await compare('direct chat', page, dm); });
+  await step('reload after search', async () => {
+    await pick(page, '합성 팀 대화'); await page.fill('#thread-search', '일반'); await sleep(200); await page.reload(); await sleep(2500);
+    await compare('reload after search', page); await page.fill('#thread-search', '');
+  });
+  await step('reselect after another tab', async () => {
+    // Selecting the open room again keeps its current tab. Recorded, not judged.
+    await page.click('[data-wr-tab="activity"]'); await pick(page, '합성 팀 대화'); await sleep(500);
+    record('reselect after another tab', true, { chatShown: (await view(page)).bodyShown });
+  });
+  await page.context().close();
+  };
+
+  // The page starts in a background tab or a prerender and is shown later.
+  const background = () => step('opened in background', async () => {
+    const first = await signIn(); await listed(first); await pick(first, '합성 고정 방'); await sleep(500); const context = first.context(); await first.close();
+    const hidden = await open({ context, init: () => { let value = true; Object.defineProperty(document, 'hidden', { get: () => value, configurable: true }); Object.defineProperty(document, 'visibilityState', { get: () => value ? 'hidden' : 'visible', configurable: true }); window.showPage = () => { value = false; document.dispatchEvent(new Event('visibilitychange')); }; } });
+    await sleep(1500); await hidden.evaluate(() => window.showPage()); await listed(hidden); await compare('opened in background', hidden, still); await context.close();
+  });
+
+  const sizes = async () => {
+    const sized = await signIn(); await listed(sized); await pick(sized, '합성 고정 방'); await sized.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 });
+    for (const [width, height] of [[1920, 1080], [1366, 768], [1280, 720], [1280, 600], [1024, 500], [900, 420], [390, 844], [390, 664], [375, 553], [360, 480], [844, 390]]) await step(`size ${width}x${height}`, async () => {
+      await sized.setViewportSize({ width, height }); await sleep(200);
+      const parts = await sized.evaluate(() => Object.fromEntries([...document.querySelector('#chat-active').children].filter(n => n.getClientRects().length).map(n => [n.id || n.className, Math.round(n.getBoundingClientRect().height)])));
+      await compare(`size ${width}x${height}`, sized, still); results.at(-1).parts = parts;
+      const composer = await sized.locator('#message-text').evaluate(n => { n.scrollIntoView({ block: 'nearest' }); const r = n.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; });
+      record(`composer reachable ${width}x${height}`, composer); await sized.evaluate(() => { document.querySelector('#chat-active').scrollTop = 0; });
+    });
+    await sized.context().close();
+  };
+  const fresh = async () => {
+    for (let i = 1; i <= 6; i++) await step(`fresh sign-in ${i}`, async () => {
+      const page = await signIn(); await listed(page); await pick(page, '합성 고정 방'); await compare(`fresh sign-in ${i}`, page, still);
+      await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); await page.context().close();
+    });
+  };
+  // A sync can redraw the list while the button is held down. The press must still open the room.
+  const press = () => step('press during a list refresh', async () => {
+    const page = await signIn(); await listed(page); await sleep(1500);
+    const box = await page.locator('.thread-item').filter({ hasText: '합성 고정 방' }).boundingBox();
+    await page.mouse.move(box.x + 60, box.y + 30); await page.mouse.down();
+    const redrawn = page.waitForResponse(response => response.url().includes('/api/v1/threads?')); await page.evaluate(() => window.dispatchEvent(new Event('online'))); await redrawn; await sleep(600);
+    await page.mouse.up(); await compare('press during a list refresh', page, still); await page.context().close();
+  });
+  const release = async () => {
+    if (!previous) return;
+    const at = await origin(); at.assets = previous;
+    await step('installed app after a release', async () => {
+      const app = await signIn({ at }); await listed(app); await pick(app, '합성 고정 방');
+      const controlled = await app.evaluate(async () => { if (!('serviceWorker' in navigator)) return false; for (let i = 0; i < 40 && !navigator.serviceWorker.controller; i++) await new Promise(done => setTimeout(done, 100)); return !!navigator.serviceWorker.controller; });
+      const caches = () => app.evaluate(async () => 'caches' in window ? caches.keys() : []);
+      const before = await caches(); at.assets = current; await app.reload(); await sleep(2500); await listed(app); await compare('installed app after a release', app, still);
+      const after = await caches(); record('old app cache is replaced', controlled && before.length === 1 && after.length === 1 && before[0] !== after[0], { controlled, before, after });
+      await app.reload(); await listed(app); await compare('installed app second open', app, still); await app.context().close();
+    });
+  };
+  await Promise.all([flow(), background(), sizes(), fresh(), release(), press()].filter(Boolean).map(group => group.catch(error => record('group', false, { error: error.message }))));
+} finally {
+  await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }
+  await writeFile(join(out, 'results.json'), JSON.stringify({ engine, version: browser?.version(), assets: current, results }, null, 2));
+  await sleep(500); await rm(work, { recursive: true, force: true }).catch(() => {});
+}
+const failed = results.filter(r => !r.ok).length;
+console.log(`${engine}: ${results.length - failed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
