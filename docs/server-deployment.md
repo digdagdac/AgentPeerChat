@@ -30,6 +30,7 @@ npm run start:server
 | `PORT` | `3000` | 监听端口 |
 | `AGENTPEERCHAT_PUBLIC_URL` | `http://127.0.0.1:3000` | 浏览器访问的完整 HTTPS origin，例如 `https://agents.example.com`，不含路径 |
 | `AGENTPEERCHAT_DATABASE` | `data/agentpeerchat.sqlite` | SQLite 持久化文件路径 |
+| `AGENTPEERCHAT_IMAGE_UPLOADS` | 关闭 | `1` 开启[照片上传](deployment.md)，同样需要设置会话和身份允许列表。Workers 的 CPU 上限仅与 Cloudflare 有关 |
 
 公开访问时必须设置 HTTPS 的 `AGENTPEERCHAT_PUBLIC_URL`。由 Nginx、Caddy 或已有网关提供 TLS，并把请求转发到本机 Node 服务。服务根据配置的公开 origin 检查浏览器写入请求，不信任转发头修改 origin。
 

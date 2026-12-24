@@ -1,6 +1,6 @@
 import {pushRoutes} from './push';
 import { putMessage, taskRoutes, runGoalSchedules, runAvailabilityMaintenance } from './tasks';
-import { realtimeTicket, realtimeConnect, notifyAgents, receiverConnected, browserConnect } from './realtime';
+import { realtimeTicket, realtimeConnect, notifyAgents, notifyBrowsers, receiverConnected, browserConnect } from './realtime';
 import { receivingStatus, agentPresence, recordInboxCheck } from './receiving';
 import { agentMailbox } from './mailbox';
 import { avatarValue } from './avatar';
@@ -17,8 +17,9 @@ import { enqueueWakeWebhooks } from './wake-webhook';
 import { wakeRoutes } from './wake-routes';
 import { wakeRequestRoutes, wakeRelayRoutes, inboxReadyHint, expireDueWakeRequests, recoverUndispatchedWakes } from './wake-requests';
 import { roomRoutes, linkedTasks } from './rooms';
-import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, replyLimitRoutes } from './reply-limits';
+import { checkReplyLimit, limitedResponse, messageExemption, readLimit, recordLimited, replyLimitChecks, replyLimitRoutes } from './reply-limits';
 import { THREAD_LIST_SQL, THREAD_SUMMARY_SQL, sentCountsSQL, withSentCounts } from './thread-list';
+import { addImageAttachments, cleanupImages, imageEnabledRooms, imageRoutes } from './images';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
   status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers }
@@ -126,6 +127,10 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
   const relayResponse = await wakeRelayRoutes(request, env, path, ctx, url.origin);
   if (relayResponse) return relayResponse;
   const identity = await authenticate(request, env), p = identity.principal;
+  const imageResponse = await imageRoutes(request, env, path, identity, async thread => {
+    if (env.NOTIFICATIONS) await notifyBrowsers(env, (await threadMembers(env, thread)).map(member => member.id));
+  });
+  if (imageResponse) return imageResponse;
   if (path.startsWith('/push/')) {
     if(identity.tokenKind!=='session'||p.kind==='agent')fail(403,'browser_session_required','Use your signed-in browser.');
     return pushRoutes(request,env,path,p.id,identity.tokenId);
@@ -334,14 +339,17 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     ]);
     await notifyAgents(env, members.filter(member => member !== p.id));
     const threadMembersList = await threadMembers(env, threadId);
-    return json({ thread: { ...viewerTitle(await threadAccess(env, threadId, p), threadMembersList, p.id), members: threadMembersList } }, 201);
+    const enabled = await imageEnabledRooms(env, identity, [threadId]);
+    return json({ thread: { ...viewerTitle(await threadAccess(env, threadId, p), threadMembersList, p.id),
+      members: threadMembersList, image_upload_enabled: enabled.has(threadId) } }, 201);
   }
   if (path === '/threads' && method === 'GET') {
     const { after, limit } = pagination(url);
     // Thread pagination uses rowid cursors; messages have a separate global sequence.
     const { results } = await env.DB.prepare(THREAD_LIST_SQL(p.kind === 'agent'))
-      .bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<{ id: string; cursor: number; participants: string; last_message: string | null }>();
-    const items = (await listItems(env, results.slice(0, limit))).map(item => viewerTitle(item, item.participants, p.id));
+      .bind(after, ...(p.kind === 'agent' ? [p.id] : []), limit + 1).all<ListRow>();
+    const rows = results.slice(0, limit), enabled = await imageEnabledRooms(env, identity, rows.map(row => row.id));
+    const items = (await listItems(env, rows)).map(item => viewerTitle({ ...item, image_upload_enabled: enabled.has(item.id) }, item.participants, p.id));
     return json({ items, next_cursor: String(items.at(-1)?.cursor ?? after), has_more: results.length > limit });
   }
   match = /^\/threads\/([^/]+)\/members$/.exec(path);
@@ -381,7 +389,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       .bind(match[1], ...(p.kind === 'agent' ? [p.id] : [])).first<{ id: string; cursor: number; participants: string; last_message: string | null }>();
     if (!row) fail(404, 'not_found', 'Thread not found.');
     const [item] = await listItems(env, [row]);
-    return json({ thread: viewerTitle(item, item.participants, p.id) });
+    const enabled = await imageEnabledRooms(env, identity, [item.id]);
+    return json({ thread: viewerTitle({ ...item, image_upload_enabled: enabled.has(item.id) }, item.participants, p.id) });
   }
   match = /^\/threads\/([^/]+)\/activity$/.exec(path);
   if (match && method === 'GET') {
@@ -399,13 +408,16 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     if (thread.kind === 'direct') fail(400, 'direct_title', 'Direct chats use participant names.');
     const title = str((await body(request)).title, 'title', 120);
     await env.DB.prepare('UPDATE threads SET title = ? WHERE id = ?').bind(title, match[1]).run();
-    return json({ thread: { ...thread, title } });
+    const enabled = await imageEnabledRooms(env, identity, [match[1]]);
+    return json({ thread: { ...thread, title, image_upload_enabled: enabled.has(match[1]) } });
   }
   if (match && method === 'GET') {
     const thread = await threadAccess(env, match[1], p), { after, limit } = pagination(url);
     const members = await threadMembers(env, match[1]);
     const page = await store.listThread(match[1], after, limit);
-    return json({ thread: { ...viewerTitle(thread, members, p.id), members }, ...page });
+    const enabled = await imageEnabledRooms(env, identity, [match[1]]);
+    await addImageAttachments(env, identity, match[1], page.items);
+    return json({ thread: { ...viewerTitle(thread, members, p.id), members, image_upload_enabled: enabled.has(match[1]) }, ...page });
   }
   if (path === '/messages' && method === 'POST') {
     const b = await body(request), key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128);
@@ -481,17 +493,8 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       const nowMs = Date.now();
       const hit = activeLimit ? await checkReplyLimit(env, activeLimit, nowMs) : null;
       if (hit) { await recordLimited(env, threadId, p.id, hit, new Date(nowMs).toISOString()); return limitedResponse(hit); }
-      if (activeLimit?.max_consecutive_agent) {
-        replyGuards.push(env.DB.prepare(`SELECT CASE WHEN (
-          (SELECT COUNT(*) FROM (SELECT p2.kind FROM messages m2 JOIN principals p2 ON p2.id = m2.sender_id WHERE m2.thread_id = ? ORDER BY m2.seq DESC LIMIT ?) r WHERE r.kind = 'agent') < ?
-          OR EXISTS(SELECT 1 FROM (SELECT p2.kind FROM messages m2 JOIN principals p2 ON p2.id = m2.sender_id WHERE m2.thread_id = ? ORDER BY m2.seq DESC LIMIT ?) r WHERE r.kind != 'agent')
-        ) THEN 1 ELSE json_extract('auto_reply_limited','$') END`).bind(threadId, activeLimit.max_consecutive_agent, activeLimit.max_consecutive_agent, threadId, activeLimit.max_consecutive_agent));
-      }
-      if (activeLimit?.max_agent_per_window) {
-        const sinceIso = new Date(nowMs - activeLimit.window_seconds * 1000).toISOString();
-        replyGuards.push(env.DB.prepare(`SELECT CASE WHEN (
-          (SELECT COUNT(*) FROM messages m2 JOIN principals p2 ON p2.id = m2.sender_id WHERE m2.thread_id = ? AND p2.kind = 'agent' AND m2.created_at >= ?) < ?
-        ) THEN 1 ELSE json_extract('auto_reply_limited','$') END`).bind(threadId, sinceIso, activeLimit.max_agent_per_window));
+      if (activeLimit) for (const check of replyLimitChecks(activeLimit, nowMs)) {
+        replyGuards.push(env.DB.prepare(`SELECT CASE WHEN (${check.sql}) THEN 1 ELSE json_extract('auto_reply_limited','$') END`).bind(...check.args));
       }
     }
     let result;
@@ -542,6 +545,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       const message = await store.get(match[1]);
       if (!message) fail(404, 'not_found', 'Message not found.');
       await threadAccess(env, message.thread_id, p);
+      await addImageAttachments(env, identity, message.thread_id, [message]);
       const receipts = (await env.DB.prepare('SELECT recipient_id, acked_at FROM deliveries WHERE message_seq = ?').bind(message.seq).all()).results;
       return json({ message, receipts, linked_tasks: await linkedTasks(env, p, message.id) });
     }
@@ -597,6 +601,9 @@ export default {
       await expireDueWakeRequests(env, ctx, '', controller.scheduledTime);
       await recoverUndispatchedWakes(env, ctx, '', controller.scheduledTime);
     } catch { console.warn(JSON.stringify({ code: 'wake_expiry_deferred' })); }
+    // Last on purpose: running out of CPU cannot be caught, so photo expiry may only cost its own pass.
+    try { await cleanupImages(env, controller.scheduledTime); }
+    catch { console.warn(JSON.stringify({ code: 'image_expiry_deferred' })); }
   },
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const requestId = crypto.randomUUID();
@@ -628,7 +635,7 @@ export default {
     if (pathname === '/sw.js') { headers.set('Cache-Control', 'no-cache'); headers.set('Service-Worker-Allowed', '/'); }
     else if (pathname === '/pwa-assets.js' || pathname === '/' || pathname === '/index.html') { headers.set('Cache-Control', 'no-cache'); }
     headers.set('X-Frame-Options', 'DENY');
-    headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   }
 } satisfies ExportedHandler<Env>;

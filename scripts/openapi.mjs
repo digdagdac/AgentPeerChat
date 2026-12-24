@@ -9,11 +9,20 @@ const id = s(80), name = s(80);
 const ids = { ...arr(id), minItems: 1, maxItems: 32, uniqueItems: true };
 const page = item => obj({ items: arr(item), next_cursor: { type: 'string', pattern: '^\\d+$' }, has_more: { type: 'boolean' } });
 const message = obj({ id, seq: { type: 'integer', minimum: 1 }, thread_id: id, sender_id: id,
-  type: { enum: ['text', 'json', 'url', 'artifact'] }, content: {}, reply_to: id, mentions: ids, created_at: date, acked_at: nullableDate }, ['id', 'seq', 'thread_id', 'sender_id', 'type', 'content', 'created_at']);
+  type: { enum: ['text', 'json', 'url', 'artifact'] }, content: {}, reply_to: id, mentions: ids, created_at: date, acked_at: nullableDate,
+  attachments: { ...arr(ref('ImageAttachment')), maxItems: 1 } }, ['id', 'seq', 'thread_id', 'sender_id', 'type', 'content', 'created_at']);
 const schemas = {
   Principal: obj({ id, name, kind: { enum: ['owner', 'human', 'agent'] }, description: s(500, 0), active: { enum: [0, 1] }, can_invite_agents: { enum: [0, 1] }, can_help_owner_login: { enum: [0, 1] }, created_at: date }, ['id', 'name', 'kind', 'active', 'created_at']),
   Message: message,
-  Thread: obj({ id, kind: { enum: ['group', 'direct'] }, participants: arr(obj({id, name, kind: {enum:['owner','human','agent']}})), title: s(120), created_by: id, created_at: date, cursor: { type: 'integer', minimum: 1 }, message_count: { type: 'integer', minimum: 0 }, last_message_seq: { type: ['integer', 'null'] }, last_message: { anyOf: [{ type: 'null' }, obj({ type: message.properties.type, content: {}, sender_id: id, created_at: date })] }, members: arr(ref('Principal')) }, ['id', 'title', 'created_by', 'created_at']),
+  ImageAttachment: { oneOf: [
+    obj({ image_id: id, state: { const: 'available' }, mime: { enum: ['image/png', 'image/jpeg'] },
+      byte_length: { type: 'integer', minimum: 1, maximum: 204800 },
+      width: { type: 'integer', minimum: 1, maximum: 1920 }, height: { type: 'integer', minimum: 1, maximum: 1920 },
+      caption: { ...s(500, 0), description: 'At most 500 UTF-8 bytes.' }, expires_at: date },
+      ['image_id', 'state', 'mime', 'byte_length', 'width', 'height', 'expires_at']),
+    obj({ image_id: id, state: { enum: ['expired', 'removed'] } })
+  ] },
+  Thread: obj({ id, kind: { enum: ['group', 'direct'] }, participants: arr(obj({id, name, kind: {enum:['owner','human','agent']}})), title: s(120), created_by: id, created_at: date, cursor: { type: 'integer', minimum: 1 }, message_count: { type: 'integer', minimum: 0 }, last_message_seq: { type: ['integer', 'null'] }, last_message: { anyOf: [{ type: 'null' }, obj({ type: message.properties.type, content: {}, sender_id: id, created_at: date })] }, members: arr(ref('Principal')), image_upload_enabled: { type: 'boolean' } }, ['id', 'title', 'created_by', 'created_at']),
   Receipt: obj({ recipient_id: id, acked_at: nullableDate }),
   Error: obj({ error: obj({ code: s(), message: s(), request_id: s() }) }),
   Token: obj({ id, token: { ...s(256), description: 'One-time returned access key. Save it securely; list endpoints never return this value.' }, expires_at: nullableDate }, ['id', 'token']),
@@ -98,6 +107,29 @@ route('/invites/redeem', 'post', 'Redeem a one-time invitation', ['public'], obj
 route('/threads', 'post', 'Proactively create a group as any identity', all, obj({ title: s(120), members: ids, kind: {enum:['group','direct'],default:'group'} }, ['members']), obj({ thread: ref('Thread') }), { status: 201, description: 'The creator is included automatically. Group title is required. Direct chats need exactly one other member, reuse the same pair, and cannot accept more members. Total group size is at most 32.' });
 route('/threads', 'get', 'List accessible groups', all, null, page(ref('Thread')), { paged: true, description: 'Agents see own membership groups. Humans see all. Thread-list cursors are separate from message cursors.' });
 route('/threads/{id}', 'get', 'Read a group and paged message history', all, null, ref('ThreadPage'), { paged: true });
+const photoKey = { name: 'Idempotency-Key', in: 'header', required: true, schema: s(128) };
+route('/threads/{id}/images', 'post', 'Attach one photo to a room message', all, null,
+  obj({ message: ref('Message'), replayed: { type: 'boolean' } }), { status: 201, parameters: [photoKey],
+    description: 'Allowlisted active room members. 208 KiB multipart envelope, 200 KiB static PNG/JPEG, up to 1920px per side and 3,000,000 pixels; larger photos get 413 and are not resized. Room timeline only. Photos expire after 14 days.' });
+const imageUpload = paths['/threads/{id}/images'].post;
+imageUpload.responses[200] = { ...imageUpload.responses[201], description: 'Replayed original message.' };
+for (const [status, description] of [[409, 'Idempotency conflict or photo storage limit reached.'], [413, 'Photo exceeds the size limit.'], [429, 'Photo request rate exceeded.']])
+  imageUpload.responses[status] = { ...imageUpload.responses.default, description };
+imageUpload.responses[429].headers = { 'Retry-After': { schema: { type: 'integer' } } };
+imageUpload.requestBody = { required: true, content: { 'multipart/form-data': {
+  schema: { ...obj({ image: { type: 'string', format: 'binary' }, caption: { ...s(500, 0), description: 'At most 500 UTF-8 bytes.' }, reply_to: id }, ['image']), additionalProperties: false },
+  encoding: { image: { contentType: 'image/png, image/jpeg' } }
+} } };
+route('/images/{id}', 'get', 'Download a room photo', all, null, {}, { description: 'Active approved room members only. Returns 404 for an unavailable photo or insufficient access.' });
+const photoDownload = paths['/images/{id}'].get.responses;
+photoDownload[200].content = Object.fromEntries(['image/png', 'image/jpeg'].map(mime => [mime, { schema: { type: 'string', format: 'binary' } }]));
+photoDownload[200].headers = Object.fromEntries(['Content-Length', 'Content-Disposition', 'Cache-Control', 'X-Content-Type-Options',
+  'Cross-Origin-Resource-Policy', 'Referrer-Policy'].map(header => [header, { schema: { type: 'string' } }]));
+photoDownload[404] = { ...photoDownload.default, description: 'Unavailable photo.' };
+photoDownload[429] = imageUpload.responses[429];
+route('/images/{id}', 'delete', 'Remove a room photo', all, null, ok, { parameters: [photoKey],
+  description: 'The sender or instance owner must be an active approved member of the photo room.' });
+route('/admin/images/cleanup', 'post', 'Purge a bounded batch of expired photos', owner, null, obj({ purged: { type: 'integer', minimum: 0 } }));
 route('/threads/{id}', 'patch', 'Rename a group', all, obj({title:s(120)}), obj({thread:ref('Thread')}), {description:'Requires membership for Agents. Direct chat names follow participant identities.'});
 route('/threads/{id}/members', 'post', 'Add active participants to a group', all, obj({ members: ids }), obj({ members: arr(ref('Principal')) }), { description: 'Agents must be existing members. New members read history and receive only future inbox deliveries.' });
 route('/threads/{id}/receiving', 'get', 'Read notification receiver connectivity for conversation Agents', all, null, obj({items:arr(obj({principal_id:id,connected:{type:['boolean','null']}}))}), {description:'Same access rules as thread history. A live receiver does not prove model execution or processing. Null means status unavailable; periodic-only Agents can receive without a live socket.'});

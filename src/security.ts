@@ -21,14 +21,7 @@ export const BROWSER_COOKIE_MAX_AGE = 400 * 86400;
 export const browserSessionToken = (request: Request) => request.headers.get('Cookie')?.split(';').map(s => s.trim()).find(s => s.startsWith('ag_session='))?.slice(11);
 
 export interface Identity { principal: Principal; tokenId: string; tokenKind: 'access' | 'session' }
-export async function authenticate(request: Request, env: Env): Promise<Identity> {
-  const auth = request.headers.get('Authorization');
-  const cookie = browserSessionToken(request);
-  const token = auth ? (/^Bearer (\S+)$/.exec(auth)?.[1] ?? '') : cookie;
-  if (!token) fail(401, 'unauthorized', 'Sign in or provide a Bearer access key.');
-  const row = await env.DB.prepare(`SELECT p.*, t.id AS token_id, t.kind AS token_kind FROM tokens t
-    JOIN principals p ON p.id = t.principal_id
-    WHERE t.hash = ? AND t.revoked_at IS NULL AND p.active = 1
+export const validToken = `t.revoked_at IS NULL AND p.active = 1
     AND (t.expires_at IS NULL OR t.expires_at > ?)
     AND (t.parent_id IS NULL OR EXISTS (SELECT 1 FROM tokens parent WHERE parent.id = t.parent_id
       AND parent.revoked_at IS NULL AND (parent.expires_at IS NULL OR parent.expires_at > ?)))
@@ -37,7 +30,15 @@ export async function authenticate(request: Request, env: Env): Promise<Identity
       AND EXISTS (SELECT 1 FROM principals issuer WHERE issuer.id = g.issuer_id
         AND issuer.active = 1 AND issuer.can_help_owner_login = 1)
       AND EXISTS (SELECT 1 FROM tokens issuer_key WHERE issuer_key.id = g.issuer_token_id
-        AND issuer_key.revoked_at IS NULL AND (issuer_key.expires_at IS NULL OR issuer_key.expires_at > ?))))`)
+        AND issuer_key.revoked_at IS NULL AND (issuer_key.expires_at IS NULL OR issuer_key.expires_at > ?))))`;
+export async function authenticate(request: Request, env: Env): Promise<Identity> {
+  const auth = request.headers.get('Authorization');
+  const cookie = browserSessionToken(request);
+  const token = auth ? (/^Bearer (\S+)$/.exec(auth)?.[1] ?? '') : cookie;
+  if (!token) fail(401, 'unauthorized', 'Sign in or provide a Bearer access key.');
+  const row = await env.DB.prepare(`SELECT p.*, t.id AS token_id, t.kind AS token_kind FROM tokens t
+    JOIN principals p ON p.id = t.principal_id
+    WHERE t.hash = ? AND ${validToken}`)
     .bind(await hash(token), new Date().toISOString(), new Date().toISOString(), new Date().toISOString())
     .first<Principal & { token_id: string; token_kind: Identity['tokenKind'] }>();
   if (!row) fail(401, 'unauthorized', 'Access key is invalid, expired, or revoked.');

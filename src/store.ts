@@ -1,20 +1,20 @@
 import type { Message, MessageStore, NewMessage, Page } from './types';
 
-type Row = Omit<Message, 'content' | 'mentions'> & { content: string; mentions?: string; request_hash?: string };
+export type MessageRow = Omit<Message, 'content' | 'mentions'> & { content: string; mentions?: string; request_hash?: string };
 // Bound serialized item content as well as item count. The API envelope and thread
 // metadata are additional; a single oversized legacy item still makes progress.
 const PAGE_ITEM_BYTES = 256 * 1024;
 const encoder = new TextEncoder();
-const decode = (row: Row): Message => {
+export const decodeMessage = (row: MessageRow): Message => {
   const { request_hash: _hash, reply_to, mentions, ...message } = row;
   const targets: string[] = JSON.parse(mentions || '[]');
   return { ...message, ...(reply_to ? { reply_to } : {}), ...(targets.length ? { mentions: targets } : {}), content: JSON.parse(row.content) };
 };
-function page(rows: Row[], cursor: number, limit: number): Page<Message> {
+function page(rows: MessageRow[], cursor: number, limit: number): Page<Message> {
   const items: Message[] = [];
   let bytes = 2; // JSON array brackets.
   for (const row of rows.slice(0, limit)) {
-    const item = decode(row), itemBytes = encoder.encode(JSON.stringify(item)).byteLength + (items.length ? 1 : 0);
+    const item = decodeMessage(row), itemBytes = encoder.encode(JSON.stringify(item)).byteLength + (items.length ? 1 : 0);
     if (items.length && bytes + itemBytes > PAGE_ITEM_BYTES) break;
     items.push(item);
     bytes += itemBytes;
@@ -31,7 +31,7 @@ export class D1MessageStore implements MessageStore {
 
   async put(m: NewMessage, guards: D1PreparedStatement[] = []): Promise<{ message: Message; replayed: boolean }> {
     const existing = await this.db.prepare('SELECT * FROM messages WHERE sender_id = ? AND idempotency_key = ?')
-      .bind(m.sender_id, m.idempotency_key).first<Row>();
+      .bind(m.sender_id, m.idempotency_key).first<MessageRow>();
     if (existing) return this.replay(existing, m);
     const statements: D1PreparedStatement[] = [...guards];
     if (m.assignmentEventSeq !== undefined) {
@@ -89,7 +89,7 @@ export class D1MessageStore implements MessageStore {
     catch (error) {
       // A concurrent retry may have won. D1 rolls the entire batch back on failure.
       const raced = await this.db.prepare('SELECT * FROM messages WHERE sender_id = ? AND idempotency_key = ?')
-        .bind(m.sender_id, m.idempotency_key).first<Row>();
+        .bind(m.sender_id, m.idempotency_key).first<MessageRow>();
       if (raced) return this.replay(raced, m);
       if (error instanceof Error && error.message.includes('executor_reply_exists')) throw new ExecutorReplyExists();
       if (error instanceof Error && error.message.includes('auto_reply_limited')) throw new ReplyLimitExceeded();
@@ -98,14 +98,14 @@ export class D1MessageStore implements MessageStore {
     return { message: (await this.get(m.id))!, replayed: false };
   }
 
-  private replay(row: Row, m: NewMessage) {
+  private replay(row: MessageRow, m: NewMessage) {
     if (row.request_hash !== m.request_hash) throw new IdempotencyConflict();
-    return { message: decode(row), replayed: true };
+    return { message: decodeMessage(row), replayed: true };
   }
 
   async get(id: string) {
-    const row = await this.db.prepare('SELECT * FROM messages WHERE id = ?').bind(id).first<Row>();
-    return row ? decode(row) : null;
+    const row = await this.db.prepare('SELECT * FROM messages WHERE id = ?').bind(id).first<MessageRow>();
+    return row ? decodeMessage(row) : null;
   }
 
   async listInbox(principal: string, cursor: number, limit: number, includeAcked: boolean) {
@@ -113,13 +113,13 @@ export class D1MessageStore implements MessageStore {
       JOIN messages m ON m.seq = d.message_seq
       WHERE d.recipient_id = ? AND d.message_seq > ? ${includeAcked ? '' : 'AND d.acked_at IS NULL'}
       AND NOT EXISTS(SELECT 1 FROM executor_owned_deliveries o WHERE o.message_seq=d.message_seq AND o.principal_id=d.recipient_id)
-      ORDER BY d.message_seq ASC LIMIT ?`).bind(principal, cursor, limit + 1).all<Row>();
+      ORDER BY d.message_seq ASC LIMIT ?`).bind(principal, cursor, limit + 1).all<MessageRow>();
     return page(results, cursor, limit);
   }
 
   async listThread(thread: string, cursor: number, limit: number) {
     const { results } = await this.db.prepare('SELECT * FROM messages WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
-      .bind(thread, cursor, limit + 1).all<Row>();
+      .bind(thread, cursor, limit + 1).all<MessageRow>();
     return page(results, cursor, limit);
   }
 

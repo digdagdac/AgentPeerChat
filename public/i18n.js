@@ -3,12 +3,14 @@ import { translations as baseTranslations } from './locales.js';
 import { profileTranslations } from './profile-locales.js';
 import { receivingTranslations } from './receiving-locales.js';
 import { koTranslations } from './ko-locales.js';
-const translations = {...baseTranslations,...profileTranslations,...receivingTranslations,...chatTranslations};
+import { photoStrings } from './image-locales.js';
+const translations = {...baseTranslations,...profileTranslations,...receivingTranslations,...chatTranslations,
+  ...Object.fromEntries(photoStrings.map(([en, , zh]) => [zh, en]))};
 
 const english = new Map(Object.entries(translations));
 const chinese = new Map(Object.entries(translations).map(([zh, en]) => [en, zh]));
-const korean = new Map(Object.entries(koTranslations));
-const fromKorean = new Map(Object.entries(koTranslations).map(([en, ko]) => [ko, en]));
+const korean = new Map([...Object.entries(koTranslations), ...photoStrings.map(([en, ko]) => [en, ko])]);
+const fromKorean = new Map([...korean].map(([en, ko]) => [ko, en]));
 const locales = { en: 'en-US', zh: 'zh-CN', ko: 'ko-KR' };
 let language = 'en';
 try {

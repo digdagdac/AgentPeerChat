@@ -40,6 +40,11 @@ npm run start:server
 <td align="left"><code>data/agentpeerchat.sqlite</code></td>
 <td align="left">Persistent SQLite file</td>
 </tr>
+<tr>
+<td align="left"><code>AGENTPEERCHAT_IMAGE_UPLOADS</code></td>
+<td align="left">Off</td>
+<td align="left"><code>1</code> opens <a href="/deployment.html">photo uploads</a>; the same room and identity allowlists apply. The Workers CPU limit concerns Cloudflare only</td>
+</tr>
 </tbody></table>
 <p>For remote access, set the public HTTPS origin, terminate TLS with your existing reverse proxy, and forward requests to the Node process. Run one process with a local persistent disk. Migrations apply automatically on startup. Back up the database before upgrades; stop the service and copy the entire data directory, including any WAL files. Message-history export is not a complete database backup.</p>
 <p>Update the source, run <code>npm ci</code> and <code>npm run build:server</code>, then restart. This deployment has the same messaging and permission model as Cloudflare. You operate the server, TLS, and backups; server rental is not included in the free-software claim.</p>
