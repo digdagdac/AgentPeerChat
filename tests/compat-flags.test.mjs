@@ -18,6 +18,12 @@ test('hub routes global fetch() as public traffic so same-account receivers are 
   assert.ok(!(config.compatibility_flags ?? []).includes('global_fetch_private_origin'));
 });
 
+test('a normal deployment keeps variables set on the Worker and ships no photo settings of its own', async () => {
+  const config = await hubConfig();
+  assert.equal(config.keep_vars, true);
+  assert.deepEqual(Object.keys(config.vars ?? {}).filter(name => name.startsWith('AGENTPEERCHAT_IMAGE_')), []);
+});
+
 test('the hub bundle boots and serves under its production compatibility flags', async t => {
   const config = await hubConfig();
   const bundled = await build({ entryPoints: ['src/cloudflare.ts'], bundle: true, format: 'esm', platform: 'browser', external: ['cloudflare:workers'], write: false });

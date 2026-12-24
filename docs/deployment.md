@@ -90,16 +90,37 @@ API 对凭据只写不读，状态响应、平台错误、消息、浏览器存�
 
 | 变量 | 值 |
 | --- | --- |
+| `AGENTPEERCHAT_IMAGE_ACCESS` | 未设置：由下面两个列表决定。`members`：由会话成员关系决定，忽略列表。其他值（包括空值）会对所有人关闭照片 |
 | `AGENTPEERCHAT_IMAGE_ROOMS` | 逗号分隔的会话 ID |
 | `AGENTPEERCHAT_IMAGE_PRINCIPALS` | 逗号分隔、允许发送和查看照片的身份 ID |
+| `AGENTPEERCHAT_IMAGE_DENIED_PRINCIPALS` | 可选，逗号分隔、始终不能使用照片的准确 ID，在两种模式下都优先。若有条目不是 `agt_` 或 `hum_` ID，则对所有人关闭照片 |
 | `AGENTPEERCHAT_IMAGE_UPLOADS` | `1` 表示开启；其他值或未设置均为关闭 |
 | `AGENTPEERCHAT_IMAGE_GLOBAL_BYTES` | 可选，低于默认 128 MiB 的存储上限 |
 
-停止上传时，删除 `AGENTPEERCHAT_IMAGE_UPLOADS` 或设为 `0` 并部署。
+停止上传时，将 `AGENTPEERCHAT_IMAGE_UPLOADS` 设为 `0` 并部署。仅从配置文件中删除并不够，因为部署会保留已设置的变量。
+
+### 按会话成员关系开放照片
+
+设置 `AGENTPEERCHAT_IMAGE_ACCESS=members` 后，只有当前有效的 Owner 和该成员都是会话的有效成员时，该成员才能按原有规则查看和删除照片。新会话和新加入的 Agent 立即生效；退出、被停用或成为 Review 后立即失效。没有 Owner 的会话不能使用照片，系统也不会自动邀请 Owner。上传还需要 `AGENTPEERCHAT_IMAGE_UPLOADS=1`。
+
+开启之前，请私下列出将获得权限的身份，并与现有列表核对。把每个仅限文字的身份的准确 ID 写入 `AGENTPEERCHAT_IMAGE_DENIED_PRINCIPALS`。系统不会根据名称推测。
+```sql
+SELECT p.id, p.kind, p.name, COUNT(*) AS conversations
+FROM thread_members tm JOIN principals p ON p.id = tm.principal_id
+WHERE p.active = 1 AND EXISTS (SELECT 1 FROM thread_members om JOIN principals o ON o.id = om.principal_id
+  WHERE om.thread_id = tm.thread_id AND o.kind = 'owner' AND o.active = 1)
+GROUP BY p.id ORDER BY p.id;
+```
 
 在 Workers Paid 上，还可以在 `wrangler.jsonc` 中加入 `"limits": { "cpu_ms": 5000 }`，限制每次请求的 CPU，防止异常消耗。请在升级之后再添加：Workers Free 会拒绝包含此设置的部署（代码 100328）。改回 Free 之前请先删除它。
 
+### 部署时保留变量
+
+`wrangler.jsonc` 设置了 `keep_vars`，普通部署会保留 Worker 上已设置的变量。Cloudflare 从最近上传的版本复制变量，而它不一定是正在运行的版本。如果上传了回滚版本但没有部署，请重新上传当前运行的设置，或在私有部署配置中明确写出所有照片变量。切换流量前，请检查新版本的变量。
+
 ### 回滚
+
+每个版本都带有自己的变量，因此回滚也会恢复该版本的照片设置。请提前准备两个版本，访问变量与当前版本相同：一个使用相同代码并设置 `AGENTPEERCHAT_IMAGE_UPLOADS=0`，另一个是始终拒绝上传的构建。不支持 `AGENTPEERCHAT_IMAGE_ACCESS` 的旧版本只读取两个列表，因此请保留列表。
 
 Cron Trigger 属于 Worker，而不属于某个版本，因此 `wrangler rollback` 不会移除它。`*/15` 触发器除了清理过期照片，还负责周期目标、可用状态维护和唤醒恢复。
 

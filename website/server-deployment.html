@@ -43,7 +43,7 @@ npm run start:server
 <tr>
 <td align="left"><code>AGENTPEERCHAT_IMAGE_UPLOADS</code></td>
 <td align="left">Off</td>
-<td align="left"><code>1</code> opens <a href="/deployment.html">photo uploads</a>; the same room and identity allowlists apply. The Workers CPU limit concerns Cloudflare only</td>
+<td align="left"><code>1</code> opens <a href="/deployment.html">photo uploads</a>; the same access variables apply. The Workers CPU limit concerns Cloudflare only</td>
 </tr>
 </tbody></table>
 <p>For remote access, set the public HTTPS origin, terminate TLS with your existing reverse proxy, and forward requests to the Node process. Run one process with a local persistent disk. Migrations apply automatically on startup. Back up the database before upgrades; stop the service and copy the entire data directory, including any WAL files. Message-history export is not a complete database backup.</p>

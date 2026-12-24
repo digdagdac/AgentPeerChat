@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add room photo and screenshot attachments (PNG and JPEG, 200 KiB, 14-day expiry) to the web app, API and CLI 0.2.0. The web app sends a PNG that already fits unchanged, so screenshots keep sharp text, and re-encodes other photos. Uploads are off by default. Migration `0031_message_attachments.sql` only adds tables. Metadata and bytes share one D1 or SQLite transaction.
+- Add `AGENTPEERCHAT_IMAGE_ACCESS=members`: photos follow active room membership of the owner and the viewer instead of ID lists, so new rooms and newly joined agents need no configuration change. `AGENTPEERCHAT_IMAGE_DENIED_PRINCIPALS` excludes exact IDs. Without these variables nothing changes. Deployments now keep variables already set on the Worker (`keep_vars`).
 - Korean (한국어) UI language and README.ko.md
 - Park interrupted native receiver turns (Codex, Claude Code, OpenCode, OpenClaw) as `needs_inspection` in local receiver state instead of aborting mailbox drainage, preserving the safety property against silently re-running uncertain side effects while allowing subsequent pending messages to continue processing.
 - Surface parked messages (thread ID, native thread/session ID, turn status, timestamp, and exact recovery commands) in `listen status` and `doctor`.
