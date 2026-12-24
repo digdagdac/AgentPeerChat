@@ -30,28 +30,50 @@ interface ImageRow {
   removed_at: string | null;
 }
 
-const allowList = (value?: string) => (value ?? '').split(/[\s,]+/).filter(Boolean);
-const roomAllowed = (env: Env, thread: string) => allowList(env.AGENTPEERCHAT_IMAGE_ROOMS).includes(thread);
-const principalAllowed = (env: Env, identity: Identity) => allowList(env.AGENTPEERCHAT_IMAGE_PRINCIPALS).includes(identity.principal.id);
+const idList = (value?: string) => (value ?? '').split(/[\s,]+/).filter(Boolean);
+// rooms: the listed conversations, or null for every conversation the active owner belongs to.
+interface PhotoAccess { rooms: string[] | null }
+// The only reader of the access settings. null means this viewer gets no photos anywhere.
+function photoAccess(env: Env, viewer: Identity): PhotoAccess | null {
+  const denied = idList(env.AGENTPEERCHAT_IMAGE_DENIED_PRINCIPALS);
+  if (denied.includes(viewer.principal.id) || !denied.every(value => /^(?:agt|hum)_\w+$/.test(value))) return null;
+  switch (env.AGENTPEERCHAT_IMAGE_ACCESS) {
+    case undefined: return idList(env.AGENTPEERCHAT_IMAGE_PRINCIPALS).includes(viewer.principal.id)
+      ? { rooms: idList(env.AGENTPEERCHAT_IMAGE_ROOMS) } : null;
+    case 'members': return { rooms: null };
+    default: return null;
+  }
+}
+const mayUseRoom = (access: PhotoAccess, thread: string) => !access.rooms || access.rooms.includes(thread);
 const uploadsOpen = (env: Env) => env.AGENTPEERCHAT_IMAGE_UPLOADS === '1';
 const globalCap = (env: Env) => {
   const cap = Number(env.AGENTPEERCHAT_IMAGE_GLOBAL_BYTES ?? 128 * MiB);
   return Number.isSafeInteger(cap) && cap >= 0 ? Math.min(cap, 128 * MiB) : 0;
 };
-const memberAccess = (thread: string) => `EXISTS (
+const ownerPresent = (thread: string) => `AND EXISTS (SELECT 1 FROM principals room_owner
+    JOIN thread_members om ON om.principal_id = room_owner.id AND om.thread_id = ${thread}
+    WHERE room_owner.kind = 'owner' AND room_owner.active = 1)`;
+const memberAccess = (access: PhotoAccess, thread: string) => `EXISTS (
   SELECT 1 FROM thread_members tm JOIN principals p ON p.id = tm.principal_id
   JOIN tokens t ON t.principal_id = p.id
   WHERE tm.thread_id = ${thread} AND p.id = ? AND t.id = ? AND ${validToken}
   AND NOT EXISTS (SELECT 1 FROM room_roles rr
     WHERE rr.thread_id = tm.thread_id AND rr.principal_id = p.id AND rr.role = 'review')
+  ${access.rooms ? '' : ownerPresent('tm.thread_id')}
 )`;
 const viewerArgs = (viewer: Identity, now: string) => [viewer.principal.id, viewer.tokenId, now, now, now];
+// A stored photo's own conversation decides, so GET and DELETE check the room inside SQL.
+const storedAccess = (access: PhotoAccess) =>
+  `${access.rooms ? 'i.thread_id IN (SELECT value FROM json_each(?)) AND ' : ''}${memberAccess(access, 'i.thread_id')}`;
+const storedArgs = (access: PhotoAccess, viewer: Identity, now: string) =>
+  [...(access.rooms ? [JSON.stringify(access.rooms)] : []), ...viewerArgs(viewer, now)];
 
 export async function imageEnabledRooms(env: Env, viewer: Identity, threads: string[]) {
-  if (!uploadsOpen(env) || !globalCap(env) || !principalAllowed(env, viewer)) return new Set<string>();
-  const allowed = threads.filter(thread => roomAllowed(env, thread));
+  const access = uploadsOpen(env) && globalCap(env) ? photoAccess(env, viewer) : null;
+  if (!access) return new Set<string>();
+  const allowed = threads.filter(thread => mayUseRoom(access, thread));
   if (!allowed.length) return new Set<string>();
-  const { results } = await env.DB.prepare(`SELECT value AS id FROM json_each(?) WHERE ${memberAccess('value')}
+  const { results } = await env.DB.prepare(`SELECT value AS id FROM json_each(?) WHERE ${memberAccess(access, 'value')}
     AND EXISTS (SELECT 1 FROM thread_members peer JOIN principals pp ON pp.id = peer.principal_id
       WHERE peer.thread_id = value AND pp.active = 1 AND pp.id != ?)`)
     .bind(JSON.stringify(allowed), ...viewerArgs(viewer, new Date().toISOString()), viewer.principal.id).all<{ id: string }>();
@@ -66,14 +88,15 @@ function attachment(row: ImageRow, now: string): ImageAttachment {
 }
 
 export async function addImageAttachments(env: Env, viewer: Identity, thread: string, messages: Message[]) {
-  if (!messages.length || !roomAllowed(env, thread) || !principalAllowed(env, viewer)) return;
+  const access = messages.length ? photoAccess(env, viewer) : null;
+  if (!access || !mayUseRoom(access, thread)) return;
   const ids = messages.filter(m => m.type === 'text' && m.content === '[사진 첨부]').map(m => m.id);
   if (!ids.length) return;
   const now = new Date().toISOString();
   const { results } = await env.DB.prepare(`SELECT i.image_id, i.message_id, i.sender_id, i.thread_id,
     i.mime, i.byte_length, i.width, i.height, i.caption, i.expires_at, i.removed_at
     FROM json_each(?) ids JOIN message_images i ON i.message_id = ids.value
-    WHERE i.thread_id = ? AND ${memberAccess('i.thread_id')}`)
+    WHERE i.thread_id = ? AND ${memberAccess(access, 'i.thread_id')}`)
     .bind(JSON.stringify(ids), thread, ...viewerArgs(viewer, now)).all<ImageRow>();
   const byMessage = new Map(results.map(row => [row.message_id, attachment(row, now)]));
   for (const message of messages) {
@@ -224,11 +247,12 @@ const storedImage = `FROM message_images i JOIN messages m
 async function getPhoto(request: Request, env: Env, viewer: Identity, imageId: string) {
   const origin = request.headers.get('Origin'), site = request.headers.get('Sec-Fetch-Site');
   if ((origin && origin !== new URL(request.url).origin) || site === 'cross-site' || site === 'same-site') return notFound();
-  if (!principalAllowed(env, viewer)) return notFound();
+  const access = photoAccess(env, viewer);
+  if (!access) return notFound();
   const nowMs = Date.now(), now = new Date(nowMs).toISOString();
   const active = `WHERE i.image_id = ? AND i.removed_at IS NULL AND i.purged_at IS NULL AND i.expires_at > ?
-    AND i.thread_id IN (SELECT value FROM json_each(?)) AND ${memberAccess('i.thread_id')}`;
-  const args = [imageId, now, JSON.stringify(allowList(env.AGENTPEERCHAT_IMAGE_ROOMS)), ...viewerArgs(viewer, now)];
+    AND ${storedAccess(access)}`;
+  const args = [imageId, now, ...storedArgs(access, viewer, now)];
   const rates = [rate('read-minute', viewer.principal.id, nowMs, minute, 30), rate('read-day', '', nowMs, day, 5000)];
   const cte = rateRows(rates);
   const [gate, found] = await env.DB.batch<{ found: number; retry: number | null } & Pick<ImageRow, 'mime' | 'byte_length'> & { payload: string }>([
@@ -283,15 +307,16 @@ export async function cleanupImages(env: Env, nowMs = Date.now()) {
 }
 
 async function deletePhoto(request: Request, env: Env, viewer: Identity, imageId: string, notify: (thread: string) => Promise<void>) {
-  if (!principalAllowed(env, viewer)) return notFound();
+  const access = photoAccess(env, viewer);
+  if (!access) return notFound();
   const key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128);
   const now = new Date().toISOString(), principal = viewer.principal;
   const eligible = `image_id IN (SELECT i.image_id ${storedImage} WHERE i.image_id = ?
-    AND i.thread_id IN (SELECT value FROM json_each(?)) AND ${memberAccess('i.thread_id')}
+    AND ${storedAccess(access)}
     AND (i.sender_id = ? OR EXISTS (SELECT 1 FROM principals WHERE id = ? AND kind = 'owner')))`;
-  const args = [imageId, JSON.stringify(allowList(env.AGENTPEERCHAT_IMAGE_ROOMS)), ...viewerArgs(viewer, now), principal.id, principal.id];
+  const args = [imageId, ...storedArgs(access, viewer, now), principal.id, principal.id];
   const receipt = 'SELECT image_id FROM image_delete_receipts WHERE principal_id = ? AND idempotency_key = ?';
-  const [access, previous, , , , removed] = await env.DB.batch<{ image_id: string; thread_id: string }>([
+  const [target, previous, , , , removed] = await env.DB.batch<{ image_id: string; thread_id: string }>([
     env.DB.prepare(`SELECT image_id, thread_id FROM message_images WHERE ${eligible}`).bind(...args),
     env.DB.prepare(receipt).bind(principal.id, key),
     env.DB.prepare(`INSERT OR IGNORE INTO image_delete_receipts(principal_id, idempotency_key, image_id)
@@ -299,9 +324,9 @@ async function deletePhoto(request: Request, env: Env, viewer: Identity, imageId
     ...purgeStatements(env, `${eligible} AND image_id = (${receipt}) AND expires_at > ?`,
       [...args, principal.id, key, now], now, true)
   ]);
-  if (!access.results.length) return notFound();
+  if (!target.results.length) return notFound();
   if (previous.results[0]?.image_id && previous.results[0].image_id !== imageId) return conflict();
-  if (removed.results.length) await notify(access.results[0].thread_id).catch(() => {});
+  if (removed.results.length) await notify(target.results[0].thread_id).catch(() => {});
   return json({ ok: true });
 }
 
@@ -313,8 +338,9 @@ const browserRecipients = `SELECT id FROM principals WHERE active = 1 AND (kind 
 // bytes commit in that same atomic batch, so a rejected upload stores nothing.
 async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread: string) {
   const principal = viewer.principal;
-  // The allowlists survive closing uploads, so known receipts and existing images can still be read.
-  if (!roomAllowed(env, thread) || !principalAllowed(env, viewer)) return uploadDenied();
+  // Access is separate from the upload switch, so known receipts and existing images stay readable.
+  const access = photoAccess(env, viewer);
+  if (!access || !mayUseRoom(access, thread)) return uploadDenied();
   const key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128), start = Date.now();
   const startIso = new Date(start).toISOString(), open = uploadsOpen(env);
   const fence = principal.kind === 'agent' ? request.headers.get('X-AgentPeerChat-Receiver') : null;
@@ -323,13 +349,13 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
   const leaseArgs = fence ? [principal.id, fence, start] : [];
   const attempts = [rate('attempt-hour', principal.id, start, hour, 32), rate('attempt-day', '', start, day, 800)];
   // An attempt is counted only for a member that may send here and still holds its receiver lease.
-  const attemptGuard = `${memberAccess('?')} AND ${open ? '1' : `EXISTS (${receiptSql})`} AND ${fence ? lease : '1'}`;
+  const attemptGuard = `${memberAccess(access, '?')} AND ${open ? '1' : `EXISTS (${receiptSql})`} AND ${fence ? lease : '1'}`;
   const attemptArgs = [thread, ...viewerArgs(viewer, startIso), ...(open ? [] : [principal.id, key]), ...leaseArgs];
   type Gate = { allowed: number; receipt_id: string | null; receipt_hash: string | null; lease: number;
     retry: number | null };
   const [gateResult, , limitResult] = await env.DB.batch<Gate & ReplyLimit>([
     env.DB.prepare(`${rateRows(attempts)}
-      SELECT ${memberAccess('?')} AS allowed,
+      SELECT ${memberAccess(access, '?')} AS allowed,
       (SELECT id FROM messages WHERE sender_id = ? AND idempotency_key = ?) AS receipt_id,
       (SELECT request_hash FROM messages WHERE sender_id = ? AND idempotency_key = ?) AS receipt_hash,
       ${fence ? lease : '1'} AS lease,
@@ -372,7 +398,7 @@ async function uploadPhoto(request: Request, env: Env, viewer: Identity, thread:
   const replyGate = checks.length ? `WHEN NOT (${checks.map(check => check.sql).join(' AND ')}) THEN -4` : '';
   const bindings = [thread, ...viewerArgs(viewer, now), thread, principal.id, replyTo, replyTo, thread,
     ...checks.flatMap(check => check.args), ...rates.flat(), principal.id, size, thread, size, size, cap];
-  const decision = `SELECT CASE WHEN NOT ${memberAccess('?')} OR
+  const decision = `SELECT CASE WHEN NOT ${memberAccess(access, '?')} OR
       NOT EXISTS (SELECT 1 FROM thread_members peer JOIN principals pp ON pp.id = peer.principal_id
         WHERE peer.thread_id = ? AND pp.active = 1 AND pp.id != ?) THEN -1
     WHEN ? IS NOT NULL AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ? AND thread_id = ?) THEN -2
