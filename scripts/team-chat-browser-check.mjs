@@ -239,7 +239,7 @@ try {
     const choose = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first().evaluate(node => node.click());
     const attempt = async ({ name, how }, next) => {
       const at = await origin(); at.assets = previous; const page = await signIn({ at, device }); try {
-        await listed(page); await choose(page, '합성 고정 방'); await page.waitForFunction(() => location.hash.startsWith('#thread='));
+        if (!(await listed(page))) { await page.reload(); await listed(page); } await choose(page, '합성 고정 방'); await page.waitForFunction(() => location.hash.startsWith('#thread='));
         const controlled = await page.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 8000 }).then(() => true, () => false); await sleep(300); page.errors.length = 0;
         if (how === 'only new') { if (next === current) at.from[name] = current; } else { at.assets = next; at.lose[name] = how; }
         await page.reload({ timeout: 20000 }); await listed(page); const wanted = await messagesOf(still);
