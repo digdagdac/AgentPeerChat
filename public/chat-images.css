@@ -96,7 +96,7 @@
 #image-lightbox :focus-visible, .message-image-trigger:focus-visible, #composer-image-strip :focus-visible, #attach-image-button:focus-visible {
   outline: 2px solid #a6b0ff; outline-offset: 1px;
 }
-@media (max-width: 800px) {
+@media (max-width: 800px), (max-width: 1024px) and (max-height: 480px), (pointer: coarse) and (max-height: 480px) {
   .composer-controls .composer-field { padding: 7px 5px 1px; }
   #attach-image-button, #composer-image-remove { min-width: 42px; min-height: 42px; }
   #composer-image-strip { gap: 7px; }

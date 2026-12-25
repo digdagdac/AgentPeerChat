@@ -1,7 +1,11 @@
 import {t} from './i18n.js';
+// One column: phones, and low windows such as a phone on its side. The style sheets repeat this list.
+export const ONE_COLUMN='(max-width: 800px), (max-width: 1024px) and (max-height: 480px), (pointer: coarse) and (max-height: 480px)';
+// Every pixel counts while an on-screen keyboard is open. A focused field covers browsers that resize the page for it.
+export const isShortScreen=({height,layoutHeight,oneColumn,typing})=>height<=480||oneColumn&&(height<layoutHeight-120||typing&&height<=560);
 export function createAppExperience({installButton,settingsButton,banner,showHelp,onPush,onResume,onUpdate=()=>location.reload()}){
  let deferred,registration,lastUpdateCheck=0,reloading=false;const standalone=()=>matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
- const viewport=()=>{const view=window.visualViewport,height=(view?.height||innerHeight)*(view?.scale||1);document.documentElement.style.setProperty('--app-height',`${height}px`);document.body.classList.toggle('short-screen',height<=480);document.documentElement.style.setProperty('--viewport-top',`${view?.offsetTop||0}px`);};
+ const viewport=()=>{const view=window.visualViewport,height=(view?.height||innerHeight)*(view?.scale||1);document.documentElement.style.setProperty('--app-height',`${height}px`);const covered=height<innerHeight-120,typing=!!document.activeElement?.matches?.('#chat-active textarea, #chat-active input');document.body.classList.toggle('short-screen',isShortScreen({height,layoutHeight:innerHeight,oneColumn:!!globalThis.matchMedia?.(ONE_COLUMN).matches,typing}));document.body.classList.toggle('keyboard-open',covered);document.documentElement.style.setProperty('--viewport-top',`${view?.offsetTop||0}px`);};
  const connectivity=()=>{banner.hidden=navigator.onLine!==false;banner.textContent=t('You’re offline. Your draft is saved; reconnect to send.');document.body.classList.toggle('app-offline',navigator.onLine===false);};
  const translate=()=>{installButton.title=installButton.ariaLabel=t('Install app');settingsButton.textContent=t(standalone()?'App installed':'Install app');connectivity();};
  const checkUpdate=(force=false)=>{if(!registration||navigator.onLine===false||(!force&&Date.now()-lastUpdateCheck<60000))return;lastUpdateCheck=Date.now();void registration.then(r=>r?.update?.()).catch(()=>{});};
@@ -14,6 +18,8 @@ export function createAppExperience({installButton,settingsButton,banner,showHel
   navigator.serviceWorker.addEventListener('controllerchange',()=>{if(!hadController){hadController=true;return;}if(reloading)return;reloading=true;onUpdate();});
   if(isSecureContext){lastUpdateCheck=Date.now();registration=navigator.serviceWorker.register('/sw.js',{scope:'/',updateViaCache:'none'}).catch(()=>null);}
  }
+ // Applied after the tap that moved the focus, so the button under the finger does not move away.
+ for(const type of ['focusin','focusout'])document.addEventListener(type,()=>setTimeout(viewport,250));
  viewport();translate();return {ready:()=>registration||Promise.resolve(null),checkUpdate,translate};
 }
 export function createPushClient({api,experience,language=()=> 'en'}){

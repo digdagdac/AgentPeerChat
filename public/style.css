@@ -367,7 +367,7 @@ dialog form>p{color:var(--muted);font-size:12px;line-height:1.8;margin-top:10px}
 .welcome-form{padding:40px 28px}
 .empty-facts{gap:20px}
 }
-@media(max-width:800px){:root{--topbar-height:56px}
+@media (max-width: 800px), (max-width: 1024px) and (max-height: 480px), (pointer: coarse) and (max-height: 480px){:root{--topbar-height:56px}
 .workspace-nav{display:none}
 .app-topbar{gap:8px;padding:0 10px}
 .app-topbar .menu-toggle{flex:0 0 36px;width:36px;height:36px}

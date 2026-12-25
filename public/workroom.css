@@ -139,7 +139,7 @@
 }
 .wr-tab:hover { color: var(--wr-ink); }
 .wr-tab.active, .wr-tab[aria-selected="true"] { color: var(--wr-ink); border-bottom-color: var(--wr-brand); }
-.wr-tab-mobile-only { display: none; }
+.wr-tab-mobile-only, .wr-pipeline-summary, .reply-limit-more, #chat-count { display: none; }
 [data-wr-tab-hidden="true"] { display: none !important; }
 
 /* Mobile Single Consolidated Alert Strip (ONE alert only on 390px!) */
@@ -285,7 +285,7 @@
 @media (max-width: 1080px) {
   .workroom-panel { width: 292px; flex-basis: 292px; }
 }
-@media (max-width: 800px) {
+@media (max-width: 800px), (max-width: 1024px) and (max-height: 480px), (pointer: coarse) and (max-height: 480px) {
   #toast {
     top: calc(var(--topbar-height, 56px) + 8px);
     right: auto;
@@ -294,61 +294,158 @@
     max-width: calc(100vw - 24px);
     padding: 10px 16px;
   }
-  #conversations.chat-open .chat-header {
-    height: auto;
-    min-height: 60px;
-    padding: 8px 10px;
-    gap: 6px;
-  }
-  #conversations.chat-open .group-info strong {
-    font-size: 14px;
-    line-height: 1.25;
-  }
-  #conversations.chat-open .group-info #chat-members {
-    margin-top: 2px;
-    font-size: 11px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: calc(100vw - 116px);
-  }
-  #conversations.chat-open #chat-receiving {
-    margin-top: 3px;
-    max-width: calc(100vw - 116px);
-    gap: 8px;
-    padding-right: 12px;
-    -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent);
-    mask-image: linear-gradient(90deg, #000 88%, transparent);
-  }
-  .workroom-tabs { padding: 0 4px; gap: 0; justify-content: space-between; overflow-x: auto; }
-  .wr-tab { padding: 8px 6px; font-size: 11.5px; gap: 4px; flex: 0 1 auto; }
-  .wr-tab-mobile-only { display: inline-flex; }
-  .workroom-pipeline { padding: 6px 8px; max-height: min(116px, 18vh); }
-  .workroom-pipeline .wr-ring { width: 34px; height: 34px; font-size: 12px; }
-  .workroom-pipeline .wr-corner { width: 15px; height: 15px; font-size: 9px; }
-  .workroom-pipeline .wr-node { min-width: 72px; padding: 2px 6px; gap: 2px; }
+  /* An open room has the whole screen. The app bar comes back with the list of rooms. */
+  body:has(#shell:not([hidden]) #conversations.chat-open:not([hidden])) { --topbar-height: 0px; }
+  body:has(#shell:not([hidden]) #conversations.chat-open:not([hidden])) .app-topbar { border: 0; }
+  body:has(#shell:not([hidden]) #conversations.chat-open:not([hidden])) .app-topbar > * { display: none; }
+  #conversations.chat-open .chat-header { height: 48px; min-height: 48px; padding: 2px 4px; gap: 2px; }
+  #conversations.chat-open .chat-header .icon-button { width: 44px; height: 44px; }
+  #conversations.chat-open .group-info { flex: 1; min-height: 44px; padding-inline: 4px; }
+  #conversations.chat-open .group-info > span:last-child { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+  #conversations.chat-open .group-info strong { font-size: 15px; line-height: 1.4; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #conversations.chat-open #chat-count { display: inline; flex-shrink: 0; margin: 0; font-size: 12px; color: var(--wr-muted); }
+  /* The member button lists the people with their status. */
+  #conversations.chat-open :is(#chat-members, #chat-receiving) { display: none; }
+  .thread-inspector { top: calc(48px + env(safe-area-inset-top)); }
+
+  .message-list, .workroom-pane { min-height: 240px; }
+  .message-list { padding: 4px 0 8px; }
   .workroom-pane { padding: 10px 12px 20px; }
   .workroom-manage-pane { padding: 10px 12px 24px; }
-  .wr-non-transition-hint { padding: 0 12px 6px; }
   .workroom-mobile-alert { padding: 6px 10px; font-size: 11.5px; }
   .workroom-mobile-alert:not([hidden]) { display: flex; }
   /* On mobile, right desktop sidebar stays hidden; Next action renders inside #workroom-manage-pane below tabs */
   .workroom-panel { display: none !important; }
-  .short-screen:has(#conversations.chat-open:not([hidden])) { --topbar-height: 0px; }
-  .short-screen:has(#conversations.chat-open:not([hidden])) .app-topbar > * { display: none; }
-  .short-screen #conversations.chat-open .chat-header { min-height: 48px; padding-block: 4px; }
-  .short-screen #conversations.chat-open #chat-receiving { display: none; }
-  /* Keep message actions (including Make task) reachable on 390px touch devices without hover */
-  #conversations.chat-open .message { flex-wrap: wrap; }
+
+  /* Stage flow: one line, opened by a tap. What it opens scrolls inside and leaves the chat at least 200px. */
+  .workroom-pipeline { flex-shrink: 0; min-height: 0; max-height: none; padding: 0; overflow: hidden; }
+  .wr-pipeline-summary {
+    display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; min-height: 36px; padding: 0 12px;
+    border: 0; border-radius: 0; background: transparent; color: var(--wr-ink); font-size: 12px; font-weight: 600; text-align: left;
+  }
+  .wr-pipeline-now { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wr-pipeline-count { flex-shrink: 0; color: var(--wr-muted); font-variant-numeric: tabular-nums; }
+  .workroom-pipeline .wr-track { display: none; }
+  .workroom-pipeline.is-open .wr-track {
+    display: flex; align-items: flex-start; overflow: auto; overscroll-behavior: contain; padding: 2px 8px 6px;
+    max-height: clamp(52px, calc(var(--app-height, 100dvh) - 458px), 140px);
+  }
+  .workroom-pipeline .wr-ring { width: 34px; height: 34px; font-size: 12px; }
+  .workroom-pipeline .wr-corner { width: 15px; height: 15px; font-size: 9px; }
+  .workroom-pipeline .wr-node { min-width: 72px; padding: 2px 6px; gap: 2px; }
+  .wr-non-transition-hint { display: none; margin: 0; padding: 4px 12px 6px; }
+  .wr-non-transition-hint[data-tab="manage"] { display: block; }
+
+  .workroom-tabs { padding: 0 4px; gap: 0; justify-content: space-between; overflow-x: auto; scrollbar-width: none; }
+  .wr-tab { min-height: 40px; padding: 4px 6px; font-size: 11.5px; gap: 4px; flex: 0 1 auto; }
+  .wr-tab-mobile-only { display: inline-flex; }
+
+  /* Auto-reply limit: one line on top of the composer. The button's area covers the whole line. */
+  .reply-limit { position: relative; margin: 0; padding: 0 12px; border: 0; border-top: 1px solid var(--wr-line-soft); border-radius: 0; }
+  .reply-limit-summary { flex-wrap: nowrap; height: 31px; gap: 8px; white-space: nowrap; }
+  .reply-limit-summary::before { content: ""; width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: var(--wr-muted); }
+  .reply-limit[data-state="on"] .reply-limit-summary::before { background: var(--wr-brand); }
+  .reply-limit[data-state="limited"] { background: var(--wr-warn-bg); }
+  .reply-limit[data-state="limited"] .reply-limit-summary::before { background: var(--wr-warn); }
+  .reply-limit-summary > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .reply-limit-more { display: block; }
+  :is(.reply-limit-change, .reply-limit-more) { flex-shrink: 0; margin-left: auto; height: 31px; padding: 0 2px; border: 0; background: none; color: #a6b0ff; }
+  :is(.reply-limit-change, .reply-limit-more)::after { content: ""; position: absolute; inset: 0; }
+  .reply-limit:is(.is-editing, .is-detailed) .reply-limit-summary { flex-wrap: wrap; height: auto; min-height: 31px; padding-block: 6px; white-space: normal; }
+  .reply-limit-form { margin: 0; padding-bottom: 8px; gap: 6px 10px; }
+  .reply-limit-field { flex: 1 1 84px; min-width: 0; margin: 0; }
+  .reply-limit-field input { width: 100%; min-height: 40px; font-size: 16px; }
+  .reply-limit-actions button { min-height: 40px; }
+
+  /* Composer: photo, mention, text and send share one row. A second row appears only when it has news. */
+  #conversations.chat-open .composer { margin: 0 6px max(6px, env(safe-area-inset-bottom)); }
+  .composer-controls { grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: end; row-gap: 0; padding: 6px; }
+  .composer-controls :is(#attach-image-button, #mention-button) { grid-row: 1; margin: 0; }
+  .composer-controls #attach-image-button { grid-column: 1; }
+  .composer-controls #mention-button { grid-column: 2; }
+  .composer-controls .composer-field { grid-area: 1 / 3; padding: 0 8px 3px; }
+  .composer-controls #send-button { grid-area: 1 / 4; }
+  .composer-controls #compose-feedback { grid-area: 2 / 1 / 3 / 4; padding: 2px 6px 0; }
+  .composer-controls #compose-counter { grid-area: 2 / 4; margin: 0; padding-top: 2px; }
+  .composer-controls .is-hint { display: none; }
+  .composer textarea { min-height: 36px; max-height: 84px; padding: 6px 0; line-height: 24px; overflow-y: auto; }
+  .composer textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .composer .error { padding: 0 10px 6px; font-size: 11px; line-height: 1.35; }
+  .reply-bar { height: 42px; padding: 2px 4px 2px 12px; }
+  .reply-bar .icon-button { width: 38px; height: 38px; }
+  .reply-bar span:last-child { margin-top: 1px; }
+  .mention-menu { max-height: min(240px, calc(var(--app-height, 100dvh) - 120px)); }
+  .jump-latest { position: relative; bottom: auto; left: auto; transform: none; flex-shrink: 0; align-self: center; height: 38px; margin: -46px 0 8px; }
+  .jump-latest:active:not(:disabled) { transform: none; }
+
+  #composer-image-strip { grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 8px; height: 48px; padding: 2px 4px 2px 6px; }
+  .image-preview-frame { width: 40px; height: 40px; }
+  #composer-image-retry { grid-area: 1 / 3; justify-self: end; }
+  .image-strip-description { overflow: hidden; }
+  .image-strip-description strong, .image-note-small:not([hidden]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* A message shows its text. Its buttons and "Sent" wait for a tap but stay in the page for screen readers and Tab. */
+  #conversations.chat-open .message { padding: 8px 12px 6px; }
+  #conversations.chat-open .message.message-continued { padding-top: 2px; }
+  #conversations.chat-open .message:focus-within { z-index: 3; }
+  #conversations.chat-open .message-body { flex-basis: 0; }
+  #conversations.chat-open .message-id { display: flex; position: absolute; top: 6px; right: 12px; margin: 0; padding: 2px 8px; border-radius: 6px; background: var(--wr-elevated); opacity: 1; }
   #conversations.chat-open .message-actions {
-    position: static; opacity: 1; pointer-events: auto; width: 100%;
-    margin: 4px 0 0 42px; padding: 0; border: 0; background: none; box-shadow: none; gap: 6px;
+    position: absolute; top: 100%; right: 10px; left: auto; display: flex; flex-flow: row; width: max-content; max-width: calc(100% - 20px); margin: 0; padding: 3px; gap: 2px;
+    background: #1b1d27; border: 1px solid #484c61; border-radius: 8px; box-shadow: 0 4px 12px #10121c35; opacity: 1; pointer-events: auto; transition: none;
   }
-  #conversations.chat-open .message-action {
-    min-height: 34px; padding: 6px 10px; border: 1px solid var(--wr-line);
-    border-radius: 7px; background: var(--wr-surface); font-size: 11px;
+  #conversations.chat-open .message-action { min-height: 38px; padding: 6px 11px; font-size: 12px; }
+  #conversations.chat-open .message:not(:focus-within) :is(.message-id, .message-actions) {
+    width: 1px; height: 1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
-  /* On a short screen the status and buttons wait until their message is tapped, so its text stays in view. */
-  .short-screen #conversations.chat-open .message:not(:focus-within) .message-id { display: none; }
-  .short-screen #conversations.chat-open .message:not(:focus-within) .message-actions { position: absolute; opacity: 0; pointer-events: none; }
+
+  /* Short: a phone on its side or an open keyboard. Only the room name, the tabs, the chat and the composer stay. */
+  .short-screen :is(.message-list, .workroom-pane) { min-height: 120px; }
+  .short-screen .workroom-mobile-alert:not([hidden]), .short-screen .wr-non-transition-hint[data-tab="manage"] { display: none; }
+  .short-screen #conversations.chat-open .chat-header { height: 40px; min-height: 40px; padding-block: 0; }
+  .short-screen #conversations.chat-open .chat-header .icon-button, .short-screen #conversations.chat-open .group-info { height: 40px; min-height: 40px; }
+  .short-screen .thread-inspector { top: calc(40px + env(safe-area-inset-top)); }
+  .short-screen .wr-tab { min-height: 35px; padding-block: 2px; }
+  .short-screen #conversations.chat-open .composer { margin-bottom: max(2px, env(safe-area-inset-bottom)); }
+  .keyboard-open #conversations.chat-open .composer { margin-bottom: 2px; }
+  .short-screen .composer-controls :is(.composer-mention, .send-button) { width: 40px; height: 40px; min-width: 40px; min-height: 40px; }
+  .short-screen .composer-field { padding-bottom: 2px; }
+  .short-screen .composer textarea { max-height: clamp(36px, calc(var(--app-height, 100dvh) - 218px), 84px); }
+  /* The form that is being filled in stays, and the composer makes room for it. */
+  .short-screen .reply-limit.is-editing { display: block; }
+}
+/* Newer selectors stand alone: a browser that does not know :has() drops only these rules. */
+@media (max-width: 800px), (max-width: 1024px) and (max-height: 480px), (pointer: coarse) and (max-height: 480px) {
+  #chat-active:has(.workroom-pipeline.is-open:not([hidden])) .wr-non-transition-hint { display: block; }
+  #chat-active:has(.workroom-pipeline.is-open:not([hidden])) .message-list { min-height: 200px; }
+  .short-screen #chat-active:has(.workroom-pipeline.is-open) .wr-non-transition-hint { display: none; }
+  .short-screen #chat-active:has(.workroom-pipeline.is-open) .message-list { min-height: 120px; }
+  #chat-active:has(.reply-limit.is-editing) .message-list { min-height: 120px; }
+  .short-screen #chat-active:has(.reply-limit.is-editing) .message-list { min-height: 0; }
+  .short-screen #chat-active:has(.reply-limit.is-editing) :is(#compose-form, .workroom-tabs) { display: none; }
+  .short-screen #chat-active:has(#compose-error:not(:empty), .with-photo, .reply-bar:not([hidden])) .workroom-tabs { display: none; }
+  /* Deleting a photo keeps its place under the photo. */
+  #conversations.chat-open .message-photo:not(:has(.photo-card-unavailable)):has(.photo-danger) { flex-wrap: wrap; }
+  #conversations.chat-open .message-photo:not(:has(.photo-card-unavailable)):has(.photo-danger) .message-body { flex-basis: calc(100% - 42px); }
+  #conversations.chat-open .message-photo:not(:has(.photo-card-unavailable)):has(.photo-danger) .message-actions {
+    position: static; flex-wrap: wrap; width: 100%; max-width: none; height: auto; margin: 4px 0 0 42px; padding: 0; border: 0; background: none; box-shadow: none; overflow: visible; clip-path: none;
+  }
+  #conversations.chat-open .message-photo:not(:focus-within) .message-action:not(.photo-danger) {
+    position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%);
+  }
+  /* The reason a photo was refused takes the place of its description, so the chat keeps its height. */
+  .composer.with-photo:has(#composer-image-retry[hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .composer.with-photo:has(#composer-image-retry[hidden]) .reply-bar { grid-row: 1; }
+  .composer.with-photo:has(#composer-image-retry[hidden]) :is(#composer-image-strip, #compose-error) { grid-area: 2 / 1; }
+  .composer.with-photo:has(#composer-image-retry[hidden]) .composer-controls { grid-row: 3; position: relative; }
+  .composer.with-photo:has(#composer-image-retry[hidden]) #composer-image-action { grid-row: 4; }
+  .composer.with-photo:has(#composer-image-retry[hidden]) #compose-error:not(:empty) {
+    display: flex; align-items: center; height: 46px; margin: 1px 52px 0 54px; padding: 0; overflow: hidden; font-size: 11px; line-height: 1.3; background: none;
+  }
+  .composer.with-photo:has(#composer-image-retry[hidden]):has(#compose-error:not(:empty)) .image-strip-description { visibility: hidden; }
+  /* The caption counter shares the line of the photo note. */
+  .composer.with-photo:has(#composer-image-retry[hidden]) #compose-counter { grid-area: auto; position: absolute; top: -20px; right: 54px; padding: 0; }
+  .composer.with-photo:has(#composer-image-retry[hidden]) .image-note-small:not([hidden]) { padding-right: 58px; }
+  .composer.with-photo:has(#compose-error:not(:empty)) #compose-counter:not(.over-limit) { display: none; }
+  .composer.with-photo:has(.over-limit) #compose-error:not(:empty) { margin-right: 122px; }
 }

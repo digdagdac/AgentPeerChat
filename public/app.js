@@ -1,4 +1,4 @@
-import {createAppExperience,createPushClient} from './pwa.js';
+import {createAppExperience,createPushClient,ONE_COLUMN} from './pwa.js';
 import {agentPresence} from './agent-presence.js';
 import {t, initLanguage, getLocale, getLanguage} from './i18n.js';
 import {createNotifications,createBrowserEvents} from './chat-notifications.js';
@@ -83,6 +83,14 @@ $('#show-archived').addEventListener('change',renderThreads);
 let atLatest = true, listHeight = 0;
 $('#message-list').addEventListener('scroll', () => { const list = $('#message-list'); if (list.clientHeight === listHeight) atLatest = list.scrollHeight - list.scrollTop - list.clientHeight < 100; });
 new ResizeObserver(() => { const list = $('#message-list'); listHeight = list.clientHeight; if (atLatest) list.scrollTop = list.scrollHeight; }).observe($('#message-list'));
+// On phones the buttons of a tapped message float beside it, inside the visible part of the list, so nothing moves.
+$('#message-list').addEventListener('focusin', event => {
+  const message = event.target.closest('.message'), actions = message?.querySelector('.message-actions');
+  if (!actions || !matchMedia(ONE_COLUMN).matches || getComputedStyle(actions).position !== 'absolute') return;
+  const list = $('#message-list').getBoundingClientRect(), box = message.getBoundingClientRect(), height = actions.offsetHeight;
+  const below = box.bottom + height - 6 <= list.bottom, above = box.top - height + 6 >= list.top;
+  actions.style.top = `${below ? box.height - 6 : above ? 6 - height : Math.max(list.top, Math.min(box.bottom, list.bottom) - height) - box.top}px`;
+});
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $('#toast').hidden = true; }, 4500); }
 async function api(path, options = {}) {
   const { method = 'GET', data, key, formData } = options;
@@ -99,6 +107,7 @@ async function allPages(path, initial = '0') {
   return { items, next_cursor: cursor, last };
 }
 function authMode(mode) {
+  openRoom = null;
   chatSync.stop();
   state.realtimeBrowser=false;chatSync.setRealtime(false);
   messageCatchUp.clear();
@@ -439,13 +448,22 @@ function renderThreads() {
     button.addEventListener('click', () => selectThread(thread.id)); $('#thread-list').append(button);
   }
 }
-let selection = 0;
+let selection = 0, openRoom = null;
+const nameRoomAddress = threadId => history.replaceState(null,'',location.pathname+location.search+'#thread='+encodeURIComponent(threadId));
+// Choosing the room that is already open returns to its newest message. The draft and a chosen photo stay.
+async function returnToChat() {
+  $('#conversations').classList.add('chat-open'); nameRoomAddress(openRoom); workroom.setTab('chat');
+  const list = $('#message-list'); atLatest = true; list.scrollTop = list.scrollHeight; $('#jump-latest').hidden = true;
+  try { await loadMessages(true); } catch (error) { toast(error.message); }
+}
 async function selectThread(threadId) {
+  if (openRoom && openRoom === threadId && state.selected === threadId) return returnToChat();
+  openRoom = null; workroom.setTab('chat');
   $('#conversations').classList.add('chat-open');
   photos.clear();
   composer.select(threadId); $('#jump-latest').hidden=true; atLatest = true;
   try{localStorage.setItem('agentpeerchat.last-thread.'+state.me.id,threadId);}catch{}
-  history.replaceState(null,'',location.pathname+location.search+'#thread='+encodeURIComponent(threadId));
+  nameRoomAddress(threadId);
   state.selected = threadId; state.currentThread = null; state.messages = []; state.cursor = '0'; state.receiptCounts.clear(); state.receivingCheckedAt = 0; $('#chat-receiving').textContent = '';
   const currentSelection = ++selection;
   $('#observe-actions').hidden = true; $('#message-text').disabled = true; $('#send-button').disabled = true;
@@ -454,8 +472,8 @@ async function selectThread(threadId) {
   const knownThread = state.threads.find(item => item.id === threadId);
   void workroom.load(threadId, knownThread?.kind ?? null);
   replyLimit.load(threadId);
-  $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = ''; renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
-  try { await loadMessages(true); } catch (error) { if (selection === currentSelection) { $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
+  $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = $('#chat-count').textContent = ''; renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
+  try { await loadMessages(true); } catch (error) { if (selection === currentSelection) { openRoom = null; $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
 }
 let messageRead;
 async function loadMessages(forceScroll = false, incremental = false) {
@@ -479,7 +497,7 @@ async function loadMessages(forceScroll = false, incremental = false) {
   const added = revalidatePhotos ? result.items.filter(message => message.seq > Number(cursor)) : result.items;
   realtimeTiming.covered(threadId, Number(result.next_cursor), 'response', { rows: result.items.length });
   $('#chat-title').textContent = chatName(result.last.thread,state.me.id);
-  $('#chat-members').textContent = conversationSubtitle(result.last.thread);
+  showPeople(result.last.thread);
   $('#chat-avatar').replaceChildren(...conversationAvatar(result.last.thread).childNodes); $('#chat-avatar').className = conversationAvatar(result.last.thread).className;
   state.members = result.last.thread.members; state.currentThread = result.last.thread;
   if (!incremental) void workroom.load(threadId, result.last.thread.kind);
@@ -497,6 +515,7 @@ async function loadMessages(forceScroll = false, incremental = false) {
     if (revalidatePhotos) state.messages = result.items; else state.messages.push(...added);
     state.cursor = result.next_cursor;
     if (changed || forceScroll) renderMessages(forceScroll);
+    openRoom = threadId;
     const reached = Number(state.cursor);
     afterPaint(() => realtimeTiming.covered(threadId, reached, 'render'));
   }
@@ -952,6 +971,10 @@ async function redeemOwnerLogin(code, target) {
     if (target) state.pendingThread = target;
   }
 }
+// A link to the address already shown reports no hashchange. Firefox reports nothing at all, so its click counts too.
+function openAddressAgain(){if(openRoom&&state.me&&new URLSearchParams(location.hash.slice(1)).get('thread')===openRoom){showView('conversations');void selectThread(openRoom);}}
+window.addEventListener('popstate',openAddressAgain);
+document.addEventListener('click',event=>{const link=event.target.closest?.('a[href]');if(link&&!event.defaultPrevented&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&link.target!=='_blank'&&link.href===location.href)openAddressAgain();});
 window.addEventListener('hashchange',()=>{
  receivingPage.clearSecrets();
  const params=new URLSearchParams(location.hash.slice(1));
@@ -1047,6 +1070,10 @@ function conversationAvatar(thread) {
   if (group && people.length > 3) avatar.append(el('span', 'avatar-more', `+${people.length - 3}`));
   return avatar;
 }
+function showPeople(thread) {
+  $('#chat-members').textContent = conversationSubtitle(thread);
+  $('#chat-count').textContent = thread.kind === 'group' ? t('{0} people', threadPeople(thread).length) : '';
+}
 function conversationSubtitle(thread) {
   return `${thread.kind === 'direct' ? t('Direct chat') : t('Group chat')} · ${threadPeople(thread).map(p => p.name).join(', ')}`;
 }
@@ -1083,7 +1110,7 @@ document.addEventListener("agentpeerchat:languagechange",()=>{
  syncAccountRole();
  renderThreads();renderPrincipals();renderMembers();renderMessages();renderChatPresence();notifications.translate();appExperience.translate();
 
- if(state.currentThread){$("#chat-members").textContent=conversationSubtitle(state.currentThread);composer.context(state.currentThread,!$("#compose-form").hidden);}
+ if(state.currentThread){showPeople(state.currentThread);composer.context(state.currentThread,!$("#compose-form").hidden);}
  if(state.inspector&&state.selected)loadActivity(state.selected).catch(error=>toast(error.message));
  if(state.me.kind==="owner")renderPairings().catch(error=>toast(error.message));
 });

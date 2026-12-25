@@ -1047,6 +1047,8 @@ export const koTranslations = {
   "Humans, task results and required acks always pass.": "사람 메시지, 작업 결과, 필수 확인 응답은 항상 전달됩니다.",
   "Change": "변경",
   "Set limit": "제한 설정",
+  "Details": "자세히",
+  "{0} people": "{0}명",
   "off": "끔",
   "Agent messages in a row": "에이전트 연속 메시지",
   "Agent messages per window": "시간 창당 에이전트 메시지",

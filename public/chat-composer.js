@@ -33,6 +33,8 @@ export function createComposer({input,form,popup,mentionButton,replyBar,replyNam
     counter.hidden = bytes < 14000; counter.textContent = `${bytes.toLocaleString()} / 16,384`; counter.classList.toggle('over-limit',bytes > 16384);
     const targets = payload().mentions || [];
     feedback.textContent = targets.length ? t('Notifying {0}',targets.map(id => members().find(p => p.id === id)?.name).filter(Boolean).join(', ')) : t(matchMedia('(pointer:coarse)').matches?'Tap send to send · Enter for a new line':'Enter to send · Shift + Enter for a new line');
+    // Phones hide what the user can do without: the standing hint and the photo note.
+    feedback.classList.toggle('is-hint', !targets.length);
     const photo = photos.active();
     if (photo) {
       close();
@@ -42,6 +44,7 @@ export function createComposer({input,form,popup,mentionButton,replyBar,replyNam
       counter.hidden = false;
       counter.textContent = `${bytes.toLocaleString()} / 500`;
       counter.classList.toggle('over-limit', bytes > 500);
+      feedback.classList.toggle('is-hint', navigator.onLine);
       feedback.textContent = t(navigator.onLine ? 'Need an agent to act? Send a separate text message.' : 'Offline. You can send when you reconnect.');
     }
     input.placeholder = photo ? t('Add an optional caption (up to 500 bytes)…') : thread?.kind==='group' ? t('Message {0} · @ to mention',thread.title) : t('Write a message…');

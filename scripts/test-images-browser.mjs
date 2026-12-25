@@ -360,7 +360,10 @@ async function screenshots(width, height, variant) {
     const locale = page.locator('select[data-language-switch]').first();
     await shot('V10');
     for (const [lang, label] of [['en', 'Attach photo'], ['zh', '添加图片']]) {
+      // On a phone an open room covers the app bar, so the language is changed from the list.
+      if (width === 390) await page.locator('#chat-back').click();
       await locale.selectOption(lang);
+      if (width === 390) await select('사진 검수 작업방');
       assert.equal(await attach.getAttribute('aria-label'), label);
       await shot('V10-' + lang);
       await page.evaluate(() => {

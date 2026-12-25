@@ -6,7 +6,7 @@ export const chatTranslations={
   '提及成员':'Mention a member','群成员':'Group members','成员':'Member','将通知 {0}':'Notifying {0}',
   'Enter 发送 · Shift + Enter 换行':'Enter to send · Shift + Enter for a new line',
   '正在回复 {0}':'Replying to {0}','一条消息':'a message','取消回复':'Cancel reply',
-  '回复':'Reply','复制':'Copy','回复 {0}':'Reply to {0}','消息已复制':'Message copied','无法复制这条消息':'Could not copy this message',
+  '回复':'Reply','详情':'Details','{0} 人':'{0} people','复制':'Copy','回复 {0}':'Reply to {0}','消息已复制':'Message copied','无法复制这条消息':'Could not copy this message',
   '查看原消息':'View original message','消息详情':'Message details','接收方确认后，已保存的消息会显示为已处理。':'Saved messages show as processed after the recipient acknowledges them.',
   '于 {0} 处理':'Processed at {0}','等待处理':'Awaiting processing','标记为已处理':'Mark as processed','关闭':'Close',
   '新消息 ↓':'New messages ↓','消息通知':'Notifications','开启通知':'Enable notifications','通知已开启':'Notifications enabled',

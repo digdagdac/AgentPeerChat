@@ -19,18 +19,22 @@ export function replyLimitLast(view, t, nameOf = id => id, now = Date.now()) {
 
 export function createReplyLimitStrip({ api, t, root, isOwner = () => false, nameOf = id => id }) {
   const el = (tag, className, text) => { const n = document.createElement(tag); if (className) n.className = className; if (text !== undefined) n.textContent = text; return n; };
-  let threadId = null, view = null, editing = false, token = 0;
+  let threadId = null, view = null, editing = false, detailed = false, token = 0;
   function render() {
     root.replaceChildren();
     const owner = isOwner();
     root.hidden = !threadId || (!view?.enabled && !owner);
+    root.classList.toggle('is-editing', owner && editing); root.classList.toggle('is-detailed', detailed);
     if (root.hidden) return;
     const summary = el('div', 'reply-limit-summary');
     summary.append(el('strong', '', t('Auto-reply limit')), el('span', '', view?.enabled ? replyLimitRules(view, t) : t('Off')));
     const last = replyLimitLast(view, t, nameOf);
     if (last) summary.append(el('span', 'reply-limit-last', last));
+    root.dataset.state = !view?.enabled ? 'off' : last ? 'limited' : 'on';
     if (view?.enabled) summary.title = t('Humans, task results and required acks always pass.');
     if (owner && !editing) { const change = el('button', 'secondary reply-limit-change', view?.enabled ? t('Change') : t('Set limit')); change.type = 'button'; change.onclick = () => { editing = true; render(); }; summary.append(change); }
+    // Phones show one shortened line. The owner reads the rest in the form, everyone else through this button.
+    if (!owner) { const more = el('button', 'secondary reply-limit-more', t('Details')); more.type = 'button'; more.setAttribute('aria-expanded', String(detailed)); more.onclick = () => { detailed = !detailed; render(); root.querySelector('.reply-limit-more')?.focus(); }; summary.append(more); }
     root.append(summary);
     if (owner && editing) root.append(form());
   }
@@ -59,7 +63,7 @@ export function createReplyLimitStrip({ api, t, root, isOwner = () => false, nam
     catch (e) { error.textContent = e.message; }
   }
   async function load(id) {
-    threadId = id; editing = false; view = null; const mine = ++token; render();
+    threadId = id; editing = false; detailed = false; view = null; const mine = ++token; render();
     if (!id) return;
     try { const next = await api(`/threads/${encodeURIComponent(id)}/reply-limit`); if (mine === token) { view = next; render(); } }
     catch { if (mine === token) { root.hidden = true; } }

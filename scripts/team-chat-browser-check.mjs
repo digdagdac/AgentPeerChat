@@ -2,7 +2,7 @@
 //   node scripts/team-chat-browser-check.mjs <chromium|firefox|webkit> [outputDirectory]
 // TEAM_CHAT_ASSETS serves another copy of public/ (for a before/after run), TEAM_CHAT_OLD_ASSETS the
 // release that an already installed app starts from, TEAM_CHAT_EXECUTABLE a browser outside Playwright's cache.
-// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,press,mobile,unchanged. The mobile group uses an
+// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,press,mobile,unchanged,reopen. The mobile group uses an
 // Android profile in Chromium and an iPhone profile in WebKit. Firefox has no mobile emulation.
 // The unchanged group compares desktop windows with TEAM_CHAT_OLD_ASSETS pixel by pixel.
 import { spawn } from 'node:child_process';
@@ -89,7 +89,7 @@ try {
     context ??= await browser.newContext({ viewport: size, ...device, locale: 'ko-KR' }); context.setDefaultTimeout(10000);
     await context.addInitScript(() => { try { localStorage.setItem('agentgram.language', 'ko'); } catch {} });
     if (init) await context.addInitScript(init);
-    const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message)); page.errors = errors;
+    const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message)); page.errors = errors; page.loads = 0; page.on('domcontentloaded', () => { page.loads++; });
     await page.goto(at.base + '/' + hash); return page;
   }
   const signIn = options => open({ ...options, hash: '#access_key=' + ownerKey });
@@ -111,7 +111,7 @@ try {
     if (!seen.latestWhole) { await sleep(500); seen = await view(page); }
     const listOk = !list || same(seen.list, titles), { width, height } = page.viewportSize(), short = height <= 480 && width <= 1024;
     // Ordinary desktop windows keep the layout and the rule they had: part of the newest message in at least 120px.
-    const bodyOk = same(seen.ids, wanted) && seen.bodyShown && (short || width <= 800 ? seen.latestWhole : seen.latestShown) && seen.height >= (!short && width <= 800 ? 240 : 120);
+    const bodyOk = same(seen.ids, wanted) && seen.bodyShown && (short || width <= 800 ? seen.latestWhole && !seen.listShown : seen.latestShown) && seen.height >= (!short && width <= 800 ? 240 : 120);
     record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, latestShown: seen.latestShown, latestWhole: seen.latestWhole, ...(seen.latestWhole ? {} : { below: seen.below }), ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(seen.page ? { page: seen.page } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
     await page.screenshot({ path: join(out, name.replace(/[^a-z0-9]+/gi, '-') + '.png') });
   }
@@ -169,10 +169,10 @@ try {
     await pick(page, '합성 팀 대화'); await page.fill('#thread-search', '일반'); await sleep(200); await page.reload(); await sleep(2500);
     await compare('reload after search', page); await page.fill('#thread-search', '');
   });
-  await step('open the same room again', () => again(page, () => pick(page, '합성 팀 대화')));
   await page.context().close();
   };
 
+  const reopen = () => step('open the same room again', async () => { const page = await signIn(); await listed(page); await pick(page, '합성 고정 방'); await page.locator('#attach-image-button').waitFor(); await again(page, () => pick(page, '합성 고정 방')); await page.context().close(); });
   // The page starts in a background tab or a prerender and is shown later.
   const background = () => step('opened in background', async () => {
     const first = await signIn(); await listed(first); await pick(first, '합성 고정 방'); await sleep(500); const context = first.context(); await first.close();
@@ -239,9 +239,10 @@ try {
     const chat = async (label, page, id = still, least) => {
       const wanted = await messagesOf(id); await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 5000 }).catch(() => {}); await sleep(400);
       let seen = await phoneView(page).catch(() => sleep(2000).then(() => phoneView(page))); const latest = view => view.whole?.includes(view.ids.at(-1)); if (!latest(seen)) { await sleep(500); seen = await phoneView(page); }
-      const kind = seen.page ? 'offline page' : !seen.chatShown ? (seen.rooms ? 'room not opened' : 'list missing') : !same(seen.ids, wanted) ? 'body empty or wrong' : !latest(seen) ? 'latest not whole' : !seen.composer ? 'composer out of view' : seen.height < (least ?? (seen.visible <= 480 ? 120 : 240)) ? 'chat too short' : 'ok';
+      // The picture must show what was measured: painted, and without a reload in between.
+      const loads = page.loads; await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))); await sleep(150); await page.screenshot({ path: join(out, `${name} ${label}`.replace(/[^a-z0-9]+/gi, '-') + '.png') });
+      const kind = page.loads !== loads ? 'reloaded by itself' : seen.page ? 'offline page' : !seen.chatShown ? (seen.rooms ? 'room not opened' : 'list missing') : !same(seen.ids, wanted) ? 'body empty or wrong' : seen.listShown ? 'list beside the chat' : !latest(seen) ? 'latest not whole' : !seen.composer ? 'composer out of view' : seen.height < (least ?? (seen.visible <= 480 ? 120 : 240)) ? 'chat too short' : 'ok';
       record(`${name} ${label}`, kind === 'ok', { kind, rooms: `${seen.rooms ?? 0}/${titles.length}`, messages: `${seen.ids?.length ?? 0}/${wanted.length}`, whole: seen.whole?.length, height: seen.height, visible: seen.visible });
-      await page.screenshot({ path: join(out, `${name} ${label}`.replace(/[^a-z0-9]+/gi, '-') + '.png') });
     };
     const start = async options => { const page = await signIn({ device, at, ...options }); await listed(page); await sleep(500); return page; };
     const each = (label, action) => step(`${name} ${label}`, action);
@@ -282,23 +283,29 @@ try {
         await tap(page, `합성 전환 방 ${lane}`); await sleep(800);
         await page.evaluate(() => window.setHidden(true)); at2.down = true; for (const socket of at2.sockets) socket.destroy(); await say(mine, '다른 앱을 쓰는 동안 온 메시지', agents[1].key); await sleep(700);
         at2.down = false; await page.evaluate(() => window.setHidden(false)); await chat('return from another app', page, mine); });
+      await each('photo message', async () => {
+        await page.setInputFiles('#image-file-input', photo); await page.locator('#composer-image-preview[src^="blob:"]').waitFor(); await page.tap('#send-button'); const sent = page.locator('.message-photo').last(); await sent.locator('img').first().waitFor({ timeout: 8000 }); await sleep(500);
+        const shown = name => sent.getByRole('button', { name, exact: true }).evaluate(node => { const r = node.getBoundingClientRect(); return r.height > 10 && r.bottom <= innerHeight; }).catch(() => false);
+        const before = { remove: await shown('사진 삭제') , status: await sent.locator('.receipt-button').evaluate(node => node.parentNode.getBoundingClientRect().height > 10) }; await sent.locator('.message-meta').tap(); await sleep(200); const after = { remove: await shown('사진 삭제'), status: await sent.locator('.receipt-button').evaluate(node => node.parentNode.getBoundingClientRect().height > 10) };
+        await page.screenshot({ path: join(out, `${name} photo message`.replace(/[^a-z0-9]+/gi, '-') + '.png') }); record(`${name} photo message keeps its delete button in sight`, before.remove && !before.status && after.remove && after.status, { before, after }); });
       await each('zoomed page', async () => { if (engine !== 'chromium') return; const cdp = await page.context().newCDPSession(page); await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2 }); await sleep(400); const height = await page.evaluate(() => document.querySelector('#conversations').getBoundingClientRect().height); await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }); await sleep(400); record(`${name} zoomed page keeps its layout`, height > size.height * .7, { height: Math.round(height) }); });
       // iOS zooms in on a focused field below 16px and stays zoomed.
       await each('field size', async () => { await page.tap('#chat-back').catch(() => {}); const sizes = await page.evaluate(() => Object.fromEntries(['#thread-search', '#message-text'].map(id => [id, parseFloat(getComputedStyle(document.querySelector(id)).fontSize)]))); record(`${name} field size`, Object.values(sizes).every(value => value >= 16), sizes); });
       await page.context().close();
     })(), (async () => {
       const page = await start(), shot = label => page.screenshot({ path: join(out, `${name} ${label}`.replace(/[^a-z0-9]+/gi, '-') + '.png') });
-      const seen = selector => page.locator(selector).evaluate(node => { const r = node.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return r.width > 1 && r.height > 1 && r.top >= 0 && r.bottom <= innerHeight + 1 && r.left >= 0 && r.right <= innerWidth + 1 && !!at && (at === node || node.contains(at)); }).catch(() => false);
+      const seen = selector => page.locator(selector).first().evaluate(node => { const r = node.getBoundingClientRect(), at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return r.width > 1 && r.height > 1 && r.top >= 0 && r.bottom <= innerHeight + 1 && r.left >= 0 && r.right <= innerWidth + 1 && !!at && (at === node || node.contains(at)); }).catch(() => false);
       const height = () => page.locator('#message-list').evaluate(node => Math.round(node.getBoundingClientRect().height));
       // No two things to tap may share pixels, apart from the messages, which scroll below the fixed parts.
       const overlaps = () => page.evaluate(() => { const nodes = [...document.querySelectorAll('#chat-active :is(button, textarea)')].filter(node => !node.closest('#message-list') && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden'), found = [];
         for (const [i, a] of nodes.entries()) for (const b of nodes.slice(i + 1)) { if (a.closest('.wr-track') || b.closest('.wr-track')) continue; const p = a.getBoundingClientRect(), q = b.getBoundingClientRect(); if (Math.min(p.right, q.right) - Math.max(p.left, q.left) > 1 && Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top) > 1) found.push([a.id || a.className, b.id || b.className]); } return found; });
-      await tap(page, '합성 고정 방'); await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); await sleep(500);
+      await tap(page, '합성 고정 방'); await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); await page.locator('#attach-image-button').waitFor({ timeout: 8000 }); await sleep(500);
       await each('strips', async () => {
         const photoButton = await seen('#attach-image-button'), shared = await overlaps(); record(`${name} photo button in the composer row`, photoButton && !shared.length, { photoButton, shared });
         await page.tap('.wr-pipeline-summary', { timeout: 2000 }); await sleep(300); const open = await seen('.wr-node'), space = await height(); await shot('work flow open'); await page.tap('.wr-pipeline-summary'); await sleep(200);
         record(`${name} one tap opens the work flow`, open && space >= 200 && !(await seen('.wr-node')), { open, height: space });
-        await page.tap('.reply-limit-change'); await sleep(300); const form = await seen('.reply-limit-form input'); await shot('reply limit open'); await page.locator('.reply-limit-actions button').last().tap(); record(`${name} one tap opens the reply limit`, form);
+        await page.tap('.reply-limit-change'); await sleep(300); const form = await seen('.reply-limit-form input') && await seen('.reply-limit-actions .primary'); await shot('reply limit open'); await page.locator('.reply-limit-actions button').last().tap(); record(`${name} one tap opens the reply limit`, form);
+        await page.tap('.reply-limit-change'); await page.tap('.reply-limit-form input'); await page.setViewportSize({ width: size.width, height: size.height - 300 }); await sleep(500); const typed = await seen('.reply-limit-form input') && await seen('.reply-limit-actions .primary'); await shot('reply limit with a keyboard'); record(`${name} reply limit form stays while typing`, typed); await page.setViewportSize(size); await sleep(300); await page.locator('.reply-limit-actions button').last().tap();
         await page.tap('#toggle-activity'); await sleep(300); const members = await seen('#inspector-member-list .agent-presence'); await shot('members open'); await page.tap('#close-inspector'); record(`${name} one tap opens the members and their status`, members); });
       await each('message buttons', async () => {
         const last = page.locator('.message').last(), reply = last.locator('.message-action').first(), visible = () => reply.evaluate(node => { const r = node.getBoundingClientRect(), box = node.closest('.message-actions').getBoundingClientRect(); return r.height > 10 && box.height > 10 && box.width > 10; });
@@ -344,14 +351,15 @@ try {
     if (!previous) return; const old = await origin(); old.assets = previous; const pages = [];
     for (const at of [old, main]) { const page = await signIn({ at }); await listed(page); await pick(page, '합성 고정 방'); await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); await sleep(1500); pages.push(page); }
     for (const [width, height] of [[1920, 1080], [1366, 768], [1280, 720], [1280, 600], [1024, 768], [1024, 500], [900, 700], [801, 720], [1280, 420]]) for (const tab of ['chat', 'activity']) await step(`unchanged ${width}x${height} ${tab}`, async () => {
-      // Text and images can settle between two captures, so only a lasting difference counts.
-      let shots; for (let attempt = 0; attempt < 3 && !shots?.[0].equals(shots[1]); attempt++) { shots = []; for (const [i, page] of pages.entries()) { await page.setViewportSize({ width, height }); await page.click(`[data-wr-tab="${tab}"]`); await page.mouse.move(0, 0); await page.evaluate(() => document.activeElement.blur()); await sleep(400); shots.push(await page.screenshot({ animations: 'disabled', path: join(out, `desktop ${width}x${height} ${tab} ${i ? 'after' : 'before'}`.replace(/ /g, '-') + '.png') })); } }
-      record(`unchanged ${width}x${height} ${tab}`, shots[0].equals(shots[1]));
+      // Even two runs of the same files differ by one step of colour on a few rounded borders.
+      let shots, pixels = Infinity; for (let attempt = 0; attempt < 3 && pixels; attempt++) { shots = []; for (const [i, page] of pages.entries()) { await page.setViewportSize({ width, height }); await page.click(`[data-wr-tab="${tab}"]`); await page.mouse.move(0, 0); await page.evaluate(() => document.activeElement.blur()); await sleep(400); shots.push(await page.screenshot({ animations: 'disabled', path: join(out, `desktop ${width}x${height} ${tab} ${i ? 'after' : 'before'}`.replace(/ /g, '-') + '.png') })); }
+        pixels = await pages[0].evaluate(async shots => { const [a, b] = await Promise.all(shots.map(async data => { const image = await createImageBitmap(await (await fetch('data:image/png;base64,' + data)).blob()), canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext('2d'); context.drawImage(image, 0, 0); return context.getImageData(0, 0, image.width, image.height).data; })); return a.length === b.length ? a.reduce((n, value, i) => n + (Math.abs(value - b[i]) > 2), 0) : Infinity; }, shots.map(shot => shot.toString('base64'))); }
+      record(`unchanged ${width}x${height} ${tab}`, pixels === 0, { pixels });
     });
     for (const page of pages) await page.context().close();
   };
   const big = join(work, 'too-large.png'); await writeFile(big, ''); await truncate(big, 65 * 1024 * 1024);
-  const groups = { unchanged, flow, background, sizes, fresh, release, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   await Promise.all(only.map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
 } finally {
   await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }

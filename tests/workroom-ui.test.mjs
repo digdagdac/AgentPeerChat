@@ -96,5 +96,22 @@ test('workroom flow strip is height-capped and scrolls so the team chat stays vi
   assert.match(base, /max-height:\s*min\(\s*\d+px\s*,\s*\d+vh\s*\)/, 'desktop flow strip needs a max-height');
   assert.match(base, /overflow-y:\s*auto/, 'desktop flow strip must scroll instead of pushing the chat');
   const mobile = css.slice(css.indexOf('@media (max-width: 800px)'));
-  assert.match(mobile, /\.workroom-pipeline\s*\{[^}]*max-height:\s*min\(\s*\d+px\s*,\s*\d+vh\s*\)/, 'mobile flow strip needs a tighter max-height');
+  assert.match(mobile, /\.workroom-pipeline \.wr-track\s*\{\s*display:\s*none/, 'phones show one line until the flow is opened');
+  assert.match(mobile, /\.is-open \.wr-track\s*\{[^}]*overflow:\s*auto[^}]*max-height:\s*clamp\([^;]*140px\)/, 'the opened flow is capped and scrolls');
+});
+
+test('phones, low windows and an open keyboard share one rule for the compact room', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { ONE_COLUMN, isShortScreen } = await import('../public/pwa.js');
+  for (const file of ['style.css', 'chat-workspace.css', 'chat-images.css', 'workroom.css']) {
+    const css = await readFile(new URL('../public/' + file, import.meta.url), 'utf8');
+    assert.ok(css.includes(`@media ${ONE_COLUMN}`), `${file} switches to one column with the script`);
+    assert.doesNotMatch(css, /@media\s*\(max-width:\s*800px\)\s*\{/, `${file} has no second rule for one column`);
+  }
+  const short = (height, layoutHeight, oneColumn = true, typing = false) => isShortScreen({ height, layoutHeight, oneColumn, typing });
+  assert.equal(short(390, 390), true, 'phone on its side');
+  assert.equal(short(539, 839), true, 'keyboard over the page');
+  assert.equal(short(539, 539, true, true), true, 'keyboard that resizes the page');
+  assert.equal(short(508, 508), false, 'small phone with its address bar');
+  assert.equal(short(539, 839, false), false, 'desktop windows keep their layout');
 });

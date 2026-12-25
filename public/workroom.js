@@ -3,6 +3,8 @@
 // and task/approval/wake commands with stable Idempotency-Keys, monotonic snapshot
 // guards, pinned review-version detection, and 5-state visual separation.
 
+import { ONE_COLUMN } from './pwa.js';
+
 export const EVENT_KIND_KO = {
   created: '작업 생성',
   goal_created: '요청 생성',
@@ -290,6 +292,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   let snapshot = null;
   let selectedTaskId = null;
   let activeTab = 'chat'; // 'chat' | 'artifacts' | 'activity' | 'manage'
+  let flowOpen = false; // phones show the stage flow as one line until it is tapped
   let latestCursor = 0;
   let latestSeqSeen = 0;
   let maxVersionSeen = 0;
@@ -332,7 +335,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
 
   const mobileMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('(max-width: 800px)')
+    ? window.matchMedia(ONE_COLUMN)
     : null;
   const isMobileViewport = () => Boolean(mobileMq?.matches);
 
@@ -348,7 +351,10 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
     if (!mobile && activeTab === 'manage') activeTab = 'chat';
     if (refs.pipeline) refs.pipeline.hidden = !isGroup || !snapshot?.tasks?.length;
     if (refs.tabs) refs.tabs.hidden = !isGroup;
-    if (refs.nonTransitionHint) refs.nonTransitionHint.hidden = !isGroup || activeTab !== 'chat';
+    if (refs.nonTransitionHint) {
+      refs.nonTransitionHint.hidden = !isGroup || !(activeTab === 'chat' || (mobile && activeTab === 'manage'));
+      refs.nonTransitionHint.dataset.tab = activeTab;
+    }
     if (refs.panel) {
       refs.panel.hidden = !isGroup || mobile;
       refs.panel.dataset.mobileHidden = String(activeTab !== 'manage');
@@ -432,9 +438,8 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
 
   function renderPipeline() {
     if (!refs.pipeline) return;
-    refs.pipeline.replaceChildren();
     const tasks = snapshot?.tasks || [];
-    if (!tasks.length) return;
+    if (!tasks.length) { refs.pipeline.replaceChildren(); return; }
     const cols = groupTasksIntoColumns(tasks);
     const track = el('div', 'wr-track');
     cols.forEach((colTasks, colIdx) => {
@@ -474,7 +479,29 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
         track.append(arrow);
       }
     });
+    track.id = 'workroom-flow';
+    // The summary button stays in place across refreshes, so it keeps the focus.
+    if (flowSummary.parentNode !== refs.pipeline) refs.pipeline.replaceChildren(flowSummary);
+    refs.pipeline.querySelector('.wr-track')?.remove();
     refs.pipeline.append(track);
+    renderFlowSummary(tasks);
+  }
+
+  const flowSummary = el('button', 'wr-pipeline-summary');
+  flowSummary.type = 'button';
+  flowSummary.setAttribute('aria-controls', 'workroom-flow');
+  flowSummary.addEventListener('click', () => { flowOpen = !flowOpen; renderFlowSummary(snapshot?.tasks || []); });
+  function renderFlowSummary(tasks) {
+    refs.pipeline.classList.toggle('is-open', flowOpen);
+    flowSummary.setAttribute('aria-expanded', String(flowOpen));
+    const task = getSelectedTask();
+    if (!task) return;
+    const st = deriveWorkroomState(task, pinnedReview);
+    flowSummary.replaceChildren(
+      el('span', `wr-dot ${st.tone}`),
+      el('span', 'wr-pipeline-now', [task.title, nameOf(task.assignee_id), st.label].filter(Boolean).join(' · ')),
+      el('span', 'wr-pipeline-count', `${tasks.indexOf(task) + 1}/${tasks.length} ${flowOpen ? '▴' : '▾'}`)
+    );
   }
 
   function renderArtifacts() {
@@ -1402,6 +1429,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
       maxVersionSeen = 0;
       taskVersionsSeen.clear();
       activeTab = 'chat';
+      flowOpen = false;
     } else if (kind) {
       threadKind = kind;
     }
