@@ -23,6 +23,7 @@ body.low-window #conversations.chat-open .composer { margin-bottom: max(2px, env
 `;
 function keepLayout(){
  if(!usesOlderLayout(document.styleSheets))return;
+ showButtons();
  const sheet=new CSSStyleSheet();sheet.replaceSync(LAYOUT);document.adoptedStyleSheets=[...document.adoptedStyleSheets,sheet];
  // The older pwa.js does not report a low window, so it is measured here, by the rule of isShortScreen in pwa.js.
  const measure=()=>{const view=window.visualViewport,height=(view?.height||innerHeight)*(view?.scale||1),typing=!!document.activeElement?.matches?.('#chat-active textarea, #chat-active input');document.body.classList.toggle('low-window',matchMedia(ONE_COLUMN).matches&&(height<=480||height<innerHeight-120||typing&&height<=560));};
@@ -31,8 +32,16 @@ function keepLayout(){
 // The older app.js leaves the end of the chat when the list gets smaller. A reader further up stays where they are.
 function keepLatest(){
  const list=document.querySelector('#message-list');if(!list||'keepsLatest'in list.dataset)return;
+ showButtons();
  const atEnd=()=>list.scrollHeight-list.scrollTop-list.clientHeight<100;let latest=atEnd(),height=list.clientHeight;
  list.addEventListener('scroll',()=>{if(list.clientHeight===height)latest=atEnd();});
  new ResizeObserver(()=>{height=list.clientHeight;latest||=atEnd();if(latest)list.scrollTop=list.scrollHeight;}).observe(list);
+}
+// A tap opens the buttons of a message under it. Only the current pair of app.js and style sheet keeps them in sight for the last message.
+// Done after the click, so nothing moves under the finger.
+let follows=false;
+function showButtons(){
+ if(follows)return;follows=true;
+ document.querySelector('#message-list')?.addEventListener('click',event=>{const actions=event.target.closest('.message')?.querySelector('.message-actions');if(actions&&matchMedia(ONE_COLUMN).matches)requestAnimationFrame(()=>actions.scrollIntoView({block:'nearest'}));});
 }
 if(globalThis.document?.querySelector){for(const keep of [keepLayout,keepLatest])try{keep();}catch{}}
