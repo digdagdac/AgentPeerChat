@@ -356,6 +356,40 @@ try {
     const after = await page.evaluate(() => ({ text: document.querySelector('#message-text').value, photo: !!document.querySelector('#composer-image-preview[src^="blob:"]') && !document.querySelector('#composer-image-strip').hidden, composer: document.querySelector('#compose-form').getClientRects().length > 0, send: !document.querySelector('#send-button').disabled, reply: !document.querySelector('#message-list .message:last-child .message-action').disabled, last: document.querySelector('#message-list .message:last-child').textContent.includes('활동 탭을 보는 동안') }));
     record(`tab strip ${name}: draft, photo and reply afterwards`, after.text === '사진 설명' && after.photo && after.composer && after.send && after.reply && after.last, after); await page.context().close();
   }); };
+  // Changing the language must not change who may send. Each case has its own page and nothing is repeated.
+  const language = async () => {
+    const add = async body => (await api('/threads', body)).thread.id, caption = '사진 설명 · 언어 시험 1';
+    const lane = async (name, options, title) => {
+      const room = await add({ body: { title, members: agents.map(a => a.id) } }), direct = await add({ body: { kind: 'direct', members: [agents[1].id] } });
+      const watched = await add({ key: agents[2].key, body: { kind: 'direct', members: [agents[3].id] } });
+      for (const [id, key] of [[room, agents[0].key], [direct, agents[1].key], [watched, agents[2].key]]) for (const text of ['첫 메시지', '둘째 메시지']) await say(id, text, key);
+      const state = page => page.evaluate(() => ({ text: document.querySelector('#message-text').value, photo: !!document.querySelector('#composer-image-preview[src^="blob:"]') && !document.querySelector('#composer-image-strip').hidden, enabled: !document.querySelector('#message-text').disabled, form: !document.querySelector('#compose-form').hidden, watching: !document.querySelector('#observe-actions').hidden, reply: !document.querySelector('#message-list .message:last-of-type .message-action').disabled, tab: document.querySelector('#workroom-tabs [aria-selected=true]')?.dataset.wrTab, language: document.documentElement.lang.slice(0, 2), messages: document.querySelectorAll('#message-list .message').length }));
+      const replies = page => page.evaluate(() => { [...document.querySelectorAll('#message-list .message')].at(-1).querySelector('.message-action').click(); const works = !document.querySelector('#reply-bar').hidden; if (works) document.querySelector('#cancel-reply').click(); return works; });
+      const enter = async id => { const page = await signIn(options); await listed(page); await page.goto('about:blank'); await page.goto(main.base + '/#thread=' + id); await page.locator('#message-list .message').nth(1).waitFor(); await sleep(500); return page; };
+      const compose = async (page, photoToo = true) => { if (photoToo) { await page.setInputFiles('#image-file-input', photo); await page.locator('#composer-image-preview[src^="blob:"]').waitFor(); } await page.fill('#message-text', caption); };
+      // On a phone the language is chosen outside the room, so the way back is through the list.
+      const translate = async page => { if (options.device) await page.click('#chat-back'); await page.selectOption('[data-language-switch]', 'en'); await sleep(400); return state(page); };
+      const back = async page => { if (options.device) await pick(page, title); else await page.click('[data-wr-tab="chat"]'); await sleep(700); return { ...await state(page), replied: await replies(page) }; };
+      const online = async page => { await page.evaluate(() => window.dispatchEvent(new Event('online'))); await sleep(900); };
+      const run = (what, action) => step(`language ${name}: ${what}`, async () => { let page; const open = async id => page = await enter(id); try { const [ok, detail] = await action(open); record(`language ${name}: ${what}`, ok && !page.errors.length, { ...detail, ...(page.errors.length ? { errors: page.errors } : {}) }); } finally { await page?.context().close(); } });
+      for (const [what, tab, arrives, photoToo] of [['activity tab, new message', 'activity', true, true], ['activity tab, no new message', 'activity', false, true], ['activity tab, text only', 'activity', false, false], ['team chat tab', 'chat', false, true]]) await run(what, async open => {
+        const page = await open(room); await compose(page, photoToo); if (tab !== 'chat') await page.click(`[data-wr-tab="${tab}"]`); await sleep(400); const count = (await state(page)).messages;
+        if (arrives) { await say(room, '언어를 바꾸기 전에 온 메시지', agents[1].key); await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length > n, count); await sleep(400); }
+        const before = await state(page), changed = await translate(page), returned = await back(page); await online(page); const reconnected = { ...await state(page), replied: await replies(page) };
+        const kept = seen => seen.text === caption && seen.photo === photoToo && seen.enabled && seen.reply && !seen.watching && seen.language === 'en';
+        return [before.text === caption && before.tab === tab && kept(changed) && changed.form === (tab === 'chat') && [returned, reconnected].every(seen => kept(seen) && seen.form && seen.replied), { before, changed, returned, reconnected }];
+      });
+      const closed = seen => !seen.form && !seen.enabled && !seen.replied && seen.watching && !seen.photo && !seen.text, look = async page => ({ ...await state(page), replied: await replies(page) });
+      await run('direct chat only watched', async open => { const page = await open(watched), before = await look(page), changed = { ...await translate(page), replied: await replies(page) }; await online(page); const reconnected = await look(page); return [closed(before) && !before.reply && !changed.reply && closed(changed) && changed.language === 'en' && closed(reconnected), { before, changed, reconnected }]; });
+      // The hub cannot take a member out of a room yet, so its answers are changed on the way in.
+      const removed = (page, id) => page.evaluate(id => { const real = window.fetch; window.fetch = async (url, options) => { const reply = await real(url, options); if (!String(url).includes('/threads/' + id + '?')) return reply; const value = await reply.json(); value.thread.members = value.thread.members.filter(member => member.kind === 'agent'); value.thread.image_upload_enabled = false; window.takenOut = true; return new Response(JSON.stringify(value), { status: reply.status, headers: reply.headers }); }; }, id);
+      for (const [what, id] of [['taken out of the room', room], ['taken out of the direct chat', direct]]) await run(what, async open => {
+        const page = await open(id); await compose(page); if (id === room) await page.click('[data-wr-tab="activity"]'); const before = await state(page); await removed(page, id); await online(page); await page.waitForFunction(() => window.takenOut, null, { timeout: 5000 }); await sleep(400); const after = await look(page), changed = { ...await translate(page), replied: await replies(page) };
+        const cleared = seen => !seen.photo && !seen.text && (id === room || closed(seen)); return [before.photo && before.text === caption && cleared(after) && cleared(changed), { before, after, changed }];
+      });
+    };
+    await Promise.all([lane('desktop', {}, '언어 방 데스크톱'), ...(phones[engine] ?? []).map((device, i) => lane(device, { device: playwright.devices[device] }, `언어 방 휴대폰 ${i}`))]);
+  };
   const kept = async () => {    if (!previous) return; const changed = await changedFiles();
     const cases = [[], ['workroom.css'], ['app.js'], ['workroom.css', 'app.js'], ['workroom.css', 'pwa.js'], ['workroom.css', 'workroom.js'], ['app.js', 'workroom.js'], ['app.js', 'pwa.js']].filter(older => older.every(name => changed.includes(name)));
     // Pages of one Firefox share the window's focus: another page's tap takes it away and hides the message buttons again. So one page at a time there.
@@ -519,12 +553,13 @@ try {
     for (const page of pages) await page.context().close();
   };
   const big = join(work, 'too-large.png'); await writeFile(big, ''); await truncate(big, 65 * 1024 * 1024);
-  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, late, steady, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, late, steady, language, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   // Messages from the other groups would change the list between the two captures, so this comparison runs first and alone.
   if (only.includes('unchanged')) await groups.unchanged().catch(error => record('group', false, { error: error.message }));
-  await Promise.all(only.filter(name => name !== 'unchanged' && name !== 'steady').map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
-  // It writes to a room that the other groups count.
+  await Promise.all(only.filter(name => !['unchanged', 'steady', 'language'].includes(name)).map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
+  // These write to a room that the other groups count, or add rooms.
   if (only.includes('steady')) await groups.steady().catch(error => record('group', false, { error: error.message }));
+  if (only.includes('language')) await groups.language().catch(error => record('group', false, { error: error.message }));
 } finally {
   await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }
   await writeFile(join(out, 'results.json'), JSON.stringify({ engine, version: browser?.version(), assets: current, results }, null, 2));

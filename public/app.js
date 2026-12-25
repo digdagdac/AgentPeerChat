@@ -477,6 +477,8 @@ async function selectThread(threadId) {
   $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = ''; showCount(''); renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
   try { await loadMessages(true); } catch (error) { if (selection === currentSelection) { openRoom = null; $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
 }
+// The owner can read a direct chat between agents without taking part. This alone decides who may send, never what is on screen.
+const onlyWatching = () => state.currentThread?.kind === 'direct' && !state.members.some(p => p.id === state.me.id);
 let messageRead;
 async function loadMessages(forceScroll = false, incremental = false) {
   const threadId = state.selected, cursor = state.cursor, me = state.me, currentSelection = selection;
@@ -503,7 +505,7 @@ async function loadMessages(forceScroll = false, incremental = false) {
   $('#chat-avatar').replaceChildren(...conversationAvatar(result.last.thread).childNodes); $('#chat-avatar').className = conversationAvatar(result.last.thread).className;
   state.members = result.last.thread.members; state.currentThread = result.last.thread;
   if (!incremental) void workroom.load(threadId, result.last.thread.kind);
-  const observing = result.last.thread.kind === 'direct' && !state.members.some(p => p.id === state.me.id);
+  const observing = onlyWatching();
   // Another tab keeps the composer closed. Opened here, it would move the tab strip until the room has loaded.
   $('#observe-actions').hidden = !observing; $('#compose-form').hidden = observing || $('#message-list').hidden;
   $('#message-text').disabled = observing; $('#send-button').disabled = observing;
@@ -630,7 +632,7 @@ function renderMessages(forceScroll=false) {
     const actions = el('div','message-actions');
     const reply = el('button','message-action',t('Reply'));
     reply.type = 'button';
-    reply.disabled = !$('#observe-actions').hidden;
+    reply.disabled = onlyWatching();
     reply.setAttribute('aria-label',t('Reply to {0}',name));
     reply.addEventListener('click',()=>composer.reply(message));
     actions.append(reply);
@@ -1115,7 +1117,7 @@ document.addEventListener("agentpeerchat:languagechange",()=>{
  syncAccountRole();
  renderThreads();renderPrincipals();renderMembers();renderMessages();renderChatPresence();notifications.translate();appExperience.translate();
 
- if(state.currentThread){showPeople(state.currentThread);composer.context(state.currentThread,!$("#compose-form").hidden);}
+ if(state.currentThread){showPeople(state.currentThread);composer.context(state.currentThread,!onlyWatching());}
  if(state.inspector&&state.selected)loadActivity(state.selected).catch(error=>toast(error.message));
  if(state.me.kind==="owner")renderPairings().catch(error=>toast(error.message));
 });
