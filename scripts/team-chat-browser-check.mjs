@@ -2,7 +2,8 @@
 //   node scripts/team-chat-browser-check.mjs <chromium|firefox|webkit> [outputDirectory]
 // TEAM_CHAT_ASSETS serves another copy of public/ (for a before/after run), TEAM_CHAT_OLD_ASSETS the
 // release that an already installed app starts from, TEAM_CHAT_EXECUTABLE a browser outside Playwright's cache.
-// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,press.
+// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,press,mobile. The mobile group uses an
+// Android profile in Chromium and an iPhone profile in WebKit. Firefox has no mobile emulation.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -29,13 +30,13 @@ let workerLog = ''; for (const stream of [worker.stdout, worker.stderr]) stream.
 const types = { js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', html: 'text/html; charset=utf-8', png: 'image/png', webmanifest: 'application/manifest+json' };
 const gateways = [];
 async function origin() {
-const proxy = { assets: current, down: false, sockets: new Set() };
+const proxy = { assets: current, down: false, sockets: new Set(), prefix: {} };
 const gateway = http.createServer(async (request, response) => {
   if (proxy.down) { request.socket.destroy(); return; }
   const path = new URL(request.url, 'http://local').pathname;
   if (!path.startsWith('/api/')) {
     const name = path === '/' ? 'index.html' : path.slice(1), type = types[name.split('.').at(-1)];
-    if (type && !name.includes('..')) try { const bytes = await readFile(join(proxy.assets, name)); response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=0, must-revalidate' }); response.end(bytes); return; } catch {}
+    if (type && !name.includes('..')) try { const file = await readFile(join(proxy.assets, name)), bytes = proxy.prefix[name] ? proxy.prefix[name] + file : file; response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=0, must-revalidate' }); response.end(bytes); return; } catch {}
     response.writeHead(404); response.end(); return;
   }
   const forward = http.request({ host: '127.0.0.1', port: upstream, path: request.url, method: request.method, headers: request.headers }, reply => { response.writeHead(reply.statusCode, reply.headers); reply.pipe(response); });
@@ -75,13 +76,15 @@ try {
   const still = (await api('/threads', { body: { title: '합성 고정 방', members: agents.map(a => a.id) } })).thread.id;
   for (let i = 1; i <= 30; i++) await say(still, `고정 방 ${i}\n확인용 **합성** 본문입니다.`, i % 3 ? agents[i % 4].key : undefined);
   await api(`/threads/${still}/plan`, { body: { text: '병렬 합성 작업', tasks: Array.from({ length: 8 }, (_, i) => ({ title: `병렬 단계 ${i + 1}`, kind: 'build', assignee_id: agents[i % 4].id })) } });
+  // Created last, so their new messages never move the rows that another phone is about to tap.
+  const away = []; for (const lane of [0, 1]) { const id = (await api('/threads', { body: { title: `합성 전환 방 ${lane}`, members: agents.map(a => a.id) } })).thread.id; for (let i = 0; i < 12; i++) await say(id, `전환 방 ${i}\n본문`, agents[i % 4].key); away.push(id); }
   const me = (await api('/me')).principal.id;
   const titles = (await api('/threads?after=0&limit=100')).items.map(t => t.kind === 'direct' ? t.participants.filter(p => p.id !== me).map(p => p.name).join(', ') : t.title).sort();
 
   browser = await playwright[engine].launch({ executablePath: process.env.TEAM_CHAT_EXECUTABLE || undefined });
   const viewport = { width: 1280, height: 720 };
-  async function open({ hash = '', init, size = viewport, context, at = main } = {}) {
-    context ??= await browser.newContext({ viewport: size, locale: 'ko-KR' }); context.setDefaultTimeout(10000);
+  async function open({ hash = '', init, size = viewport, device, context, at = main } = {}) {
+    context ??= await browser.newContext({ viewport: size, ...device, locale: 'ko-KR' }); context.setDefaultTimeout(10000);
     await context.addInitScript(() => { try { localStorage.setItem('agentgram.language', 'ko'); } catch {} });
     if (init) await context.addInitScript(init);
     const page = await context.newPage(), errors = []; page.on('pageerror', error => errors.push(error.message)); page.errors = errors;
@@ -198,7 +201,85 @@ try {
       await app.reload(); await listed(app); await compare('installed app second open', app, still); await app.context().close();
     });
   };
-  const groups = { flow, background, sizes, fresh, release, press }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  // Tells apart: the list is missing, the room did not open, the body is empty, or part of it is out of sight.
+  const phoneView = page => page.evaluate(() => {
+    const shown = node => !!node && node.getClientRects().length > 0, list = document.querySelector('#message-list');
+    if (!list) return { page: document.title };
+    const top = window.visualViewport.offsetTop, bottom = top + window.visualViewport.height, box = list.getBoundingClientRect(), last = [...list.querySelectorAll('.message')].at(-1);
+    const bubble = last?.querySelector('.bubble').getBoundingClientRect(), composer = document.querySelector('#message-text').getBoundingClientRect(), send = document.querySelector('#send-button').getBoundingClientRect();
+    return { rooms: document.querySelectorAll('.thread-item').length, listShown: shown(document.querySelector('#thread-list')), chatShown: shown(document.querySelector('.chat-panel')) && shown(list), title: document.querySelector('#chat-title').textContent,
+      ids: [...list.querySelectorAll('.message')].map(row => row.dataset.messageId), height: Math.round(box.height), visible: Math.round(bottom - top),
+      latest: !!bubble && Math.min(bubble.bottom, box.bottom, bottom) - Math.max(bubble.top, box.top, top) >= 12, composer: composer.height > 0 && composer.top >= top && Math.max(composer.bottom, send.bottom) <= bottom + 1 };
+  });
+  const phone = lane => async () => {
+    const name = phones[engine]?.[lane];
+    if (!name) { if (!lane) console.log(`SKIP ${engine} mobile: no mobile emulation in this engine`); return; }
+    const device = playwright.devices[name], size = device.viewport, wide = { width: Math.max(size.height, size.width), height: size.width }, at = await origin(), at2 = await origin();
+    const row = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first(), tap = (page, title) => row(page, title).tap();
+    const chat = async (label, page, id = still) => {
+      const wanted = await messagesOf(id); await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 5000 }).catch(() => {}); await sleep(400);
+      const seen = await phoneView(page).catch(() => sleep(2000).then(() => phoneView(page))), kind = seen.page ? 'offline page' : !seen.chatShown ? (seen.rooms ? 'room not opened' : 'list missing') : !same(seen.ids, wanted) ? 'body empty or wrong' : !seen.latest ? 'latest out of view' : !seen.composer ? 'composer out of view' : 'ok';
+      record(`${name} ${label}`, kind === 'ok', { kind, rooms: `${seen.rooms ?? 0}/${titles.length}`, messages: `${seen.ids?.length ?? 0}/${wanted.length}`, height: seen.height, visible: seen.visible });
+      await page.screenshot({ path: join(out, `${name} ${label}`.replace(/[^a-z0-9]+/gi, '-') + '.png') });
+    };
+    const start = async options => { const page = await signIn({ device, at, ...options }); await listed(page); await sleep(500); return page; };
+    const each = (label, action) => step(`${name} ${label}`, action);
+    await Promise.all([(async () => {
+      const page = await start();
+      await each('list', async () => { const seen = await phoneView(page); record(`${name} list`, seen.listShown && seen.rooms === titles.length, { rooms: `${seen.rooms}/${titles.length}` }); await page.screenshot({ path: join(out, `${name} list`.replace(/[^a-z0-9]+/gi, '-') + '.png') }); });
+      await each('open a room', async () => { await tap(page, '합성 고정 방'); await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); await chat('open a room', page); });
+      await each('back and another room', async () => { await page.tap('#chat-back'); await tap(page, '합성 도츠'); await chat('back and another room', page, dm); await page.tap('#chat-back'); await tap(page, '합성 고정 방'); await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); });
+      await each('address bar shown', async () => { await page.setViewportSize({ width: size.width, height: size.height - 60 }); await chat('address bar shown', page); await page.setViewportSize({ width: size.width, height: size.height + 50 }); await chat('address bar hidden', page); await page.setViewportSize(size); });
+      // Android resizes the page for the keyboard (interactive-widget=resizes-content).
+      await each('page resized by a keyboard', async () => { await page.tap('#message-text'); await page.setViewportSize({ width: size.width, height: size.height - 300 }); await chat('page resized by a keyboard', page); await page.evaluate(() => document.activeElement.blur()); await page.setViewportSize(size); await chat('keyboard closed', page); });
+      await each('landscape', async () => { await page.setViewportSize(wide); await chat('landscape', page); await page.setViewportSize(size); await chat('portrait again', page); });
+      await each('same room link after back', async () => {
+        await page.tap('#chat-back'); await page.evaluate(id => { location.href = '/#thread=' + id; }, still); await chat('same room link after back', page);
+        await page.evaluate(id => { location.href = '/#thread=' + id; }, dm); await chat('link to another room', page, dm);
+        await page.tap('#chat-back'); await page.evaluate(id => { location.href = '/#thread=' + id; }, still); await chat('link back to the first room', page); });
+      // Clicks a notification the way sw.js does: the worker moves the open window to the room's address.
+      await each('notification after back', async () => { const worker = page.context().serviceWorkers()[0]; if (!worker) return; await page.tap('#chat-back'); await worker.evaluate(async url => { const [client] = await self.clients.matchAll({ type: 'window' }); await client.navigate(url); }, '/#thread=' + still); await chat('notification after back', page); });
+      await page.context().close();
+    })(), (async () => {
+      const page = await start();
+      await each('press during a list refresh', async () => {
+        await sleep(1000); await row(page, '합성 고정 방').scrollIntoViewIfNeeded(); const box = await row(page, '합성 고정 방').boundingBox(), point = { x: box.x + 60, y: box.y + 30 }, cdp = engine === 'chromium' && await page.context().newCDPSession(page);
+        if (cdp) await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] }); else { await page.mouse.move(point.x, point.y); await page.mouse.down(); }
+        const redrawn = page.waitForResponse(response => response.url().includes('/api/v1/threads?')); await page.evaluate(() => window.dispatchEvent(new Event('online'))); await redrawn; await sleep(400);
+        if (cdp) await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }); else await page.mouse.up();
+        await chat('press during a list refresh', page); });
+      await each('reload with a room open', async () => { if (!(await phoneView(page)).chatShown) await tap(page, '합성 고정 방'); await page.reload(); await chat('reload with a room open', page); });
+      await each('page cache', async () => {
+        await page.evaluate(() => window.addEventListener('pageshow', event => { window.restored = event.persisted; })); await page.goto(at.base + '/offline.css'); await page.goBack(); await chat('back from another page', page); results.at(-1).fromPageCache = await page.evaluate(() => window.restored ?? false); });
+      await each('new tab from a link', async () => { const tab = await open({ context: page.context(), at, hash: '#thread=' + still }); await chat('new tab from a link', tab); await tab.close(); });
+      await page.context().close();
+    })(), (async () => {
+      // Another app is in front: the page is hidden, the connection drops and a message arrives.
+      const page = await start({ at: at2, init: () => { let hidden = false; Object.defineProperty(document, 'hidden', { get: () => hidden, configurable: true }); Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible', configurable: true }); window.setHidden = value => { hidden = value; document.dispatchEvent(new Event('visibilitychange')); }; } });
+      const mine = away[lane];
+      await each('return from another app', async () => {
+        await tap(page, `합성 전환 방 ${lane}`); await sleep(800);
+        await page.evaluate(() => window.setHidden(true)); at2.down = true; for (const socket of at2.sockets) socket.destroy(); await say(mine, '다른 앱을 쓰는 동안 온 메시지', agents[1].key); await sleep(700);
+        at2.down = false; await page.evaluate(() => window.setHidden(false)); await chat('return from another app', page, mine); });
+      await each('zoomed page', async () => { if (engine !== 'chromium') return; const cdp = await page.context().newCDPSession(page); await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2 }); await sleep(400); const height = await page.evaluate(() => document.querySelector('#conversations').getBoundingClientRect().height); await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }); await sleep(400); record(`${name} zoomed page keeps its layout`, height > size.height * .7, { height: Math.round(height) }); });
+      // iOS zooms in on a focused field below 16px and stays zoomed.
+      await each('field size', async () => { await page.tap('#chat-back').catch(() => {}); const sizes = await page.evaluate(() => Object.fromEntries(['#thread-search', '#message-text'].map(id => [id, parseFloat(getComputedStyle(document.querySelector(id)).fontSize)]))); record(`${name} field size`, Object.values(sizes).every(value => value >= 16), sizes); });
+      await page.context().close();
+    })(), (async () => {
+      // iOS keeps the page size and only shrinks the visual viewport. The numbers are simulated.
+      const page = await start({ init: () => { const view = window.visualViewport; let cut = 0; const real = Object.getOwnPropertyDescriptor(VisualViewport.prototype, 'height').get; Object.defineProperty(view, 'height', { get: () => real.call(view) - cut }); window.keyboard = value => { cut = value; view.dispatchEvent(new Event('resize')); }; } });
+      await each('page covered by a keyboard', async () => { await tap(page, '합성 고정 방'); await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); await page.tap('#message-text'); await page.evaluate(() => window.keyboard(300)); await chat('page covered by a keyboard', page); await page.evaluate(() => window.keyboard(0)); await chat('covering keyboard closed', page); });
+      await page.context().close();
+      // A browser without AbortSignal.timeout (iOS 15, older Android browsers) opens the app a second time.
+      const old = await origin(), without = 'delete AbortSignal.timeout;\n'; for (const file of ['sw.js', 'offline.js']) old.prefix[file] = without;
+      await each('second visit in an older browser', async () => { const visit = await start({ at: old, init: () => { delete AbortSignal.timeout; } }); await tap(visit, '합성 고정 방'); await visit.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 5000 }).catch(() => {}); await visit.reload(); await chat('second visit in an older browser', visit); await visit.context().close(); });
+      if (previous) await each('installed app after a release', async () => {
+        const next = await origin(); next.assets = previous; const app = await start({ at: next }); await tap(app, '합성 고정 방'); await app.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 5000 }).catch(() => {});
+        next.assets = current; await app.reload(); await sleep(3000); await chat('installed app after a release', app); await app.context().close(); });
+    })()]);
+  };
+  const phones = { chromium: ['Pixel 7', 'Galaxy S9+'], webkit: ['iPhone 14', 'iPhone SE'] }, mobile = () => Promise.all([phone(0)(), phone(1)()]);
+  const groups = { flow, background, sizes, fresh, release, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   await Promise.all(only.map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
 } finally {
   await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }

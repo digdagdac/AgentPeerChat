@@ -104,6 +104,15 @@ test('pwa-assets.js hash matches current public shell assets and includes task b
   }
 });
 
+test('service worker serves the app in a browser without AbortSignal.timeout', async () => {
+  const swSource = await readFile('public/sw.js', 'utf8');
+  const { sandbox, listeners } = createSwHarness({ networkFetch: async () => new Response('app'), initialCaches: { shell: { '/offline.html': new Response('offline') } } });
+  sandbox.AbortSignal = {}; sandbox.PWA_CACHE = 'shell'; sandbox.PWA_ASSETS = [];
+  vm.runInNewContext(swSource, sandbox);
+  let answer; listeners.get('fetch')({ request: { url: 'https://app.test/', method: 'GET', mode: 'navigate' }, respondWith(value) { answer = value; } });
+  assert.equal(await (await answer).text(), 'app');
+});
+
 test('service worker precaches with reload, serves fresh assets network-first after deploy, and falls back offline', async () => {
   const [swSource, pwaAssetsSource] = await Promise.all([
     readFile('public/sw.js', 'utf8'),
