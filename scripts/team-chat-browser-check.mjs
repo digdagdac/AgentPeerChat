@@ -352,15 +352,17 @@ try {
     for (const at of [old, main]) { const page = await signIn({ at }); await listed(page); await pick(page, '합성 고정 방'); await page.locator('#workroom-pipeline:not([hidden])').waitFor({ timeout: 8000 }); await sleep(1500); pages.push(page); }
     for (const [width, height] of [[1920, 1080], [1366, 768], [1280, 720], [1280, 600], [1024, 768], [1024, 500], [900, 700], [801, 720], [1280, 420]]) for (const tab of ['chat', 'activity']) await step(`unchanged ${width}x${height} ${tab}`, async () => {
       // Even two runs of the same files differ by one step of colour on a few rounded borders.
-      let shots, pixels = Infinity; for (let attempt = 0; attempt < 3 && pixels; attempt++) { shots = []; for (const [i, page] of pages.entries()) { await page.setViewportSize({ width, height }); await page.click(`[data-wr-tab="${tab}"]`); await page.mouse.move(0, 0); await page.evaluate(() => document.activeElement.blur()); await sleep(400); shots.push(await page.screenshot({ animations: 'disabled', path: join(out, `desktop ${width}x${height} ${tab} ${i ? 'after' : 'before'}`.replace(/ /g, '-') + '.png') })); }
-        pixels = await pages[0].evaluate(async shots => { const [a, b] = await Promise.all(shots.map(async data => { const image = await createImageBitmap(await (await fetch('data:image/png;base64,' + data)).blob()), canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext('2d'); context.drawImage(image, 0, 0); return context.getImageData(0, 0, image.width, image.height).data; })); return a.length === b.length ? a.reduce((n, value, i) => n + (Math.abs(value - b[i]) > 2), 0) : Infinity; }, shots.map(shot => shot.toString('base64'))); }
+      let shots, pixels = Infinity; for (let attempt = 0; attempt < 3 && pixels; attempt++) { shots = []; for (const [i, page] of pages.entries()) { await page.setViewportSize({ width, height }); await page.click(`[data-wr-tab="${tab}"]`); await page.mouse.move(0, 0); await page.evaluate(() => { document.activeElement.blur(); document.querySelector('#thread-list').scrollTop = 0; }); await sleep(400); shots.push(await page.screenshot({ animations: 'disabled', path: join(out, `desktop ${width}x${height} ${tab} ${i ? 'after' : 'before'}`.replace(/ /g, '-') + '.png') })); }
+        pixels = await pages[0].evaluate(async shots => { const [a, b] = await Promise.all(shots.map(async data => { const image = await createImageBitmap(await (await fetch('data:image/png;base64,' + data)).blob()), canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height }), context = canvas.getContext('2d'); context.drawImage(image, 0, 0); return context.getImageData(0, 0, image.width, image.height).data; })); return a.length === b.length ? a.reduce((n, value, i) => n + (Math.abs(value - b[i]) > 2), 0) : Infinity; }, shots.map(shot => shot.toString('base64'))); }
       record(`unchanged ${width}x${height} ${tab}`, pixels === 0, { pixels });
     });
     for (const page of pages) await page.context().close();
   };
   const big = join(work, 'too-large.png'); await writeFile(big, ''); await truncate(big, 65 * 1024 * 1024);
   const groups = { unchanged, flow, reopen, background, sizes, fresh, release, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
-  await Promise.all(only.map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
+  // Messages from the other groups would change the list between the two captures, so this comparison runs first and alone.
+  if (only.includes('unchanged')) await groups.unchanged().catch(error => record('group', false, { error: error.message }));
+  await Promise.all(only.filter(name => name !== 'unchanged').map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
 } finally {
   await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }
   await writeFile(join(out, 'results.json'), JSON.stringify({ engine, version: browser?.version(), assets: current, results }, null, 2));
