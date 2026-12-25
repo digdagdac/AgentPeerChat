@@ -2,9 +2,12 @@
 //   node scripts/team-chat-browser-check.mjs <chromium|firefox|webkit> [outputDirectory]
 // TEAM_CHAT_ASSETS serves another copy of public/ (for a before/after run), TEAM_CHAT_OLD_ASSETS the
 // release that an already installed app starts from, TEAM_CHAT_EXECUTABLE a browser outside Playwright's cache.
-// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,mixed,press,mobile,unchanged,reopen. The mobile group uses an
+// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,mixed,turned,turnedback,kept,press,mobile,unchanged,reopen. The mobile group uses an
 // Android profile in Chromium and an iPhone profile in WebKit. Firefox has no mobile emulation.
 // The mixed group starts from an installed TEAM_CHAT_OLD_ASSETS app and leaves it with one file of the other release.
+// The turned group does the same with one or two older files, turns the phone and opens the keyboard. The turnedback group has one new
+// file in the older release: a NOTE line, not a result, where the older release alone fails the same look. The kept group looks at the
+// reading position, the draft, the photo and a failed message in such a mix.
 // The unchanged group compares desktop windows with TEAM_CHAT_OLD_ASSETS pixel by pixel.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -31,6 +34,7 @@ let workerLog = ''; for (const stream of [worker.stdout, worker.stderr]) stream.
 // One origin in front of the Worker: it can swap releases, cut the network and record failed requests.
 // Each group of checks gets its own origin, so the groups can run side by side.
 const types = { js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', html: 'text/html; charset=utf-8', png: 'image/png', webmanifest: 'application/manifest+json' };
+const policy = /'Content-Security-Policy', "([^"]+)"/.exec(await readFile('src/index.ts', 'utf8'))[1]; // the same limits as the real hub
 const gateways = [];
 async function origin() {
 const proxy = { assets: current, down: false, sockets: new Set(), prefix: {}, from: {}, lose: {} };
@@ -41,7 +45,7 @@ const gateway = http.createServer(async (request, response) => {
     const name = path === '/' ? 'index.html' : path.slice(1), type = types[name.split('.').at(-1)];
     // lose: '503', 'drop' (connection cut) or 'stall' (no answer at all). from: another release for one file.
     const lost = proxy.lose[name]; if (lost) { proxy.lost = (proxy.lost ?? 0) + 1; if (lost === 'drop') request.socket.destroy(); else if (lost === '503') { response.writeHead(503); response.end(); } return; }
-    if (type && !name.includes('..')) try { const file = await readFile(join(proxy.from[name] ?? proxy.assets, name)), bytes = proxy.prefix[name] ? proxy.prefix[name] + file : file; response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=0, must-revalidate' }); response.end(bytes); return; } catch {}
+    if (type && !name.includes('..')) try { const file = await readFile(join(proxy.from[name] ?? proxy.assets, name)), bytes = proxy.prefix[name] ? proxy.prefix[name] + file : file; response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=0, must-revalidate', 'Content-Security-Policy': policy }); response.end(bytes); return; } catch {}
     response.writeHead(404); response.end(); return;
   }
   const forward = http.request({ host: '127.0.0.1', port: upstream, path: request.url, method: request.method, headers: request.headers }, reply => { response.writeHead(reply.statusCode, reply.headers); reply.pipe(response); });
@@ -261,6 +265,73 @@ try {
     const queue = [...cases]; await Promise.all(Array.from({ length: 7 }, async () => { for (let item; (item = queue.shift());) await step(`mixed ${item.name} ${item.how}`, async () => {
       const { ok, ...detail } = await attempt(item, current); if (!ok) detail.withoutRelease = await attempt(item, previous).catch(error => ({ ok: false, error: error.message.split('\n')[0] })); record(`mixed ${item.name} ${item.how}`, ok, detail); }); }));
   };
+  // The same mixes on a phone that is turned and typed on. Nothing is repeated: the look after 1.2 s and the one 3 s later both count.
+  const changedFiles = async () => {
+    const files = async (root, base = '') => (await Promise.all((await readdir(join(root, base), { withFileTypes: true })).map(entry => entry.isDirectory() ? files(root, base + entry.name + '/') : [base + entry.name]))).flat();
+    const bytes = (root, name) => readFile(join(root, name)).catch(() => null), listOf = async root => JSON.parse(/PWA_ASSETS=(\[.*?\])/.exec(await readFile(join(root, 'pwa-assets.js'), 'utf8'))[1]).map(path => path.slice(1));
+    const shell = new Set([...await listOf(previous), ...await listOf(current), 'sw.js', 'pwa-assets.js']), changed = [];
+    for (const name of new Set([...await files(previous), ...await files(current)])) { const [a, b] = [await bytes(previous, name), await bytes(current, name)]; if (shell.has(name) && !(a && b && a.equals(b))) changed.push(name); }
+    return changed;
+  };
+  // An installed app of the older release, with the room open, that finds the new release except for the older files.
+  const halfUpdated = async (older, onlyNew) => {
+    const at = await origin(); at.assets = previous; const page = await signIn({ at, size: { width: 412, height: 839 }, device: phones[engine] && { ...playwright.devices[phones[engine][0]], viewport: { width: 412, height: 839 } } });
+    for (let i = 0; i < 3 && !(await listed(page)); i++) { await page.goto('about:blank'); await page.goto(at.base + '/#access_key=' + ownerKey); }
+    await page.locator('.thread-item').filter({ hasText: '합성 고정 방' }).first().evaluate(node => node.click()); await page.waitForFunction(() => location.hash.startsWith('#thread='));
+    const controlled = await page.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 8000 }).then(() => true, () => false); await sleep(300); page.errors.length = 0; const stored = () => page.evaluate(() => caches.keys()).catch(() => []), before = await stored();
+    if (onlyNew) for (const name of onlyNew) at.from[name] = current; else { at.assets = current; for (const name of older) at.lose[name] = name === 'index.html' ? 'stall' : '503'; }
+    // Requests of the page that is being left are reported as errors in WebKit. The new page starts from none.
+    page.once('framenavigated', () => { page.errors.length = 0; }); const loads = page.loads; await page.reload({ timeout: 30000 });
+    // With nothing lost the new worker takes over and reloads the page once. That is the end of the update, not part of a mix.
+    if (older && !older.length) for (let i = 0; i < 80 && !(page.loads >= loads + 2 && !same(await stored(), before)); i++) await sleep(250);
+    await listed(page); const wanted = await messagesOf(still);
+    await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 12000 }).catch(() => {});
+    return { at, page, controlled, wanted };
+  };
+  const sizesOnPhone = [['upright', 412, 839], ['on its side', 839, 412], ['keyboard', 412, 539]];
+  const turn = async (page, [name, width, height]) => { await page.setViewportSize({ width, height }); if (name === 'keyboard') await page.focus('#message-text'); else await page.evaluate(() => document.activeElement?.blur()); };
+  const pairFiles = ['workroom.css', 'app.js', 'workroom.js', 'pwa.js', 'index.html'];
+  const turned = async () => {
+    if (!previous) return; const changed = await changedFiles(), pairs = pairFiles.flatMap((a, i) => pairFiles.slice(i + 1).map(b => [a, b]));
+    const cases = [{ label: 'nothing older', older: [] }, ...changed.map(name => ({ label: `older ${name}`, older: [name] })), ...pairs.filter(pair => pair.every(name => changed.includes(name))).map(pair => ({ label: `older ${pair.join(' + ')}`, older: pair }))];
+    record('turned files', changed.length > 0, { changed, cases: cases.length }); await turnEach(cases);
+  };
+  const turnedback = async () => {
+    if (!previous) return; const changed = await changedFiles(), alone = (await turnEach([{ label: 'older release alone', onlyNew: [] }], () => true))[0];
+    await turnEach(changed.map(name => ({ label: `only new ${name}`, onlyNew: [name] })), () => !alone);
+  };
+  const turnEach = async (cases, noteOnly = () => false) => {
+    const outcomes = [], queue = [...cases]; await Promise.all(Array.from({ length: 6 }, async () => { for (let item; (item = queue.shift());) await step(`turned ${item.label}`, async () => {
+      const { page, at, controlled, wanted } = await halfUpdated(item.older, item.onlyNew); try {
+        const looks = {}; let ok = controlled;
+        for (const size of sizesOnPhone) { await turn(page, size); looks[size[0]] = []; for (const wait of [1200, 3000]) { await sleep(wait); const seen = await view(page); const good = same(seen.ids, wanted) && seen.bodyShown && seen.latestWhole && seen.below <= 1; ok &&= good; looks[size[0]].push({ good, height: seen.height, below: seen.below, whole: seen.latestWhole, ...(same(seen.ids, wanted) ? {} : { messages: seen.ids.length }) }); if (wait === 1200) await page.screenshot({ path: join(out, `turned ${item.label} ${size[0]}`.replace(/[^a-z0-9]+/gi, '-') + '.png') }); } }
+        const lost = item.onlyNew || !item.older.length || at.lost > 0;
+        const pass = ok && lost && !page.errors.length, detail = { ...Object.fromEntries(Object.entries(looks).map(([name, [first, later]]) => [name, { first, ...(same(first, later) ? {} : { later }) }])), ...(controlled ? {} : { controlled }), ...(lost ? {} : { lost }), ...(page.errors.length ? { errors: [...new Set(page.errors)] } : {}) }; outcomes.push(pass);
+        if (pass || !noteOnly()) record(`turned ${item.label}`, pass, detail); else console.log(`NOTE ${engine} turned ${item.label} ${JSON.stringify(detail)}`);
+      } finally { await page.context().close(); }
+    }); })); return outcomes;
+  };
+  const kept = async () => {
+    if (!previous) return; const changed = await changedFiles();
+    const cases = [[], ['workroom.css'], ['app.js'], ['workroom.css', 'app.js'], ['workroom.css', 'pwa.js'], ['workroom.css', 'workroom.js'], ['app.js', 'workroom.js'], ['app.js', 'pwa.js']].filter(older => older.every(name => changed.includes(name)));
+    await Promise.all(cases.map(older => step(`kept with older ${older.join(' + ') || 'nothing'}`, async () => {
+      const label = `kept with older ${older.join(' + ') || 'nothing'}`, { page } = await halfUpdated(older); try {
+        await sleep(1200); const place = () => page.evaluate(() => { const list = document.querySelector('#message-list'); const edge = list.getBoundingClientRect().top; return { first: [...list.querySelectorAll('.message')].findIndex(row => row.getBoundingClientRect().bottom > edge + 1), top: Math.round(list.scrollTop), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight) }; });
+        await page.evaluate(() => { document.querySelector('#message-list').scrollTop -= 900; }); await sleep(400); const before = await place(), during = [];
+        for (const size of [...sizesOnPhone.slice(1), sizesOnPhone[0]]) { await turn(page, size); await sleep(1200); during.push(await place()); }
+        record(`${label}: reading position`, before.below > 500 && during.every(at => at.below > 100), { before, during });
+        await page.evaluate(() => { const list = document.querySelector('#message-list'); list.scrollTop = list.scrollHeight; }); await sleep(300);
+        await page.locator('#message-list .message .bubble').last().click(); await sleep(300); const buttons = await page.locator('#message-list .message').last().evaluate(row => [...row.querySelectorAll('.message-action')].filter(node => { const box = node.getBoundingClientRect(); return box.width >= 24 && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === node; }).length);
+        record(`${label}: message buttons after a tap`, buttons > 0, { buttons }); await page.evaluate(() => document.activeElement.blur()); await sleep(200);
+        await page.setInputFiles('#image-file-input', photo); await page.locator('#composer-image-preview[src^="blob:"]').waitFor(); await page.fill('#message-text', '사진 설명');
+        if (await page.inputValue('#message-text') !== '사진 설명') { console.log(`NOTE ${engine} ${label}: the tool's text never arrived, typed again`); await page.focus('#message-text'); await page.keyboard.insertText('사진 설명'); }
+        const draft = () => page.evaluate(() => ({ text: document.querySelector('#message-text').value, photo: !document.querySelector('#composer-image-strip').hidden && !!document.querySelector('#composer-image-preview[src^="blob:"]'), error: document.querySelector('#compose-error').textContent, end: Math.round(document.querySelector('#message-list').scrollHeight - document.querySelector('#message-list').scrollTop - document.querySelector('#message-list').clientHeight) })), all = async () => { const seen = []; for (const size of [...sizesOnPhone.slice(1), sizesOnPhone[0]]) { await turn(page, size); await sleep(700); seen.push(await draft()); } return seen; };
+        const withPhoto = await all(); record(`${label}: draft and photo`, withPhoto.every(seen => seen.text === '사진 설명' && seen.photo && seen.end <= 1), { seen: withPhoto });
+        await page.click('#composer-image-remove'); await page.fill('#message-text', '못 보낸 글'); await fail(page, '/messages'); await page.click('#send-button'); await page.waitForFunction(() => document.querySelector('#compose-error').textContent, null, { timeout: 5000 }); const failure = (await draft()).error;
+        const afterFailure = await all(); record(`${label}: failed message`, afterFailure.every(seen => seen.text === '못 보낸 글' && seen.error === failure && !seen.photo), { failure, seen: afterFailure });
+      } finally { await page.context().close(); }
+    })));
+  };
   // Tells apart: the list is missing, the room did not open, the body is empty, or part of it is out of sight.
   const phoneView = page => page.evaluate(() => {
     const shown = node => !!node && node.getClientRects().length > 0, list = document.querySelector('#message-list');
@@ -400,7 +471,7 @@ try {
     for (const page of pages) await page.context().close();
   };
   const big = join(work, 'too-large.png'); await writeFile(big, ''); await truncate(big, 65 * 1024 * 1024);
-  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   // Messages from the other groups would change the list between the two captures, so this comparison runs first and alone.
   if (only.includes('unchanged')) await groups.unchanged().catch(error => record('group', false, { error: error.message }));
   await Promise.all(only.filter(name => name !== 'unchanged').map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));

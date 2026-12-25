@@ -5,6 +5,7 @@
 
 // Read through the module object: during an update pwa.js can still be the release before, without this name.
 import * as pwa from './pwa.js';
+void import('./update-guard.js').catch(()=>{}); // fills in for older files while a release goes out
 
 export const EVENT_KIND_KO = {
   created: '작업 생성',

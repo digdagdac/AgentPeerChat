@@ -1,4 +1,5 @@
 import {t} from './i18n.js';
+void import('./update-guard.js').catch(()=>{}); // fills in for older files while a release goes out
 // One column: phones, and low windows such as a phone on its side. The style sheets repeat this list.
 export const ONE_COLUMN='(max-width: 800px), (max-width: 1024px) and (max-height: 480px), (pointer: coarse) and (max-height: 480px)';
 // Every pixel counts while an on-screen keyboard is open. A focused field covers browsers that resize the page for it.

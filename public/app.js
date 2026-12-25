@@ -16,6 +16,7 @@ import { createRoomWork } from './room-work.js';
 import { createWorkroomUI, formatThreadPreview } from './workroom.js';
 import { createReplyLimitStrip } from './reply-limit.js';
 import { createImageViewer } from './image-viewer.js';
+void import('./update-guard.js').catch(()=>{}); // fills in for older files while a release goes out
 initLanguage();
 const $ = selector => document.querySelector(selector);
 const appBase = document.querySelector('meta[name="agentpeerchat-base"]')?.content ?? document.querySelector('meta[name="agentgram-base"]')?.content ?? '';
@@ -81,7 +82,7 @@ $('#show-archived').addEventListener('change',renderThreads);
 
 // The flow strip, a banner or the keyboard can shrink the list after it was scrolled to the end.
 // A scroll event that arrives before the observer still describes the old height, so it does not count.
-let atLatest = true, listHeight = 0;
+let atLatest = true, listHeight = 0; $('#message-list').dataset.keepsLatest = ''; // tells update-guard.js that this is done here
 $('#message-list').addEventListener('scroll', () => { const list = $('#message-list'); if (list.clientHeight === listHeight) atLatest = list.scrollHeight - list.scrollTop - list.clientHeight < 100; });
 new ResizeObserver(() => { const list = $('#message-list'); listHeight = list.clientHeight; if (atLatest) list.scrollTop = list.scrollHeight; }).observe($('#message-list'));
 // On phones the buttons of a tapped message float beside it, inside the visible part of the list, so nothing moves.
