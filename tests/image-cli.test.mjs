@@ -42,10 +42,13 @@ function runCli(script, args, env, input) {
   });
 }
 
-test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', { timeout: 180000 }, async t => {
+for (const [mode, access] of [
+  ['listed', { AGENTPEERCHAT_IMAGE_ROOMS: room, AGENTPEERCHAT_IMAGE_PRINCIPALS: owner + ',' + agent }],
+  ['members', { AGENTPEERCHAT_IMAGE_ACCESS: 'members', AGENTPEERCHAT_IMAGE_DENIED_PRINCIPALS: textOnly }]
+]) test(mode + ' photo access: CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', { timeout: 180000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'agentpeerchat-image-cli-'));
   const databasePath = join(directory, 'hub.sqlite');
-  const imageConfig = { AGENTPEERCHAT_IMAGE_UPLOADS: '1', AGENTPEERCHAT_IMAGE_ROOMS: room, AGENTPEERCHAT_IMAGE_PRINCIPALS: owner + ',' + agent };
+  const imageConfig = { AGENTPEERCHAT_IMAGE_UPLOADS: '1', ...access };
   const closers = [];
   t.after(async () => { for (const close of closers.reverse()) await close().catch(() => {}); await rm(directory, { recursive: true, force: true }); });
 
@@ -125,7 +128,7 @@ test('CLI 0.2.0 photo commands, CLI 0.1.28 and f4c709a Worker stay compatible', 
   assert.match(overwrite.stderr, /already exists/);
   assert.equal(await readFile(out + '.keep', 'utf8'), 'existing');
 
-  // A room member outside the photo allowlist (text-only identity) cannot download.
+  // A room member without photo access (text-only identity) cannot download.
   const denied = await runCli(cli, ['image-get', receipt.image_id, '--out', join(directory, 'denied.jpg')], env(textOnly));
   assert.notEqual(denied.code, 0);
   assert.match(denied.stderr, /HTTP 404/);
