@@ -1,5 +1,14 @@
 import {t} from './i18n.js';
 void import('./update-guard.js').catch(()=>{}); // fills in for older files while a release goes out
+// An app.js from before this release does not say that it keeps the end of the chat, and one from before 7f31d0a does not keep it.
+// The same lines are in pwa.js and workroom.js, as either can be the older one; the first to run takes it on. They do not wait for
+// update-guard.js, because the phone can be turned before it arrives. The rule is the one in app.js, so next to 7f31d0a nothing is added.
+setTimeout(()=>{
+ const list=globalThis.document?.querySelector?.('#message-list');if(!list?.dataset||'keepsLatest'in list.dataset||!globalThis.ResizeObserver)return;
+ list.dataset.keepsLatest='beside an older app.js';let latest=true,height=0;
+ list.addEventListener('scroll',()=>{if(height&&list.clientHeight===height)latest=list.scrollHeight-list.scrollTop-list.clientHeight<100;});
+ new ResizeObserver(()=>{height=list.clientHeight;if(latest)list.scrollTop=list.scrollHeight;}).observe(list);
+});
 // One column: phones, and low windows such as a phone on its side. The style sheets repeat this list.
 export const ONE_COLUMN='(max-width: 800px), (max-width: 1024px) and (max-height: 480px), (pointer: coarse) and (max-height: 480px)';
 // Every pixel counts while an on-screen keyboard is open. A focused field covers browsers that resize the page for it.

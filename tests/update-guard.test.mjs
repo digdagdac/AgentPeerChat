@@ -23,6 +23,7 @@ test('the fallback uses the same windows as the app and only touches an open roo
 test('any one of app.js, workroom.js and pwa.js brings the fallback, and the current app.js keeps the end of the chat itself', async () => {
   for (const file of ['app.js', 'workroom.js', 'pwa.js']) assert.match(await readFile('public/' + file, 'utf8'), /^void import\('\.\/update-guard\.js'\)\.catch\(\(\)=>\{\}\);/m, file);
   assert.match(await readFile('public/app.js', 'utf8'), /dataset\.keepsLatest = ''/);
-  assert.match(await readFile('public/update-guard.js', 'utf8'), /'keepsLatest'in list\.dataset/);
+  const [one, other] = await Promise.all(['pwa.js', 'workroom.js'].map(async file => /^setTimeout\(\(\)=>\{\r?\n const list=[^]*?^\}\);/m.exec(await readFile('public/' + file, 'utf8'))?.[0]));
+  assert.ok(one); assert.equal(one, other);
   assert.ok((await readFile('public/pwa-assets.js', 'utf8')).includes('"/update-guard.js"'));
 });

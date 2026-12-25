@@ -6,6 +6,15 @@
 // Read through the module object: during an update pwa.js can still be the release before, without this name.
 import * as pwa from './pwa.js';
 void import('./update-guard.js').catch(()=>{}); // fills in for older files while a release goes out
+// An app.js from before this release does not say that it keeps the end of the chat, and one from before 7f31d0a does not keep it.
+// The same lines are in pwa.js and workroom.js, as either can be the older one; the first to run takes it on. They do not wait for
+// update-guard.js, because the phone can be turned before it arrives. The rule is the one in app.js, so next to 7f31d0a nothing is added.
+setTimeout(()=>{
+ const list=globalThis.document?.querySelector?.('#message-list');if(!list?.dataset||'keepsLatest'in list.dataset||!globalThis.ResizeObserver)return;
+ list.dataset.keepsLatest='beside an older app.js';let latest=true,height=0;
+ list.addEventListener('scroll',()=>{if(height&&list.clientHeight===height)latest=list.scrollHeight-list.scrollTop-list.clientHeight<100;});
+ new ResizeObserver(()=>{height=list.clientHeight;if(latest)list.scrollTop=list.scrollHeight;}).observe(list);
+});
 
 export const EVENT_KIND_KO = {
   created: '작업 생성',

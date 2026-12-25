@@ -37,10 +37,12 @@ const types = { js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', 
 const policy = /'Content-Security-Policy', "([^"]+)"/.exec(await readFile('src/index.ts', 'utf8'))[1]; // the same limits as the real hub
 const gateways = [];
 async function origin() {
-const proxy = { assets: current, down: false, sockets: new Set(), prefix: {}, from: {}, lose: {} };
+const proxy = { assets: current, down: false, sockets: new Set(), prefix: {}, from: {}, lose: {}, slow: {} };
 const gateway = http.createServer(async (request, response) => {
   if (proxy.down) { request.socket.destroy(); return; }
   const path = new URL(request.url, 'http://local').pathname;
+  // slow: milliseconds before the answer, by file name or by the last part of an API path.
+  const wait = proxy.slow[path.split('/').at(-1)]; if (wait) await Promise.all([sleep(wait), proxy.hold]);
   if (!path.startsWith('/api/')) {
     const name = path === '/' ? 'index.html' : path.slice(1), type = types[name.split('.').at(-1)];
     // lose: '503', 'drop' (connection cut) or 'stall' (no answer at all). from: another release for one file.
@@ -274,14 +276,15 @@ try {
     return changed;
   };
   // An installed app of the older release, with the room open, that finds the new release except for the older files.
-  const halfUpdated = async (older, onlyNew) => {
+  const halfUpdated = async (older, onlyNew, slow = {}) => {
     const at = await origin(); at.assets = previous; const page = await signIn({ at, size: { width: 412, height: 839 }, device: phones[engine] && { ...playwright.devices[phones[engine][0]], viewport: { width: 412, height: 839 } } });
     for (let i = 0; i < 3 && !(await listed(page)); i++) { await page.goto('about:blank'); await page.goto(at.base + '/#access_key=' + ownerKey); }
     await page.locator('.thread-item').filter({ hasText: '합성 고정 방' }).first().evaluate(node => node.click()); await page.waitForFunction(() => location.hash.startsWith('#thread='));
     const controlled = await page.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 8000 }).then(() => true, () => false); await sleep(300); page.errors.length = 0; const stored = () => page.evaluate(() => caches.keys()).catch(() => []), before = await stored();
     if (onlyNew) for (const name of onlyNew) at.from[name] = current; else { at.assets = current; for (const name of older) at.lose[name] = name === 'index.html' ? 'stall' : '503'; }
+    at.slow = slow; if (slow['update-guard.js']) at.hold = new Promise(done => { at.release = done; });
     // Requests of the page that is being left are reported as errors in WebKit. The new page starts from none.
-    page.once('framenavigated', () => { page.errors.length = 0; }); const loads = page.loads; await page.reload({ timeout: 30000 });
+    page.once('framenavigated', () => { page.errors.length = 0; }); const loads = page.loads; await page.reload({ timeout: 30000, waitUntil: at.hold ? 'commit' : 'load' }); // WebKit's load event waits for the held file
     // With nothing lost the new worker takes over and reloads the page once. That is the end of the update, not part of a mix.
     if (older && !older.length) for (let i = 0; i < 80 && !(page.loads >= loads + 2 && !same(await stored(), before)); i++) await sleep(250);
     await listed(page); const wanted = await messagesOf(still);
@@ -311,17 +314,61 @@ try {
       } finally { await page.context().close(); }
     }); })); return outcomes;
   };
-  const kept = async () => {
+  // The first message in sight, the scroll position and the distance to the end.
+  const place = page => page.evaluate(() => { const list = document.querySelector('#message-list'), edge = list.getBoundingClientRect().top; return { first: [...list.querySelectorAll('.message')].findIndex(row => row.getBoundingClientRect().bottom > edge + 1), top: Math.round(list.scrollTop), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight) }; });
+  // update-guard.js answers after 3.4 s, and never before the phone was turned. Nothing is repeated.
+  const late = async () => {
     if (!previous) return; const changed = await changedFiles();
+    const cases = [['app.js'], ['app.js', 'pwa.js'], ['app.js', 'workroom.js'], ['workroom.css'], ['workroom.css', 'app.js']].filter(older => older.every(name => changed.includes(name)));
+    const [upright, side, keyboard] = sizesOnPhone, queue = cases.flatMap(older => ['turned', 'turned and typed on', 'scrolled up by hand'].map(what => ({ older, what })));
+    await Promise.all(Array.from({ length: 3 }, async () => { for (let item; (item = queue.shift());) { const { older, what } = item, label = `late with older ${older.join(' + ')}: ${what}`; await step(label, async () => {
+      const { at, page, controlled, wanted } = await halfUpdated(older, undefined, { 'update-guard.js': 3400 }); try {
+        const arrived = () => page.evaluate(() => performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/update-guard.js') && entry.responseEnd > 0));
+        const look = async () => { const seen = await view(page); return { good: same(seen.ids, wanted) && seen.bodyShown && seen.latestWhole && seen.below <= 1, height: seen.height, below: seen.below, whole: seen.latestWhole }; };
+        const settle = async () => { at.release(); await page.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/update-guard.js') && entry.responseEnd > 0), null, { timeout: 10000 }); await sleep(1000); };
+        const seen = {}; let ok; await sleep(450);
+        if (what === 'scrolled up by hand') {
+          await page.evaluate(() => { document.querySelector('#message-list').scrollTop -= 800; }); await sleep(200); seen.start = await place(page);
+          await turn(page, side); await sleep(300); seen.early = !(await arrived()); seen.before = await place(page); await settle(); seen.after = await place(page);
+          await turn(page, upright); await sleep(1200); seen.back = await place(page);
+          // The older sheet itself moves the reader when the phone is turned, before the fallback is there. Then only its arrival is judged.
+          ok = seen.start.below > 500 && seen.after.first === seen.before.first && seen.after.below > 1 && seen.back.below > 100 && (older.includes('workroom.css') || seen.back.first === seen.start.first);
+        } else {
+          seen.start = await look(); await turn(page, side); await sleep(300); if (what !== 'turned') { await turn(page, keyboard); await sleep(300); }
+          seen.early = !(await arrived()); seen.before = await look(); await settle(); seen.after = await look();
+          await turn(page, what === 'turned' ? keyboard : upright); await sleep(1200); seen.next = await look(); ok = seen.after.good && seen.next.good;
+        }
+        record(label, ok && controlled && seen.early && !page.errors.length, { ...seen, ...(page.errors.length ? { errors: page.errors } : {}) });
+      } finally { await page.context().close(); }
+    }); } }));
+  };
+  // Another tab is open while the room loads again: the tab strip must not move under the finger.
+  const steady = async () => { for (const [name, size] of [['desktop', viewport], ['phone', { width: 412, height: 839 }]]) await step(`tab strip ${name}`, async () => {
+    const at = await origin(), page = await signIn({ at, size }); await listed(page); await pick(page, '합성 팀 대화'); await page.locator('#attach-image-button').waitFor(); await page.locator('#workroom-pipeline:not([hidden])').waitFor();
+    await page.setInputFiles('#image-file-input', photo); await page.locator('#composer-image-preview[src^="blob:"]').waitFor(); await page.fill('#message-text', '사진 설명'); await page.click('[data-wr-tab="activity"]'); await sleep(500);
+    at.slow = { workroom: 800 };
+    const watch = async action => { await page.evaluate(() => { window.tops = []; const look = () => { const top = Math.round(document.querySelector('#workroom-tabs').getBoundingClientRect().top); if (window.tops.at(-1) !== top) window.tops.push(top); window.watching = requestAnimationFrame(look); }; look(); }); await action(); await sleep(2500); return page.evaluate(() => { cancelAnimationFrame(window.watching); return { tops: window.tops, tab: document.querySelector('#workroom-tabs [aria-selected=true]').dataset.wrTab, composer: document.querySelector('#compose-form').getClientRects().length > 0 }; }); };
+    const still = seen => seen.tops.length === 1 && seen.tab === 'activity' && !seen.composer;
+    const again = await watch(() => page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('online')); window.dispatchEvent(new Event('resize')); })); record(`tab strip ${name}: reconnect and refresh`, still(again), again);
+    const cutOff = await watch(async () => { for (const socket of at.sockets) socket.destroy(); await page.evaluate(() => window.dispatchEvent(new Event('online'))); }); record(`tab strip ${name}: connection lost`, still(cutOff), cutOff);
+    const message = await watch(() => say(room, '활동 탭을 보는 동안 온 메시지', agents[1].key)); record(`tab strip ${name}: new message`, still(message), message);
+    await page.click('[data-wr-tab="chat"]'); await sleep(500);
+    const after = await page.evaluate(() => ({ text: document.querySelector('#message-text').value, photo: !!document.querySelector('#composer-image-preview[src^="blob:"]') && !document.querySelector('#composer-image-strip').hidden, composer: document.querySelector('#compose-form').getClientRects().length > 0, send: !document.querySelector('#send-button').disabled, reply: !document.querySelector('#message-list .message:last-child .message-action').disabled, last: document.querySelector('#message-list .message:last-child').textContent.includes('활동 탭을 보는 동안') }));
+    record(`tab strip ${name}: draft, photo and reply afterwards`, after.text === '사진 설명' && after.photo && after.composer && after.send && after.reply && after.last, after); await page.context().close();
+  }); };
+  const kept = async () => {    if (!previous) return; const changed = await changedFiles();
     const cases = [[], ['workroom.css'], ['app.js'], ['workroom.css', 'app.js'], ['workroom.css', 'pwa.js'], ['workroom.css', 'workroom.js'], ['app.js', 'workroom.js'], ['app.js', 'pwa.js']].filter(older => older.every(name => changed.includes(name)));
     // Pages of one Firefox share the window's focus: another page's tap takes it away and hides the message buttons again. So one page at a time there.
     const queue = [...cases]; await Promise.all(Array.from({ length: engine === 'firefox' ? 1 : cases.length }, async () => { for (let older; (older = queue.shift());) await step(`kept with older ${older.join(' + ') || 'nothing'}`, async () => {
       const label = `kept with older ${older.join(' + ') || 'nothing'}`, { page } = await halfUpdated(older); try {
-        await sleep(1200); const place = () => page.evaluate(() => { const list = document.querySelector('#message-list'); const edge = list.getBoundingClientRect().top; return { first: [...list.querySelectorAll('.message')].findIndex(row => row.getBoundingClientRect().bottom > edge + 1), top: Math.round(list.scrollTop), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight) }; });
-        await page.evaluate(() => { document.querySelector('#message-list').scrollTop -= 900; }); await sleep(400); const before = await place(), during = [];
-        for (const size of [...sizesOnPhone.slice(1), sizesOnPhone[0]]) { await turn(page, size); await sleep(1200); during.push(await place()); }
-        record(`${label}: reading position`, before.below > 500 && during.every(at => at.below > 100), { before, during });
+        await sleep(1200);
+        await page.evaluate(() => { document.querySelector('#message-list').scrollTop -= 900; }); await sleep(400); const before = await place(page), during = [];
+        for (const size of [...sizesOnPhone.slice(1), sizesOnPhone[0]]) { await turn(page, size); await sleep(1200); during.push(await place(page)); }
+        record(`${label}: reading position`, before.below > 500 && during.every(at => at.below > 100) && during.at(-1).first === before.first, { before, during });
+        const trip = async () => { const from = await place(page); await page.click('[data-wr-tab="activity"]'); await sleep(500); await page.click('[data-wr-tab="chat"]'); await sleep(500); return { from, to: await place(page) }; };
+        const reading = await trip(); record(`${label}: reading position after the activity tab`, reading.from.below > 500 && reading.to.first === reading.from.first && Math.abs(reading.to.top - reading.from.top) <= 1, reading);
         await page.evaluate(() => { const list = document.querySelector('#message-list'); list.scrollTop = list.scrollHeight; }); await sleep(300);
+        const end = await trip(); record(`${label}: newest message after the activity tab`, end.to.below <= 1, end);
         await page.locator('#message-list .message .bubble').last().click(); await sleep(300); const buttons = await page.locator('#message-list .message').last().evaluate(row => [...row.querySelectorAll('.message-action')].filter(node => { const box = node.getBoundingClientRect(); return box.width >= 24 && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === node; }).length);
         record(`${label}: message buttons after a tap`, buttons > 0, { buttons }); await page.evaluate(() => document.activeElement.blur()); await sleep(200);
         await page.setInputFiles('#image-file-input', photo); await page.locator('#composer-image-preview[src^="blob:"]').waitFor(); await page.fill('#message-text', '사진 설명');
@@ -472,7 +519,7 @@ try {
     for (const page of pages) await page.context().close();
   };
   const big = join(work, 'too-large.png'); await writeFile(big, ''); await truncate(big, 65 * 1024 * 1024);
-  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, late, steady, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   // Messages from the other groups would change the list between the two captures, so this comparison runs first and alone.
   if (only.includes('unchanged')) await groups.unchanged().catch(error => record('group', false, { error: error.message }));
   await Promise.all(only.filter(name => name !== 'unchanged').map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
