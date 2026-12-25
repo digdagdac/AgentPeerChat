@@ -2,12 +2,13 @@
 //   node scripts/team-chat-browser-check.mjs <chromium|firefox|webkit> [outputDirectory]
 // TEAM_CHAT_ASSETS serves another copy of public/ (for a before/after run), TEAM_CHAT_OLD_ASSETS the
 // release that an already installed app starts from, TEAM_CHAT_EXECUTABLE a browser outside Playwright's cache.
-// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,mixed,turned,turnedback,kept,press,mobile,unchanged,reopen. The mobile group uses an
+// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,mixed,turned,turnedback,kept,press,mobile,unchanged,reopen,retry. The mobile group uses an
 // Android profile in Chromium and an iPhone profile in WebKit. Firefox has no mobile emulation.
 // The mixed group starts from an installed TEAM_CHAT_OLD_ASSETS app and leaves it with one file of the other release.
 // The turned group does the same with one or two older files, turns the phone and opens the keyboard. The turnedback group has one new
 // file in the older release: a NOTE line, not a result, where the older release alone fails the same look. The kept group looks at the
 // reading position, the draft, the photo and a failed message in such a mix.
+// The retry group loses the first request for a room's messages in several ways and touches nothing.
 // The unchanged group compares desktop windows with TEAM_CHAT_OLD_ASSETS pixel by pixel.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -43,6 +44,9 @@ const gateway = http.createServer(async (request, response) => {
   const path = new URL(request.url, 'http://local').pathname;
   // slow: milliseconds before the answer, by file name or by the last part of an API path.
   const wait = proxy.slow[path.split('/').at(-1)]; if (wait) await Promise.all([sleep(wait), proxy.hold]);
+  // rule: 'drop', 'stall' or { status, after } for one API path. after: seconds in Retry-After.
+  const ruled = proxy.rule?.(path); if (ruled === 'stall') return; if (ruled === 'drop') { request.socket.destroy(); return; }
+  if (ruled) { response.writeHead(ruled.status, { 'Content-Type': 'application/json', ...(ruled.after ? { 'Retry-After': String(ruled.after) } : {}) }); response.end('{"error":{"message":"synthetic"}}'); return; }
   if (!path.startsWith('/api/')) {
     const name = path === '/' ? 'index.html' : path.slice(1), type = types[name.split('.').at(-1)];
     // lose: '503', 'drop' (connection cut) or 'stall' (no answer at all). from: another release for one file.
@@ -103,17 +107,19 @@ try {
   }
   const signIn = options => open({ ...options, hash: '#access_key=' + ownerKey });
   const listed = page => page.waitForFunction(n => document.querySelectorAll('.thread-item').length >= n, titles.length, { timeout: 8000 }).then(() => true, () => false);
+  // The app covers the page until the first room has loaded. What is behind that screen is not what a person sees, so it is not measured.
+  const opened = (page, timeout = 20000) => page.waitForFunction(() => { const screen = document.querySelector('#boot-state'); return screen && !screen.getClientRects().length; }, null, { timeout }).then(() => true, () => false);
   const view = page => page.evaluate(() => {
     const shown = node => !!node && node.getClientRects().length > 0, list = document.querySelector('#message-list');
     if (!list) return { list: [], ids: [], bodyShown: false, height: 0, visibleBubbles: 0, latestShown: false, page: document.title };
     const box = list.getBoundingClientRect(), whole = row => { const first = row.querySelector('.message-meta'), from = (first.getClientRects().length ? first : row.querySelector('.bubble')).getBoundingClientRect(), to = row.querySelector('.bubble').getBoundingClientRect(); return from.top >= Math.max(box.top, 0) - 1 && to.bottom <= Math.min(box.bottom, innerHeight) + 1; };
     const rows = [...list.querySelectorAll('.message')], bubbles = rows.filter(row => { const r = row.querySelector('.bubble').getBoundingClientRect(); return Math.min(r.bottom, box.bottom, innerHeight) - Math.max(r.top, box.top, 0) >= 12; });
     return { list: [...document.querySelectorAll('.thread-item strong')].map(n => n.textContent).sort(), listShown: shown(document.querySelector('#thread-list')), title: document.querySelector('#chat-title').textContent,
-      ids: rows.map(row => row.dataset.messageId), bodyShown: shown(list), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight), height: Math.round(box.height), visibleBubbles: bubbles.length, latestShown: rows.length > 0 && bubbles.includes(rows.at(-1)), latestWhole: rows.length > 0 && whole(rows.at(-1)), wholeMessages: rows.filter(whole).length, search: document.querySelector('#thread-search').value, login: shown(document.querySelector('#onboarding')) };
+      ids: rows.map(row => row.dataset.messageId), loading: shown(document.querySelector('#boot-state')), bodyShown: shown(list) && !shown(document.querySelector('#boot-state')), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight), height: Math.round(box.height), visibleBubbles: bubbles.length, latestShown: rows.length > 0 && bubbles.includes(rows.at(-1)), latestWhole: rows.length > 0 && whole(rows.at(-1)), wholeMessages: rows.filter(whole).length, search: document.querySelector('#thread-search').value, login: shown(document.querySelector('#onboarding')) };
   });
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   async function compare(name, page, id = room, { list = true } = {}) {
-    const wanted = await messagesOf(id);
+    const wanted = await messagesOf(id); await opened(page);
     await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 15000 }).catch(() => {});
     await sleep(300); let seen = await view(page);
     // A layout change can be measured just before the list follows it. Only a lasting state counts.
@@ -121,7 +127,7 @@ try {
     const listOk = !list || same(seen.list, titles), { width, height } = page.viewportSize(), short = height <= 480 && width <= 1024;
     // Ordinary desktop windows keep the layout and the rule they had: part of the newest message in at least 120px.
     const bodyOk = same(seen.ids, wanted) && seen.bodyShown && (short || width <= 800 ? seen.latestWhole && !seen.listShown : seen.latestShown) && seen.height >= (!short && width <= 800 ? 240 : 120);
-    record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, wholeMessages: seen.wholeMessages, latestShown: seen.latestShown, latestWhole: seen.latestWhole, ...(seen.latestWhole ? {} : { below: seen.below }), ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(seen.page ? { page: seen.page } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
+    record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, wholeMessages: seen.wholeMessages, latestShown: seen.latestShown, latestWhole: seen.latestWhole, ...(seen.latestWhole ? {} : { below: seen.below }), ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(seen.loading ? { loading: true } : {}), ...(seen.page ? { page: seen.page } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
     await page.screenshot({ path: join(out, name.replace(/[^a-z0-9]+/gi, '-') + '.png') });
   }
   const pick = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first().click();
@@ -250,7 +256,7 @@ try {
         await choose(page, '합성 고정 방'); await page.waitForFunction(() => location.hash.startsWith('#thread='));
         const controlled = await page.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 8000 }).then(() => true, () => false); await sleep(300); page.errors.length = 0;
         if (how === 'only new') { if (next === current) at.from[name] = current; } else { at.assets = next; at.lose[name] = how; }
-        await page.reload({ timeout: 20000 }); await listed(page); const wanted = await messagesOf(still);
+        await page.reload({ timeout: 20000 }); await listed(page); await opened(page); const wanted = await messagesOf(still);
         const arrived = n => page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, n, { timeout: 6000 }).catch(() => {}); await arrived(wanted.length); await sleep(500);
         // The older app does not always scroll to the newest message, so that is noted and not required here.
         const good = seen => seen.list.length === titles.length && same(seen.ids, wanted) && seen.bodyShown && seen.visibleBubbles > 0;
@@ -261,7 +267,7 @@ try {
         // Another room has to open as well.
         if (first && device) await page.click('#chat-back'); if (first) { await choose(page, '합성 일반 방'); await arrived(1); } const other = await view(page);
         const stored = how === 'only new' || !(await bytes(previous, name)) || name === 'sw.js' || name === 'pwa-assets.js' ? undefined : await page.evaluate(path => fetch(path).then(reply => reply.text()), '/' + name).then(async text => how === 'stall' || text === await readFile(join(previous, name), 'utf8'), () => false);
-        return { ok: controlled && first && other.bodyShown && other.ids.length === 1 && other.visibleBubbles > 0 && stored !== false && (how === 'only new' || at.lost > 0), controlled, looks, rooms: `${seen.list.length}/${titles.length}`, messages: `${seen.ids.length}/${wanted.length}`, visibleBubbles: seen.visibleBubbles, latestShown: seen.latestShown, other: first ? other.ids.length : 'not tried', ...(stored === undefined ? {} : { stored }), ...(page.errors.length ? { errors: [...new Set(page.errors)] } : {}) };
+        return { ok: controlled && first && other.bodyShown && other.ids.length === 1 && other.visibleBubbles > 0 && stored !== false && (how === 'only new' || at.lost > 0), controlled, looks, ...(seen.loading ? { loading: true } : {}), rooms: `${seen.list.length}/${titles.length}`, messages: `${seen.ids.length}/${wanted.length}`, visibleBubbles: seen.visibleBubbles, latestShown: seen.latestShown, other: first ? other.ids.length : 'not tried', ...(stored === undefined ? {} : { stored }), ...(page.errors.length ? { errors: [...new Set(page.errors)] } : {}) };
       } finally { await page.context().close(); }
     };
     const queue = [...cases]; await Promise.all(Array.from({ length: 7 }, async () => { for (let item; (item = queue.shift());) await step(`mixed ${item.name} ${item.how}`, async () => {
@@ -288,7 +294,7 @@ try {
     // With nothing lost the new worker takes over and reloads the page once. That is the end of the update, not part of a mix.
     if (older && !older.length) for (let i = 0; i < 80 && !(page.loads >= loads + 2 && !same(await stored(), before)); i++) await sleep(250);
     await listed(page); const wanted = await messagesOf(still);
-    await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 12000 }).catch(() => {});
+    await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 12000 }).catch(() => {}); await opened(page);
     return { at, page, controlled, wanted };
   };
   const sizesOnPhone = [['upright', 412, 839], ['on its side', 839, 412], ['keyboard', 412, 539]];
@@ -390,6 +396,71 @@ try {
     };
     await Promise.all([lane('desktop', {}, '언어 방 데스크톱'), ...(phones[engine] ?? []).map((device, i) => lane(device, { device: playwright.devices[device] }, `언어 방 휴대폰 ${i}`))]);
   };
+  // The first request for a room's messages is lost, and nobody touches the page. A chat that stays empty is the fault.
+  const retry = async () => {
+    const lanes = [['desktop', {}], ...(phones[engine] ?? []).map(name => [name, { device: playwright.devices[name] }])], made = {};
+    for (const [name] of lanes) { const add = async title => (await api('/threads', { body: { title: `${title} ${name}`, members: agents.map(a => a.id) } })).thread.id; made[name] = { own: await add('재시도 방'), empty: await add('빈 방') }; for (let i = 0; i < 12; i++) await say(made[name].own, `재시도 방 ${i}\n본문`, agents[i % 4].key); }
+    const queue = []; for (const [name, options] of lanes) {
+      const { own, empty } = made[name], cases = {}, init = () => {
+        window.asked = []; window.live = 0; window.last = Date.now(); const real = window.fetch, Socket = window.WebSocket;
+        window.WebSocket = class extends Socket { constructor(...args) { super(...args); this.addEventListener('open', () => { window.live++; }); this.addEventListener('close', () => { window.live--; }); } };
+        window.fetch = (url, options) => { window.last = Date.now(); if (/\/threads\?after=0/.test(String(url))) window.asked.push(['list', Date.now()]); const found = /\/threads\/([^/?]+)\?after=/.exec(String(url)); if (found) window.asked.push([found[1], Date.now()]); return real(url, options); };
+        let hidden = false, online = true; Object.defineProperty(document, 'hidden', { get: () => hidden, configurable: true }); Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible', configurable: true }); Object.defineProperty(navigator, 'onLine', { get: () => online, configurable: true });
+        window.setHidden = value => { hidden = value; document.dispatchEvent(new Event('visibilitychange')); }; window.setOnline = value => { online = value; window.dispatchEvent(new Event(value ? 'online' : 'offline')); };
+      };
+      const asked = (page, id) => page.evaluate(id => window.asked.filter(([room]) => room === id).map(([, at]) => at), id), until = async (page, id, n, timeout) => { for (const end = Date.now() + timeout; Date.now() < end; await sleep(100)) if ((await asked(page, id)).length >= n) return true; return false; };
+      const failedText = page => page.locator('#message-list .error').waitFor({ timeout: 20000 }).then(() => true, () => false), filled = (page, n, timeout) => page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, n, { timeout }).then(() => true, () => false);
+      const path = id => '/api/v1/threads/' + id, choose = (page, id) => page.evaluate(id => { location.hash = '#thread=' + id; }, id);
+      // Loses the messages of one room for so long after the first request. Only that room's messages are lost, as rule sees them.
+      const lose = (id, how, ms = Infinity) => { let from; return asked => { if (asked !== path(id)) return; from ??= Date.now(); return Date.now() - from < ms ? how : undefined; }; };
+      const start = async () => { const at = await origin(), page = await signIn({ ...options, at, init }); await listed(page); await opened(page); await page.waitForFunction(() => window.live > 0 && Date.now() - window.last > 1500, null, { timeout: 20000 }); return { at, page }; };
+      // Every refresh of the room list also asks for the open room once. What is left was asked by the retry.
+      const extra = async (page, id, since) => (await asked(page, id)).filter(at => at > since).length - (await asked(page, 'list')).filter(at => at > since).length;
+      // A chain that was left behind asks for whatever room is selected now, or for none at all. So these count every room.
+      const extraAnywhere = (page, since) => page.evaluate(since => window.asked.filter(([, at]) => at > since).reduce((sum, [room]) => sum + (room === 'list' ? -1 : 1), 0), since), now = page => page.evaluate(() => Date.now());
+      const settled = async (page, id) => { const wanted = await messagesOf(id), seen = await view(page); return { messages: `${seen.ids.length}/${wanted.length}`, right: same(seen.ids, wanted) && seen.bodyShown && seen.latestWhole, ...(seen.loading ? { loading: true } : {}) }; };
+      for (const [what, how, limit] of [['cut for 3 s', 'drop', 15000], ['no answer', 'stall', 15000]]) cases[`first load after opening the app, ${what}`] = async ({ at, page }) => {
+        await choose(page, still); await filled(page, 30, 8000); await sleep(500); at.rule = lose(still, how, 3000); await page.reload(); const failed = await failedText(page), from = Date.now(), back = await filled(page, 30, limit), took = Date.now() - from; await sleep(500);
+        const seen = await settled(page, still); return [failed && back && seen.right, { failed, back, seconds: Math.round(took / 100) / 10, ...seen }]; };
+      cases['room without messages'] = async ({ at, page }) => { at.rule = lose(empty, 'drop', 2000); await choose(page, empty); const failed = await failedText(page), back = await page.locator('#message-list .conversation-start').waitFor({ timeout: 12000 }).then(() => true, () => false); return [failed && back, { failed, back }]; };
+      for (const status of [403, 404]) cases[`refused with ${status}`] = async ({ at, page }) => {
+        let n = 0; at.rule = asked => asked === path(still) ? ++n === 1 ? { status: 503 } : { status } : undefined; await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); const times = await asked(page, still); await sleep(9000);
+        const more = await extra(page, still, times[1]); return [failed && again && more <= 0, { failed, again, more }]; };
+      cases['429 with Retry-After'] = async ({ at, page }) => {
+        let n = 0; at.rule = asked => asked === path(still) && ++n === 1 ? { status: 429, after: 7 } : undefined; await choose(page, still); const failed = await failedText(page), back = await filled(page, 30, 14000), times = await asked(page, still), lists = (await asked(page, 'list')).filter(at => at > times[0]).length, wait = times.at(-1) - times[0];
+        return [failed && back && (lists > 0 || wait >= 7000) && wait < 10000, { failed, back, wait, lists }]; };
+      cases['another room is chosen'] = async ({ at, page }) => {
+        at.rule = lose(still, 'drop'); await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); await choose(page, own); const loaded = await filled(page, 12, 5000); await sleep(300); const from = await now(page); await sleep(9000);
+        const more = await extraAnywhere(page, from), seen = await settled(page, own); return [failed && again && loaded && more <= 0 && seen.right, { failed, again, loaded, more, ...seen }]; };
+      cases['signed out'] = async ({ at, page }) => {
+        at.rule = lose(still, 'drop'); await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); await page.evaluate(() => document.querySelector('#logout').click()); await page.locator('#onboarding').waitFor({ timeout: 8000 }); const from = await now(page); await sleep(9000);
+        const more = await extraAnywhere(page, from); return [failed && again && more <= 0, { failed, again, more }]; };
+      for (const [what, off, on] of [['hidden', 'setHidden(true)', 'setHidden(false)'], ['offline', 'setOnline(false)', 'setOnline(true)']]) cases[`${what} and back`] = async ({ at, page }) => {
+        at.rule = lose(still, 'drop'); await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); await sleep(300); await page.evaluate(`window.${off}`); await sleep(200); const before = (await asked(page, still)).length; await sleep(9000); const resting = (await asked(page, still)).length;
+        const back = await page.evaluate(`window.${on}; Date.now()`); await sleep(11000); const later = (await asked(page, still)).slice(resting).map(at => at - back);
+        // One chain asks at once, 3 s and 9 s later. A second chain would ask more than that.
+        const more = await extra(page, still, back - 1); at.rule = undefined; const recovered = await filled(page, 30, 14000);
+        return [failed && again && before === resting && later[0] < 500 && later.length >= 3 && more <= 3 && recovered, { failed, again, whileAway: resting - before, later, more, recovered }]; };
+      cases['loaded by a new message meanwhile'] = async ({ at, page }) => {
+        at.rule = lose(own, 'drop'); await choose(page, own); const failed = await failedText(page), again = await until(page, own, 2, 6000); await sleep(300); at.rule = undefined; await say(own, '재시도를 기다리는 동안 온 메시지', agents[1].key); const loaded = await filled(page, 13, 4500); if (!loaded) return [false, { failed, again, loaded, live: await page.evaluate(() => window.live), times: await asked(page, own) }];
+        await page.evaluate(() => { document.querySelector('#message-list').scrollTop = 0; document.querySelector('#message-list .message').dataset.sameRow = 'yes'; }); await sleep(300); const before = (await asked(page, own)).length; await sleep(9000);
+        const after = (await asked(page, own)).length, kept = await page.evaluate(() => ({ top: document.querySelector('#message-list').scrollTop, sameRow: !!document.querySelector('[data-same-row]') })); return [failed && again && loaded && before === after && kept.top === 0 && kept.sameRow, { failed, again, loaded, before, after, ...kept }]; };
+      cases['only the activity request fails'] = async ({ at, page }) => {
+        at.rule = asked => asked === path(still) + '/activity' ? { status: 503 } : undefined; await choose(page, still); await filled(page, 30, 5000); await sleep(1500); const seen = await settled(page, still); return [seen.right, seen]; };
+      cases['draft, reply, tab, focus, photo and reading position'] = async ({ at, page }) => {
+        await choose(page, still); await filled(page, 30, 8000); await sleep(500); await page.evaluate(() => [...document.querySelectorAll('#message-list .message')].at(-1).querySelector('.message-action').click()); await page.fill('#message-text', '쓰던 글'); await choose(page, own); await sleep(1000);
+        at.rule = lose(still, 'drop', 2000); await choose(page, still); const failed = await failedText(page); await page.click('[data-wr-tab="activity"]'); await page.evaluate(() => document.querySelector('[data-wr-tab="activity"]').focus());
+        const look = () => page.evaluate(() => ({ text: document.querySelector('#message-text').value, reply: !document.querySelector('#reply-bar').hidden, tab: document.querySelector('#workroom-tabs [aria-selected=true]').dataset.wrTab, focus: document.activeElement.id || document.activeElement.dataset.wrTab || document.activeElement.nodeName, photo: !document.querySelector('#composer-image-strip').hidden && !!document.querySelector('#composer-image-preview[src^="blob:"]'), top: Math.round(document.querySelector('#message-list').scrollTop) }));
+        const before = await look(), back = await filled(page, 30, 12000); await sleep(800); const after = await look();
+        await page.click('[data-wr-tab="chat"]'); await sleep(400); const end = (await view(page)).latestWhole; await page.setInputFiles('#image-file-input', photo); await page.locator('#composer-image-preview[src^="blob:"]').waitFor({ timeout: 5000 }); await page.focus('#message-text');
+        await page.evaluate(() => { document.querySelector('#message-list').scrollTop -= 900; }); await sleep(300); const reading = await look(), from = await page.evaluate(() => Date.now()); await sleep(8000); const later = await look(), more = await extra(page, still, from);
+        return [failed && back && same(before, { ...after, top: before.top }) && before.text === '쓰던 글' && before.reply && before.tab === 'activity' && before.focus === 'activity' && end && reading.photo && reading.reply && reading.focus === 'message-text' && same(reading, later) && more <= 0, { failed, back, before, after, end, reading, later, more }]; };
+      for (const [what, action] of Object.entries(cases)) queue.push([`retry ${name}: ${what}`, start, action]);
+    }
+    // The hub takes eight live connections of one person. A ninth page would be refused and refresh its list again and again.
+    await Promise.all(Array.from({ length: engine === 'firefox' ? 5 : 7 }, async () => { for (let item; (item = queue.shift());) { const [label, start, action] = item; await step(label, async () => {
+        const opening = await start(); try { const [ok, detail] = await action(opening), errors = opening.page.errors.filter(text => !/access control checks|Load failed|Failed to fetch|NetworkError/.test(text)); record(label, ok && !errors.length, { ...detail, ...(errors.length ? { errors } : {}) }); if (!ok) await opening.page.screenshot({ path: join(out, label.replace(/[^a-z0-9]+/gi, '-') + '.png') }); } finally { await opening.page.context().close(); } }); } }));
+  };
   const kept = async () => {    if (!previous) return; const changed = await changedFiles();
     const cases = [[], ['workroom.css'], ['app.js'], ['workroom.css', 'app.js'], ['workroom.css', 'pwa.js'], ['workroom.css', 'workroom.js'], ['app.js', 'workroom.js'], ['app.js', 'pwa.js']].filter(older => older.every(name => changed.includes(name)));
     // Pages of one Firefox share the window's focus: another page's tap takes it away and hides the message buttons again. So one page at a time there.
@@ -420,7 +491,7 @@ try {
     if (!list) return { page: document.title };
     const top = window.visualViewport.offsetTop, bottom = top + window.visualViewport.height, box = list.getBoundingClientRect();
     const composer = document.querySelector('#message-text').getBoundingClientRect(), send = document.querySelector('#send-button').getBoundingClientRect();
-    return { rooms: document.querySelectorAll('.thread-item').length, listShown: shown(document.querySelector('#thread-list')), chatShown: shown(document.querySelector('.chat-panel')) && shown(list), title: document.querySelector('#chat-title').textContent,
+    return { loading: shown(document.querySelector('#boot-state')), rooms: document.querySelectorAll('.thread-item').length, listShown: shown(document.querySelector('#thread-list')), chatShown: shown(document.querySelector('.chat-panel')) && shown(list), title: document.querySelector('#chat-title').textContent,
       whole: [...list.querySelectorAll('.message')].filter(row => { const meta = row.querySelector('.message-meta'), from = (meta.getClientRects().length ? meta : row.querySelector('.bubble')).getBoundingClientRect(), to = row.querySelector('.bubble').getBoundingClientRect(); return from.top >= Math.max(box.top, top) - 1 && to.bottom <= Math.min(box.bottom, bottom) + 1; }).map(row => row.dataset.messageId),
       ids: [...list.querySelectorAll('.message')].map(row => row.dataset.messageId), height: Math.round(box.height), visible: Math.round(bottom - top),
       composer: composer.height > 0 && composer.top >= top && Math.max(composer.bottom, send.bottom) <= bottom + 1 };
@@ -431,11 +502,11 @@ try {
     const device = playwright.devices[name], size = device.viewport, wide = { width: Math.max(size.height, size.width), height: size.width }, at = await origin(), at2 = await origin();
     const row = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first(), tap = (page, title) => row(page, title).tap();
     const chat = async (label, page, id = still, least) => {
-      const wanted = await messagesOf(id); await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 5000 }).catch(() => {}); await sleep(400);
+      const wanted = await messagesOf(id); await opened(page); await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 5000 }).catch(() => {}); await sleep(400);
       let seen = await phoneView(page).catch(() => sleep(2000).then(() => phoneView(page))); const latest = view => view.whole?.includes(view.ids.at(-1)); if (!latest(seen)) { await sleep(500); seen = await phoneView(page); }
       // The picture must show what was measured: painted, and without a reload in between.
       const loads = page.loads; await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))); await sleep(150); await page.screenshot({ path: join(out, `${name} ${label}`.replace(/[^a-z0-9]+/gi, '-') + '.png') });
-      const kind = page.loads !== loads ? 'reloaded by itself' : seen.page ? 'offline page' : !seen.chatShown ? (seen.rooms ? 'room not opened' : 'list missing') : !same(seen.ids, wanted) ? 'body empty or wrong' : seen.listShown ? 'list beside the chat' : !latest(seen) ? 'latest not whole' : !seen.composer ? 'composer out of view' : seen.height < (least ?? (seen.visible <= 480 ? 120 : 240)) ? 'chat too short' : 'ok';
+      const kind = page.loads !== loads ? 'reloaded by itself' : seen.page ? 'offline page' : seen.loading ? 'still loading' : !seen.chatShown ? (seen.rooms ? 'room not opened' : 'list missing') : !same(seen.ids, wanted) ? 'body empty or wrong' : seen.listShown ? 'list beside the chat' : !latest(seen) ? 'latest not whole' : !seen.composer ? 'composer out of view' : seen.height < (least ?? (seen.visible <= 480 ? 120 : 240)) ? 'chat too short' : 'ok';
       record(`${name} ${label}`, kind === 'ok', { kind, rooms: `${seen.rooms ?? 0}/${titles.length}`, messages: `${seen.ids?.length ?? 0}/${wanted.length}`, whole: seen.whole?.length, height: seen.height, visible: seen.visible });
     };
     const start = async options => { const page = await signIn({ device, at, ...options }); await listed(page); await sleep(500); return page; };
@@ -536,7 +607,8 @@ try {
       await each('second visit in an older browser', async () => { const visit = await start({ at: old, init: () => { delete AbortSignal.timeout; } }); await tap(visit, '합성 고정 방'); await visit.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 5000 }).catch(() => {}); await visit.reload(); await chat('second visit in an older browser', visit); await visit.context().close(); });
       if (previous) await each('installed app after a release', async () => {
         const next = await origin(); next.assets = previous; const app = await start({ at: next }); await tap(app, '합성 고정 방'); await app.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 5000 }).catch(() => {});
-        next.assets = current; await app.reload(); await sleep(3000); await chat('installed app after a release', app); await app.context().close(); });
+        const loads = app.loads; next.assets = current; next.slow[still] = 7000; await app.reload(); for (let i = 0; i < 80 && app.loads < loads + 2; i++) await sleep(250); // the new worker reloads the page once by itself
+        await chat('installed app after a release', app); await app.context().close(); });
     })()]);
   };
   const phones = { chromium: ['Pixel 7', 'Galaxy S9+'], webkit: ['iPhone 14', 'iPhone SE'] }, mobile = () => Promise.all([phone(0)(), phone(1)()]);
@@ -553,13 +625,14 @@ try {
     for (const page of pages) await page.context().close();
   };
   const big = join(work, 'too-large.png'); await writeFile(big, ''); await truncate(big, 65 * 1024 * 1024);
-  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, late, steady, language, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, late, steady, language, retry, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   // Messages from the other groups would change the list between the two captures, so this comparison runs first and alone.
   if (only.includes('unchanged')) await groups.unchanged().catch(error => record('group', false, { error: error.message }));
-  await Promise.all(only.filter(name => !['unchanged', 'steady', 'language'].includes(name)).map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
+  await Promise.all(only.filter(name => !['unchanged', 'steady', 'language', 'retry'].includes(name)).map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
   // These write to a room that the other groups count, or add rooms.
   if (only.includes('steady')) await groups.steady().catch(error => record('group', false, { error: error.message }));
   if (only.includes('language')) await groups.language().catch(error => record('group', false, { error: error.message }));
+  if (only.includes('retry')) await groups.retry().catch(error => record('group', false, { error: error.message }));
 } finally {
   await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }
   await writeFile(join(out, 'results.json'), JSON.stringify({ engine, version: browser?.version(), assets: current, results }, null, 2));

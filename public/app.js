@@ -109,7 +109,7 @@ async function allPages(path, initial = '0') {
   return { items, next_cursor: cursor, last };
 }
 function authMode(mode) {
-  openRoom = null;
+  openRoom = null; roomRetry.stop();
   chatSync.stop();
   state.realtimeBrowser=false;chatSync.setRealtime(false);
   messageCatchUp.clear();
@@ -451,6 +451,39 @@ function renderThreads() {
   }
 }
 let selection = 0, openRoom = null;
+// A room whose first load failed is tried again by itself, because the next sync can be four minutes away.
+// Only that room has a chain, and only one. It lives here and not in another file: while a release goes out,
+// an app.js that imports a name the older file does not have would not start at all.
+function createRoomRetry({ load, available, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  const first = 3000, longest = 30000; let chain = null;
+  const stop = () => { if (chain) clearTimer(chain.timer); chain = null; };
+  const arm = (current, wait) => { clearTimer(current.timer); current.timer = setTimer(() => { void attempt(current); }, wait); };
+  function failed(current, error) {
+    if (error.status >= 400 && error.status < 500 && error.status !== 429) { stop(); return; }
+    const pause = error.retryAfter > 0 ? error.retryAfter * 1000 : 0; current.notBefore = now() + pause;
+    if (available()) arm(current, Math.max(current.wait, pause));
+    current.wait = Math.min(current.wait * 2, longest);
+  }
+  async function attempt(current) {
+    current.busy = true;
+    try { await load(); if (chain === current) stop(); }
+    catch (error) { current.busy = false; if (chain === current) failed(current, error); }
+  }
+  return {
+    stop,
+    start(error) { stop(); chain = { timer: null, wait: first, notBefore: 0, busy: false }; failed(chain, error); },
+    // Nothing waits while the page is hidden or offline. Coming back tries at once, unless the server asked for a pause.
+    availabilityChanged() {
+      if (!chain || chain.busy) return;
+      clearTimer(chain.timer); if (!available()) return;
+      chain.wait = first; const left = chain.notBefore - now();
+      if (left > 0) arm(chain, left); else void attempt(chain);
+    }
+  };
+}
+const roomRetry = createRoomRetry({ load: () => loadMessages(true, false, true), available: () => !document.hidden && navigator.onLine !== false });
+document.addEventListener('visibilitychange', roomRetry.availabilityChanged);
+for (const type of ['online', 'offline']) window.addEventListener(type, roomRetry.availabilityChanged);
 const nameRoomAddress = threadId => history.replaceState(null,'',location.pathname+location.search+'#thread='+encodeURIComponent(threadId));
 // Choosing the room that is already open returns to its newest message. The draft and a chosen photo stay.
 async function returnToChat() {
@@ -460,7 +493,7 @@ async function returnToChat() {
 }
 async function selectThread(threadId) {
   if (openRoom && openRoom === threadId && state.selected === threadId) return returnToChat();
-  openRoom = null; workroom.setTab('chat');
+  openRoom = null; roomRetry.stop(); workroom.setTab('chat');
   $('#conversations').classList.add('chat-open');
   photos.clear();
   composer.select(threadId); $('#jump-latest').hidden=true; atLatest = true;
@@ -475,12 +508,12 @@ async function selectThread(threadId) {
   void workroom.load(threadId, knownThread?.kind ?? null);
   replyLimit.load(threadId);
   $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = ''; showCount(''); renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
-  try { await loadMessages(true); } catch (error) { if (selection === currentSelection) { openRoom = null; $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
+  try { await loadMessages(true); } catch (error) { if (selection === currentSelection) { if (openRoom !== threadId) { $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); roomRetry.start(error); } toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
 }
 // The owner can read a direct chat between agents without taking part. This alone decides who may send, never what is on screen.
 const onlyWatching = () => state.currentThread?.kind === 'direct' && !state.members.some(p => p.id === state.me.id);
 let messageRead;
-async function loadMessages(forceScroll = false, incremental = false) {
+async function loadMessages(forceScroll = false, incremental = false, byItself = false) {
   const threadId = state.selected, cursor = state.cursor, me = state.me, currentSelection = selection;
   // Photos can expire or be deleted without a new message, so a full refresh rereads the
   // room while one is visible. A realtime hint names a new message and reads from the cursor.
@@ -513,14 +546,14 @@ async function loadMessages(forceScroll = false, incremental = false) {
   $('#join-discussion').hidden = false;
   composer.context(result.last.thread,!observing);
   $('#add-members').hidden = result.last.thread.kind === 'direct';
-  notifications.read(result.last.thread,{force:forceScroll});renderThreads();
+  notifications.read(result.last.thread,{force:forceScroll&&!byItself});renderThreads();
   renderMembers();renderChatPresence();
   if (added.length || forceScroll || revalidatePhotos) {
     const changed = !revalidatePhotos || JSON.stringify(state.messages) !== JSON.stringify(result.items);
     if (revalidatePhotos) state.messages = result.items; else state.messages.push(...added);
     state.cursor = result.next_cursor;
     if (changed || forceScroll) renderMessages(forceScroll);
-    openRoom = threadId;
+    openRoom = threadId; roomRetry.stop();
     const reached = Number(state.cursor);
     afterPaint(() => realtimeTiming.covered(threadId, reached, 'render'));
   }
@@ -984,7 +1017,7 @@ window.addEventListener('hashchange',()=>{
  receivingPage.clearSecrets();
  const params=new URLSearchParams(location.hash.slice(1));
  if(params.has('access_key')||params.has('invite')||params.has('agent-invite')||params.has('owner-login')){
-  chatSync.stop();$('#shell').hidden=true;$('#boot-state').hidden=false;
+  chatSync.stop();roomRetry.stop();$('#shell').hidden=true;$('#boot-state').hidden=false;
   void boot();
   return;
  }
