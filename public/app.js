@@ -94,12 +94,11 @@ $('#message-list').addEventListener('focusin', event => {
   actions.style.top = `${below ? box.height - 6 : above ? 6 - height : Math.max(list.top, Math.min(box.bottom, list.bottom) - height) - box.top}px`;
 });
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $('#toast').hidden = true; }, 4500); }
-// Retry-After is a number of seconds or a date. A date counts from the server's own clock. In the past it means no wait,
-// and it never asks for more than five minutes: a wrong date must not keep the app away for hours.
+// Use the server's clock for HTTP dates when the device clock differs.
 function retryAfterSeconds(value, date, now = Date.now()) {
   const seconds = Number(value), until = Date.parse(value ?? '');
   if (!Number.isNaN(seconds) || Number.isNaN(until)) return seconds;
-  return Math.min(300, Math.max(0, Math.ceil((until - (Date.parse(date ?? '') || now)) / 1000)));
+  return Math.max(0, Math.ceil((until - (Date.parse(date ?? '') || now)) / 1000));
 }
 async function api(path, options = {}) {
   const { method = 'GET', data, key, formData } = options;
@@ -474,15 +473,22 @@ const passing = error => !error.status || error.status === 408 || error.status =
 // an app.js that imports a name the older file does not have would not start at all.
 // The delays are 3, 6, 12, 24 and then 30 seconds, and 120 seconds after five minutes, each up to 20 % shorter or longer.
 function createRoomRetry({ load, available, passing, now = Date.now, random = Math.random, setTimer = setTimeout, clearTimer = clearTimeout }) {
-  const first = 3000, longest = 30000, patience = 300000, rare = 120000; let chain = null;
+  const first = 3000, longest = 30000, patience = 300000, rare = 120000, maxTimer = 300000; let chain = null;
   const stop = () => { if (chain) clearTimer(chain.timer); chain = null; };
-  const arm = (current, wait) => { clearTimer(current.timer); current.timer = setTimer(() => { void attempt(current); }, wait); };
+  // Browser timers can overflow beyond 24.8 days. Cap each timer and keep the original deadline.
+  const arm = (current, due) => {
+    clearTimer(current.timer);
+    const left = due - now();
+    if (left > 0) current.timer = setTimer(() => arm(current, due), Math.min(maxTimer, Math.ceil(left)));
+    else void attempt(current);
+  };
   function failed(current, error) {
     if (!passing(error) || !current.wanted()) { stop(); return; }
-    const pause = error.retryAfter > 0 ? error.retryAfter * 1000 : 0; current.notBefore = now() + pause;
-    const wait = now() - current.since >= patience ? rare : current.wait;
+    const start = now(), pause = error.retryAfter > 0 ? error.retryAfter * 1000 : 0;
+    current.notBefore = start + pause;
+    const wait = start - current.since >= patience ? rare : current.wait;
     // The server's pause is never cut short, only drawn out.
-    if (available()) arm(current, Math.max(wait * (0.8 + 0.4 * random()), pause * (1 + 0.2 * random())));
+    if (available()) arm(current, start + Math.max(wait * (0.8 + 0.4 * random()), pause * (1 + 0.2 * random())));
     current.wait = Math.min(current.wait * 2, longest);
   }
   async function attempt(current) {
@@ -498,9 +504,8 @@ function createRoomRetry({ load, available, passing, now = Date.now, random = Ma
     // Nothing waits while the page is hidden or offline. Coming back tries at once, unless the server asked for a pause.
     availabilityChanged() {
       if (!chain || chain.busy) return;
-      clearTimer(chain.timer); if (!available()) return;
-      chain.wait = first; chain.since = now(); const left = chain.notBefore - now();
-      if (left > 0) arm(chain, left); else void attempt(chain);
+      if (!available()) { clearTimer(chain.timer); return; }
+      chain.wait = first; chain.since = now(); arm(chain, chain.notBefore);
     }
   };
 }

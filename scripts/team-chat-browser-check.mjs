@@ -433,6 +433,18 @@ try {
         let n = 0, after, first; at.rule = asked => { if (asked === '/api/v1/threads') return { status: 503 }; if (asked !== path(still) || ++n > 1) return; after = header(); first = Date.now(); return { status: 429, after }; };
         await choose(page, still); const failed = await failedText(page), back = await filled(page, 30, 16000), times = await asked(page, still), due = typeof after === 'number' ? first + after * 1000 : Date.parse(after), early = due - times.at(-1), lists = (await asked(page, 'list')).filter(at => at > times[0]).length;
         return [failed && back && times.length === 2 && early <= 0 && early > -4000, { failed, back, requests: times.length, asked: due - first, late: -early, lists }]; };
+      // Longer than the test can wait, so the page gets a clock that the test moves. Its first request is refused, the later ones are answered.
+      const month = 30 * 86400; for (const [what, header, due] of [['600 seconds', () => 600, 600], ['a date in 600 s', () => new Date(Date.now() + 600000).toUTCString(), 600], ['a month in seconds', () => month], ['a date in a month', () => new Date(Date.now() + month * 1000).toUTCString()]]) cases[`long Retry-After, ${what}`] = async ({ at, page }) => {
+        await page.clock.install(); await page.reload(); await opened(page); await page.waitForFunction(() => window.live > 0 && Date.now() - window.last > 1500, null, { timeout: 20000 });
+        let n = 0; at.rule = asked => asked === '/api/v1/threads' ? { status: 503 } : asked === path(still) && ++n === 1 ? { status: 429, after: header() } : undefined;
+        await choose(page, still); const failed = await failedText(page), first = (await asked(page, still))[0], pass = async seconds => { for (let left = seconds; left > 0; left -= 15) { await page.clock.runFor(Math.min(left, 15) * 1000); await sleep(15); } await sleep(300); };
+        // Hidden for a minute on the way, and back again.
+        await pass(240); await page.evaluate(() => window.setHidden(true)); await pass(60); await page.evaluate(() => window.setHidden(false)); await sleep(300); const seconds = async () => (await asked(page, still)).map(time => Math.round((time - first) / 1000));
+        await pass(due ? 290 : 900); const early = (await seconds()).slice(1), passed = Math.round((await now(page) - first) / 1000);
+        // The end of a pause of ten minutes, or the person who does not want to wait for a month.
+        if (due) await pass(150); else { if (options.device) await page.click('#chat-back'); await page.locator('.thread-item[aria-current="true"]').first().click(); }
+        const back = await filled(page, 30, 8000), all = await seconds();
+        return [failed && !early.length && back && all.length === 2 && (!due || all[1] >= due - 1), { failed, passed, early, back, all }]; };
       cases['another room is chosen'] = async ({ at, page }) => {
         at.rule = lose(still, 'drop'); await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); await choose(page, own); const loaded = await filled(page, 12, 5000); await sleep(300); const from = await now(page); await sleep(9000);
         const more = await extraAnywhere(page, from), seen = await settled(page, own); return [failed && again && loaded && more <= 0 && seen.right, { failed, again, loaded, more, ...seen }]; };
