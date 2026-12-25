@@ -504,7 +504,8 @@ async function loadMessages(forceScroll = false, incremental = false) {
   state.members = result.last.thread.members; state.currentThread = result.last.thread;
   if (!incremental) void workroom.load(threadId, result.last.thread.kind);
   const observing = result.last.thread.kind === 'direct' && !state.members.some(p => p.id === state.me.id);
-  $('#observe-actions').hidden = !observing; $('#compose-form').hidden = observing;
+  // Another tab keeps the composer closed. Opened here, it would move the tab strip until the room has loaded.
+  $('#observe-actions').hidden = !observing; $('#compose-form').hidden = observing || $('#message-list').hidden;
   $('#message-text').disabled = observing; $('#send-button').disabled = observing;
   $('#observe-actions span').textContent = t('Viewing an agent direct chat · Original conversation preserved');
   $('#join-discussion').hidden = false;
@@ -629,7 +630,7 @@ function renderMessages(forceScroll=false) {
     const actions = el('div','message-actions');
     const reply = el('button','message-action',t('Reply'));
     reply.type = 'button';
-    reply.disabled = $('#compose-form').hidden;
+    reply.disabled = !$('#observe-actions').hidden;
     reply.setAttribute('aria-label',t('Reply to {0}',name));
     reply.addEventListener('click',()=>composer.reply(message));
     actions.append(reply);

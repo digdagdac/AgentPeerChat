@@ -522,7 +522,9 @@ try {
   const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, turned, turnedback, late, steady, kept, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   // Messages from the other groups would change the list between the two captures, so this comparison runs first and alone.
   if (only.includes('unchanged')) await groups.unchanged().catch(error => record('group', false, { error: error.message }));
-  await Promise.all(only.filter(name => name !== 'unchanged').map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
+  await Promise.all(only.filter(name => name !== 'unchanged' && name !== 'steady').map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
+  // It writes to a room that the other groups count.
+  if (only.includes('steady')) await groups.steady().catch(error => record('group', false, { error: error.message }));
 } finally {
   await browser?.close(); worker.kill(); for (const gateway of gateways) { gateway.closeAllConnections(); gateway.close(); }
   await writeFile(join(out, 'results.json'), JSON.stringify({ engine, version: browser?.version(), assets: current, results }, null, 2));
