@@ -103,7 +103,7 @@ try {
     const box = list.getBoundingClientRect(), whole = row => { const first = row.querySelector('.message-meta'), from = (first.getClientRects().length ? first : row.querySelector('.bubble')).getBoundingClientRect(), to = row.querySelector('.bubble').getBoundingClientRect(); return from.top >= Math.max(box.top, 0) - 1 && to.bottom <= Math.min(box.bottom, innerHeight) + 1; };
     const rows = [...list.querySelectorAll('.message')], bubbles = rows.filter(row => { const r = row.querySelector('.bubble').getBoundingClientRect(); return Math.min(r.bottom, box.bottom, innerHeight) - Math.max(r.top, box.top, 0) >= 12; });
     return { list: [...document.querySelectorAll('.thread-item strong')].map(n => n.textContent).sort(), listShown: shown(document.querySelector('#thread-list')), title: document.querySelector('#chat-title').textContent,
-      ids: rows.map(row => row.dataset.messageId), bodyShown: shown(list), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight), height: Math.round(box.height), visibleBubbles: bubbles.length, latestShown: rows.length > 0 && bubbles.includes(rows.at(-1)), latestWhole: rows.length > 0 && whole(rows.at(-1)), search: document.querySelector('#thread-search').value, login: shown(document.querySelector('#onboarding')) };
+      ids: rows.map(row => row.dataset.messageId), bodyShown: shown(list), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight), height: Math.round(box.height), visibleBubbles: bubbles.length, latestShown: rows.length > 0 && bubbles.includes(rows.at(-1)), latestWhole: rows.length > 0 && whole(rows.at(-1)), wholeMessages: rows.filter(whole).length, search: document.querySelector('#thread-search').value, login: shown(document.querySelector('#onboarding')) };
   });
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   async function compare(name, page, id = room, { list = true } = {}) {
@@ -115,7 +115,7 @@ try {
     const listOk = !list || same(seen.list, titles), { width, height } = page.viewportSize(), short = height <= 480 && width <= 1024;
     // Ordinary desktop windows keep the layout and the rule they had: part of the newest message in at least 120px.
     const bodyOk = same(seen.ids, wanted) && seen.bodyShown && (short || width <= 800 ? seen.latestWhole && !seen.listShown : seen.latestShown) && seen.height >= (!short && width <= 800 ? 240 : 120);
-    record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, latestShown: seen.latestShown, latestWhole: seen.latestWhole, ...(seen.latestWhole ? {} : { below: seen.below }), ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(seen.page ? { page: seen.page } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
+    record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, wholeMessages: seen.wholeMessages, latestShown: seen.latestShown, latestWhole: seen.latestWhole, ...(seen.latestWhole ? {} : { below: seen.below }), ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(seen.page ? { page: seen.page } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
     await page.screenshot({ path: join(out, name.replace(/[^a-z0-9]+/gi, '-') + '.png') });
   }
   const pick = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first().click();
@@ -239,7 +239,9 @@ try {
     const choose = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first().evaluate(node => node.click());
     const attempt = async ({ name, how }, next) => {
       const at = await origin(); at.assets = previous; const page = await signIn({ at, device }); try {
-        if (!(await listed(page))) { await page.reload(); await listed(page); } await choose(page, '합성 고정 방'); await page.waitForFunction(() => location.hash.startsWith('#thread='));
+        // Many sign-ins at once can be refused by the local Worker. This part still runs the older app only.
+        for (let i = 0; i < 3 && !(await listed(page)); i++) { await page.goto('about:blank'); await page.goto(at.base + '/#access_key=' + ownerKey); }
+        await choose(page, '합성 고정 방'); await page.waitForFunction(() => location.hash.startsWith('#thread='));
         const controlled = await page.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 8000 }).then(() => true, () => false); await sleep(300); page.errors.length = 0;
         if (how === 'only new') { if (next === current) at.from[name] = current; } else { at.assets = next; at.lose[name] = how; }
         await page.reload({ timeout: 20000 }); await listed(page); const wanted = await messagesOf(still);
@@ -249,6 +251,7 @@ try {
         // A new worker reloads the page once, so a bad look is repeated. Only a lasting state counts.
         let seen = await view(page).catch(() => null), looks = 1; if (!seen || !good(seen)) { await sleep(4000); seen = await view(page); looks = 2; } const first = good(seen);
         await page.screenshot({ path: join(out, `mixed ${name} ${how} ${next === current ? '' : 'same release'}`.trim().replace(/[^a-z0-9]+/gi, '-') + '.png') });
+        if (how !== 'only new') for (let i = 0; i < 40 && !at.lost; i++) { if (i === 8) await page.evaluate(() => { navigator.serviceWorker.getRegistration().then(found => found?.update()).catch(() => {}); }); await sleep(250); }
         // Another room has to open as well.
         if (first && device) await page.click('#chat-back'); if (first) { await choose(page, '합성 일반 방'); await arrived(1); } const other = await view(page);
         const stored = how === 'only new' || name === 'sw.js' || name === 'pwa-assets.js' ? undefined : await page.evaluate(path => fetch(path).then(reply => reply.text()), '/' + name).then(async text => how === 'stall' || text === await readFile(join(previous, name), 'utf8'), () => false);
