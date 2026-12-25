@@ -1,7 +1,7 @@
 import {t} from './i18n.js';
 export function createAppExperience({installButton,settingsButton,banner,showHelp,onPush,onResume,onUpdate=()=>location.reload()}){
  let deferred,registration,lastUpdateCheck=0,reloading=false;const standalone=()=>matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
- const viewport=()=>{const view=window.visualViewport;document.documentElement.style.setProperty('--app-height',`${view?.height||innerHeight}px`);document.documentElement.style.setProperty('--viewport-top',`${view?.offsetTop||0}px`);};
+ const viewport=()=>{const view=window.visualViewport,height=(view?.height||innerHeight)*(view?.scale||1);document.documentElement.style.setProperty('--app-height',`${height}px`);document.body.classList.toggle('short-screen',height<=480);document.documentElement.style.setProperty('--viewport-top',`${view?.offsetTop||0}px`);};
  const connectivity=()=>{banner.hidden=navigator.onLine!==false;banner.textContent=t('You’re offline. Your draft is saved; reconnect to send.');document.body.classList.toggle('app-offline',navigator.onLine===false);};
  const translate=()=>{installButton.title=installButton.ariaLabel=t('Install app');settingsButton.textContent=t(standalone()?'App installed':'Install app');connectivity();};
  const checkUpdate=(force=false)=>{if(!registration||navigator.onLine===false||(!force&&Date.now()-lastUpdateCheck<60000))return;lastUpdateCheck=Date.now();void registration.then(r=>r?.update?.()).catch(()=>{});};
