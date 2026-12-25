@@ -1,4 +1,5 @@
-import {createAppExperience,createPushClient,ONE_COLUMN} from './pwa.js';
+import {createAppExperience,createPushClient} from './pwa.js';
+import * as pwa from './pwa.js';
 import {agentPresence} from './agent-presence.js';
 import {t, initLanguage, getLocale, getLanguage} from './i18n.js';
 import {createNotifications,createBrowserEvents} from './chat-notifications.js';
@@ -86,7 +87,7 @@ new ResizeObserver(() => { const list = $('#message-list'); listHeight = list.cl
 // On phones the buttons of a tapped message float beside it, inside the visible part of the list, so nothing moves.
 $('#message-list').addEventListener('focusin', event => {
   const message = event.target.closest('.message'), actions = message?.querySelector('.message-actions');
-  if (!actions || !matchMedia(ONE_COLUMN).matches || getComputedStyle(actions).position !== 'absolute') return;
+  if (!actions || !matchMedia(pwa.ONE_COLUMN ?? '(max-width: 800px)').matches || getComputedStyle(actions).position !== 'absolute') return;
   const list = $('#message-list').getBoundingClientRect(), box = message.getBoundingClientRect(), height = actions.offsetHeight;
   const below = box.bottom + height - 6 <= list.bottom, above = box.top - height + 6 >= list.top;
   actions.style.top = `${below ? box.height - 6 : above ? 6 - height : Math.max(list.top, Math.min(box.bottom, list.bottom) - height) - box.top}px`;
@@ -472,7 +473,7 @@ async function selectThread(threadId) {
   const knownThread = state.threads.find(item => item.id === threadId);
   void workroom.load(threadId, knownThread?.kind ?? null);
   replyLimit.load(threadId);
-  $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = $('#chat-count').textContent = ''; renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
+  $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = ''; showCount(''); renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
   try { await loadMessages(true); } catch (error) { if (selection === currentSelection) { openRoom = null; $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
 }
 let messageRead;
@@ -1070,9 +1071,11 @@ function conversationAvatar(thread) {
   if (group && people.length > 3) avatar.append(el('span', 'avatar-more', `+${people.length - 3}`));
   return avatar;
 }
+// During an update the page or a script can still come from the release before. A new element or export may be missing then.
+function showCount(text) { const count = $('#chat-count'); if (count) count.textContent = text; }
 function showPeople(thread) {
   $('#chat-members').textContent = conversationSubtitle(thread);
-  $('#chat-count').textContent = thread.kind === 'group' ? t('{0} people', threadPeople(thread).length) : '';
+  showCount(thread.kind === 'group' ? t('{0} people', threadPeople(thread).length) : '');
 }
 function conversationSubtitle(thread) {
   return `${thread.kind === 'direct' ? t('Direct chat') : t('Group chat')} · ${threadPeople(thread).map(p => p.name).join(', ')}`;

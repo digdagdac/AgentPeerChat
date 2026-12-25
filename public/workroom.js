@@ -3,7 +3,8 @@
 // and task/approval/wake commands with stable Idempotency-Keys, monotonic snapshot
 // guards, pinned review-version detection, and 5-state visual separation.
 
-import { ONE_COLUMN } from './pwa.js';
+// Read through the module object: during an update pwa.js can still be the release before, without this name.
+import * as pwa from './pwa.js';
 
 export const EVENT_KIND_KO = {
   created: '작업 생성',
@@ -335,7 +336,7 @@ export function createWorkroomUI({ api, toast, nameOf = id => id, getMe = () => 
   const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
 
   const mobileMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia(ONE_COLUMN)
+    ? window.matchMedia(pwa.ONE_COLUMN ?? '(max-width: 800px)')
     : null;
   const isMobileViewport = () => Boolean(mobileMq?.matches);
 
