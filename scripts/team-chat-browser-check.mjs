@@ -104,8 +104,10 @@ try {
   async function compare(name, page, id = room, { list = true } = {}) {
     const wanted = await messagesOf(id);
     await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 15000 }).catch(() => {});
-    await sleep(300); const seen = await view(page);
-    const listOk = !list || same(seen.list, titles), bodyOk = same(seen.ids, wanted) && seen.bodyShown && seen.latestShown && seen.height >= 120;
+    await sleep(300); let seen = await view(page);
+    // A layout change can be measured just before the list follows it. Only a lasting state counts.
+    if (!seen.latestShown) { await sleep(500); seen = await view(page); }
+    const listOk = !list || same(seen.list, titles), bodyOk = same(seen.ids, wanted) && seen.bodyShown && seen.latestShown && seen.height >= (page.viewportSize().height <= 480 ? 64 : 120);
     record(name, listOk && bodyOk, { listOk, bodyOk, list: seen.list.length + '/' + titles.length, messages: seen.ids.length + '/' + wanted.length, height: seen.height, visibleBubbles: seen.visibleBubbles, latestShown: seen.latestShown, ...(seen.latestShown ? {} : { below: seen.below }), ...(seen.search ? { search: seen.search } : {}), ...(seen.login ? { login: true } : {}), ...(seen.page ? { page: seen.page } : {}), ...(page.errors.length ? { errors: page.errors } : {}) });
     await page.screenshot({ path: join(out, name.replace(/[^a-z0-9]+/gi, '-') + '.png') });
   }
@@ -218,7 +220,8 @@ try {
     const row = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first(), tap = (page, title) => row(page, title).tap();
     const chat = async (label, page, id = still) => {
       const wanted = await messagesOf(id); await page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, wanted.length, { timeout: 5000 }).catch(() => {}); await sleep(400);
-      const seen = await phoneView(page).catch(() => sleep(2000).then(() => phoneView(page))), kind = seen.page ? 'offline page' : !seen.chatShown ? (seen.rooms ? 'room not opened' : 'list missing') : !same(seen.ids, wanted) ? 'body empty or wrong' : !seen.latest ? 'latest out of view' : !seen.composer ? 'composer out of view' : 'ok';
+      let seen = await phoneView(page).catch(() => sleep(2000).then(() => phoneView(page))); if (!seen.latest) { await sleep(500); seen = await phoneView(page); }
+      const kind = seen.page ? 'offline page' : !seen.chatShown ? (seen.rooms ? 'room not opened' : 'list missing') : !same(seen.ids, wanted) ? 'body empty or wrong' : !seen.latest ? 'latest out of view' : !seen.composer ? 'composer out of view' : 'ok';
       record(`${name} ${label}`, kind === 'ok', { kind, rooms: `${seen.rooms ?? 0}/${titles.length}`, messages: `${seen.ids?.length ?? 0}/${wanted.length}`, height: seen.height, visible: seen.visible });
       await page.screenshot({ path: join(out, `${name} ${label}`.replace(/[^a-z0-9]+/gi, '-') + '.png') });
     };

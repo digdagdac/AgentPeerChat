@@ -119,6 +119,11 @@
   .chat-header { height: 60px; min-height: 60px; padding-block: 8px; }
   .wr-non-transition-hint { display: none; }
 }
+/* An open keyboard or a phone on its side leaves room for the newest message and the composer only. */
+.short-screen :is(.workroom-pipeline, .room-work, .reply-limit, .wr-non-transition-hint, .workroom-mobile-alert) { display: none; }
+.short-screen :is(.message-list, .workroom-pane) { min-height: 64px; }
+/* iOS zooms in on a focused field with smaller text and stays zoomed. */
+@media (pointer: coarse) { .search input { font-size: 16px; } }
 
 /* Center Tabs (Desktop 3 tabs, Mobile 4 tabs) */
 .workroom-tabs {
@@ -329,6 +334,10 @@
   .workroom-mobile-alert:not([hidden]) { display: flex; }
   /* On mobile, right desktop sidebar stays hidden; Next action renders inside #workroom-manage-pane below tabs */
   .workroom-panel { display: none !important; }
+  .short-screen:has(#conversations.chat-open:not([hidden])) { --topbar-height: 0px; }
+  .short-screen:has(#conversations.chat-open:not([hidden])) .app-topbar > * { display: none; }
+  .short-screen #conversations.chat-open .chat-header { min-height: 48px; padding-block: 4px; }
+  .short-screen #conversations.chat-open #chat-receiving { display: none; }
   /* Keep message actions (including Make task) reachable on 390px touch devices without hover */
   #conversations.chat-open .message { flex-wrap: wrap; }
   #conversations.chat-open .message-actions {
@@ -339,4 +348,7 @@
     min-height: 34px; padding: 6px 10px; border: 1px solid var(--wr-line);
     border-radius: 7px; background: var(--wr-surface); font-size: 11px;
   }
+  /* On a short screen the status and buttons wait until their message is tapped, so its text stays in view. */
+  .short-screen #conversations.chat-open .message:not(:focus-within) .message-id { display: none; }
+  .short-screen #conversations.chat-open .message:not(:focus-within) .message-actions { position: absolute; opacity: 0; pointer-events: none; }
 }

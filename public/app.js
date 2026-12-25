@@ -26,7 +26,9 @@ function toggleMenu(open) { const wasOpen = !$('#main-menu').hidden; $('#main-me
 $('#menu-toggle').addEventListener('click', () => toggleMenu($('#main-menu').hidden));
 $('#menu-backdrop').addEventListener('click', () => toggleMenu(false));
 document.addEventListener('keydown', event => { if (event.key === 'Escape') { if (!$('#main-menu').hidden) toggleMenu(false); if (state.inspector) { state.inspector = false; renderMembers(); } } });
-$('#chat-back').addEventListener('click', () => { $('#conversations').classList.remove('chat-open'); state.inspector = false; renderMembers(); });
+// The address names the room on screen. Left behind, a link to that room changes nothing and does not open it.
+const leaveRoomAddress = () => history.replaceState(null, '', location.pathname + location.search);
+$('#chat-back').addEventListener('click', () => { $('#conversations').classList.remove('chat-open'); leaveRoomAddress(); state.inspector = false; renderMembers(); });
 const humanName = id => state.principals.find(p => p.id === id)?.name ?? id;
 const time = value => new Date(value).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' });
 const date = value => new Date(value).toLocaleDateString(getLocale(), { month: 'short', day: 'numeric' });
@@ -399,6 +401,7 @@ $('#logout').addEventListener('click', async () => {
 });
 function showView(view) {
   if (view === 'receiving' && state.me?.kind !== 'owner') return;
+  if (view !== 'conversations') leaveRoomAddress();
   state.view = view; $('.skip-link').href = `#${view}`; toggleMenu(false);
   for (const name of ['conversations', 'tasks', 'network', 'access', 'receiving']) $(`#${name}`).hidden = name !== view;
   document.querySelectorAll('[data-view]').forEach(button => { const active = button.dataset.view === view; button.classList.toggle('active', active); button.setAttribute('aria-current', active ? 'page' : 'false'); });
