@@ -314,7 +314,8 @@ try {
   const kept = async () => {
     if (!previous) return; const changed = await changedFiles();
     const cases = [[], ['workroom.css'], ['app.js'], ['workroom.css', 'app.js'], ['workroom.css', 'pwa.js'], ['workroom.css', 'workroom.js'], ['app.js', 'workroom.js'], ['app.js', 'pwa.js']].filter(older => older.every(name => changed.includes(name)));
-    await Promise.all(cases.map(older => step(`kept with older ${older.join(' + ') || 'nothing'}`, async () => {
+    // Pages of one Firefox share the window's focus: another page's tap takes it away and hides the message buttons again. So one page at a time there.
+    const queue = [...cases]; await Promise.all(Array.from({ length: engine === 'firefox' ? 1 : cases.length }, async () => { for (let older; (older = queue.shift());) await step(`kept with older ${older.join(' + ') || 'nothing'}`, async () => {
       const label = `kept with older ${older.join(' + ') || 'nothing'}`, { page } = await halfUpdated(older); try {
         await sleep(1200); const place = () => page.evaluate(() => { const list = document.querySelector('#message-list'); const edge = list.getBoundingClientRect().top; return { first: [...list.querySelectorAll('.message')].findIndex(row => row.getBoundingClientRect().bottom > edge + 1), top: Math.round(list.scrollTop), below: Math.round(list.scrollHeight - list.scrollTop - list.clientHeight) }; });
         await page.evaluate(() => { document.querySelector('#message-list').scrollTop -= 900; }); await sleep(400); const before = await place(), during = [];
@@ -330,7 +331,7 @@ try {
         await page.click('#composer-image-remove'); await page.fill('#message-text', '못 보낸 글'); await fail(page, '/messages'); await page.click('#send-button'); await page.waitForFunction(() => document.querySelector('#compose-error').textContent, null, { timeout: 5000 }); const failure = (await draft()).error;
         const afterFailure = await all(); record(`${label}: failed message`, afterFailure.every(seen => seen.text === '못 보낸 글' && seen.error === failure && !seen.photo), { failure, seen: afterFailure });
       } finally { await page.context().close(); }
-    })));
+    }); }));
   };
   // Tells apart: the list is missing, the room did not open, the body is empty, or part of it is out of sight.
   const phoneView = page => page.evaluate(() => {
