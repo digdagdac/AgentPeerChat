@@ -44,8 +44,8 @@ const gateway = http.createServer(async (request, response) => {
   const path = new URL(request.url, 'http://local').pathname;
   // slow: milliseconds before the answer, by file name or by the last part of an API path.
   const wait = proxy.slow[path.split('/').at(-1)]; if (wait) await Promise.all([sleep(wait), proxy.hold]);
-  // rule: 'drop', 'stall' or { status, after } for one API path. after: seconds in Retry-After.
-  const ruled = proxy.rule?.(path); if (ruled === 'stall') return; if (ruled === 'drop') { request.socket.destroy(); return; }
+  // rule: 'drop', 'stall' or { status, after } for one API path, or a promise of that. after: the Retry-After header.
+  const ruled = await proxy.rule?.(path); if (ruled === 'stall') return; if (ruled === 'drop') { request.socket.destroy(); return; }
   if (ruled) { response.writeHead(ruled.status, { 'Content-Type': 'application/json', ...(ruled.after ? { 'Retry-After': String(ruled.after) } : {}) }); response.end('{"error":{"message":"synthetic"}}'); return; }
   if (!path.startsWith('/api/')) {
     const name = path === '/' ? 'index.html' : path.slice(1), type = types[name.split('.').at(-1)];
@@ -399,9 +399,11 @@ try {
   // The first request for a room's messages is lost, and nobody touches the page. A chat that stays empty is the fault.
   const retry = async () => {
     const lanes = [['desktop', {}], ...(phones[engine] ?? []).map(name => [name, { device: playwright.devices[name] }])], made = {};
-    for (const [name] of lanes) { const add = async title => (await api('/threads', { body: { title: `${title} ${name}`, members: agents.map(a => a.id) } })).thread.id; made[name] = { own: await add('재시도 방'), empty: await add('빈 방') }; for (let i = 0; i < 12; i++) await say(made[name].own, `재시도 방 ${i}\n본문`, agents[i % 4].key); }
+    for (const [name] of lanes) { const add = async title => (await api('/threads', { body: { title: `${title} ${name}`, members: agents.map(a => a.id) } })).thread.id; made[name] = { own: await add('재시도 방'), empty: await add('빈 방'), quiet: await add('안 읽은 방'), live: await add('새 메시지 방') }; await say(made[name].quiet, '첫 메시지'); for (const id of [made[name].own, made[name].live]) for (let i = 0; i < 12; i++) await say(id, `재시도 방 ${i}\n본문`, agents[i % 4].key); }
+    // A second person, who takes part in none of these rooms.
+    const guest = (await api('/invites/redeem', { key: null, body: { code: (await api('/invites', { body: {} })).invite.code, name: '합성 손님' } })).access_key;
     const queue = []; for (const [name, options] of lanes) {
-      const { own, empty } = made[name], cases = {}, init = () => {
+      const { own, empty, quiet, live } = made[name], cases = {}, init = () => {
         window.asked = []; window.live = 0; window.last = Date.now(); const real = window.fetch, Socket = window.WebSocket;
         window.WebSocket = class extends Socket { constructor(...args) { super(...args); this.addEventListener('open', () => { window.live++; }); this.addEventListener('close', () => { window.live--; }); } };
         window.fetch = (url, options) => { window.last = Date.now(); if (/\/threads\?after=0/.test(String(url))) window.asked.push(['list', Date.now()]); const found = /\/threads\/([^/?]+)\?after=/.exec(String(url)); if (found) window.asked.push([found[1], Date.now()]); return real(url, options); };
@@ -426,9 +428,11 @@ try {
       for (const status of [403, 404]) cases[`refused with ${status}`] = async ({ at, page }) => {
         let n = 0; at.rule = asked => asked === path(still) ? ++n === 1 ? { status: 503 } : { status } : undefined; await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); const times = await asked(page, still); await sleep(9000);
         const more = await extra(page, still, times[1]); return [failed && again && more <= 0, { failed, again, more }]; };
-      cases['429 with Retry-After'] = async ({ at, page }) => {
-        let n = 0; at.rule = asked => asked === path(still) && ++n === 1 ? { status: 429, after: 7 } : undefined; await choose(page, still); const failed = await failedText(page), back = await filled(page, 30, 14000), times = await asked(page, still), lists = (await asked(page, 'list')).filter(at => at > times[0]).length, wait = times.at(-1) - times[0];
-        return [failed && back && (lists > 0 || wait >= 7000) && wait < 10000, { failed, back, wait, lists }]; };
+      // The room list fails as well, so a refresh cannot load the room and hide a retry that came too early.
+      for (const [what, header] of [['seconds', () => 7], ['a date', () => new Date(Date.now() + 9000).toUTCString()]]) cases[`429 with Retry-After in ${what}`] = async ({ at, page }) => {
+        let n = 0, after, first; at.rule = asked => { if (asked === '/api/v1/threads') return { status: 503 }; if (asked !== path(still) || ++n > 1) return; after = header(); first = Date.now(); return { status: 429, after }; };
+        await choose(page, still); const failed = await failedText(page), back = await filled(page, 30, 16000), times = await asked(page, still), due = typeof after === 'number' ? first + after * 1000 : Date.parse(after), early = due - times.at(-1), lists = (await asked(page, 'list')).filter(at => at > times[0]).length;
+        return [failed && back && times.length === 2 && early <= 0 && early > -4000, { failed, back, requests: times.length, asked: due - first, late: -early, lists }]; };
       cases['another room is chosen'] = async ({ at, page }) => {
         at.rule = lose(still, 'drop'); await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); await choose(page, own); const loaded = await filled(page, 12, 5000); await sleep(300); const from = await now(page); await sleep(9000);
         const more = await extraAnywhere(page, from), seen = await settled(page, own); return [failed && again && loaded && more <= 0 && seen.right, { failed, again, loaded, more, ...seen }]; };
@@ -437,14 +441,40 @@ try {
         const more = await extraAnywhere(page, from); return [failed && again && more <= 0, { failed, again, more }]; };
       for (const [what, off, on] of [['hidden', 'setHidden(true)', 'setHidden(false)'], ['offline', 'setOnline(false)', 'setOnline(true)']]) cases[`${what} and back`] = async ({ at, page }) => {
         at.rule = lose(still, 'drop'); await choose(page, still); const failed = await failedText(page), again = await until(page, still, 2, 6000); await sleep(300); await page.evaluate(`window.${off}`); await sleep(200); const before = (await asked(page, still)).length; await sleep(9000); const resting = (await asked(page, still)).length;
-        const back = await page.evaluate(`window.${on}; Date.now()`); await sleep(11000); const later = (await asked(page, still)).slice(resting).map(at => at - back);
-        // One chain asks at once, 3 s and 9 s later. A second chain would ask more than that.
+        const back = await page.evaluate(`window.${on}; Date.now()`); await sleep(12500); const later = (await asked(page, still)).slice(resting).map(at => at - back);
+        // One chain asks at once, about 3 s and about 9 s later. A second chain would ask more than that.
         const more = await extra(page, still, back - 1); at.rule = undefined; const recovered = await filled(page, 30, 14000);
         return [failed && again && before === resting && later[0] < 500 && later.length >= 3 && more <= 3 && recovered, { failed, again, whileAway: resting - before, later, more, recovered }]; };
       cases['loaded by a new message meanwhile'] = async ({ at, page }) => {
-        at.rule = lose(own, 'drop'); await choose(page, own); const failed = await failedText(page), again = await until(page, own, 2, 6000); await sleep(300); at.rule = undefined; await say(own, '재시도를 기다리는 동안 온 메시지', agents[1].key); const loaded = await filled(page, 13, 4500); if (!loaded) return [false, { failed, again, loaded, live: await page.evaluate(() => window.live), times: await asked(page, own) }];
-        await page.evaluate(() => { document.querySelector('#message-list').scrollTop = 0; document.querySelector('#message-list .message').dataset.sameRow = 'yes'; }); await sleep(300); const before = (await asked(page, own)).length; await sleep(9000);
-        const after = (await asked(page, own)).length, kept = await page.evaluate(() => ({ top: document.querySelector('#message-list').scrollTop, sameRow: !!document.querySelector('[data-same-row]') })); return [failed && again && loaded && before === after && kept.top === 0 && kept.sameRow, { failed, again, loaded, before, after, ...kept }]; };
+        at.rule = lose(live, 'drop'); await choose(page, live); const failed = await failedText(page), again = await until(page, live, 2, 6000); await sleep(300); at.rule = undefined; await say(live, '재시도를 기다리는 동안 온 메시지', agents[1].key); const loaded = await filled(page, 13, 4500); if (!loaded) return [false, { failed, again, loaded, live: await page.evaluate(() => window.live), times: await asked(page, live) }];
+        await page.evaluate(() => { document.querySelector('#message-list').scrollTop = 0; document.querySelector('#message-list .message').dataset.sameRow = 'yes'; }); await sleep(300); const before = (await asked(page, live)).length; await sleep(9000);
+        const after = (await asked(page, live)).length, kept = await page.evaluate(() => ({ top: document.querySelector('#message-list').scrollTop, sameRow: !!document.querySelector('[data-same-row]') })); return [failed && again && loaded && before === after && kept.top === 0 && kept.sameRow, { failed, again, loaded, before, after, ...kept }]; };
+      // Away from the messages: a phone shows the room list, a desktop another tab. Loaded there, the room stays unread until its messages are seen.
+      cases['unread until its messages are on screen'] = async ({ at, page }) => {
+        const phone = !!options.device, count = () => page.evaluate(([key, id]) => JSON.parse(localStorage.getItem(key) || '{}')[id], ['agentpeerchat.read.' + me, quiet]), badge = () => page.evaluate(title => [...document.querySelectorAll('.thread-item')].find(row => row.querySelector('strong').textContent === title)?.querySelector('.unread-count')?.textContent ?? null, '안 읽은 방 ' + name);
+        const look = async () => ({ read: await count(), badge: await badge() }), text = '안 읽은 메시지', before = { read: await count() }; await say(quiet, text, agents[1].key); await page.waitForFunction(title => [...document.querySelectorAll('.thread-item')].find(row => row.querySelector('strong').textContent === title)?.querySelector('.unread-count'), '안 읽은 방 ' + name, { timeout: 8000 }); const unread = await look();
+        let n = 0; at.rule = asked => asked === path(quiet) && ++n === 1 ? { status: 503 } : undefined; await choose(page, quiet); const failed = await failedText(page); await page.click(phone ? '#chat-back' : '[data-wr-tab="activity"]');
+        const loaded = await page.waitForFunction(text => document.querySelector('#message-list').textContent.includes(text), text, { timeout: 8000 }).then(() => true, () => false); await sleep(1000); const away = await look();
+        await say(quiet, text + ' 둘', agents[1].key); await sleep(1500); const more = await look();
+        if (phone) await page.locator('.thread-item').filter({ hasText: '안 읽은 방 ' + name }).first().click(); else await page.click('[data-wr-tab="chat"]'); await sleep(1200); const seen = await look();
+        return [failed && loaded && unread.badge === '1' && same(away, unread) && more.read === before.read && more.badge === '2' && seen.badge === null && seen.read === before.read + 2, { failed, loaded, before, unread, away, more, seen }]; };
+      // The messages arrive and then the server refuses the activity request. They must not stay, nor come back with the next refresh.
+      for (const status of [401, 403, 404]) for (const when of ['at once', 'in a retry']) { if (status !== 403 && when !== 'at once') continue; cases[`activity refused with ${status} ${when}`] = async ({ at, page }) => {
+        let n = 0; at.rule = asked => asked === path(still) + '/activity' ? { status } : asked === path(still) && when !== 'at once' && ++n === 1 ? { status: 503 } : undefined; await choose(page, still); const failed = await failedText(page);
+        if (when !== 'at once') await until(page, still, 2, 6000); await sleep(1500);
+        const state = () => page.evaluate(() => ({ messages: document.querySelectorAll('#message-list .message').length, error: !!document.querySelector('#message-list .error'), input: !document.querySelector('#message-text').disabled, send: !document.querySelector('#send-button').disabled, login: document.querySelector('#onboarding').getClientRects().length > 0 })), shut = seen => !seen.messages && !seen.input && !seen.send;
+        await page.evaluate(() => { const text = document.querySelector('#message-text'); text.value = '보내면 안 되는 글'; text.dispatchEvent(new Event('input')); }); const refused = await state(); await page.evaluate(() => window.dispatchEvent(new Event('online'))); await sleep(2500); const later = await state();
+        // A 401 in the refresh ends the session, as before.
+        if (status === 401) return [failed && shut(refused) && refused.error && later.login && !later.messages, { failed, refused, later }];
+        at.rule = undefined; await page.evaluate(() => window.dispatchEvent(new Event('online'))); const back = await filled(page, 30, 8000); await sleep(500); const after = await state(); return [failed && shut(refused) && refused.error && shut(later) && back && after.input && after.send, { failed, refused, later, back, after }]; }; }
+      // The first request is still on its way when the session ends, and fails afterwards.
+      for (const who of ['nobody', 'another person', 'another person by a link']) cases[`signed out while loading, then ${who}`] = async ({ at, page }) => {
+        let open; const gate = new Promise(done => { open = done; }), signedInAs = () => page.evaluate(() => document.querySelector('#my-name').textContent); at.rule = asked => asked === path(plain) ? gate.then(() => 'drop') : undefined;
+        await choose(page, plain); await until(page, plain, 1, 5000); if (!who.endsWith('link')) { await page.evaluate(() => document.querySelector('#logout').click()); await page.locator('#onboarding').waitFor({ timeout: 8000 }); }
+        if (who !== 'nobody') { await page.evaluate(key => { location.hash = '#access_key=' + key; }, guest); await page.waitForFunction(() => document.querySelector('#my-name').textContent === '합성 손님' && document.querySelector('#boot-state').hidden, null, { timeout: 10000 }); await sleep(500); }
+        const from = await now(page); open(); await sleep(12000); const later = await page.evaluate(from => window.asked.filter(([, at]) => at > from).map(([room]) => room), from), rooms = later.filter(room => room === plain || room === 'null');
+        const seen = await page.evaluate(() => ({ error: !!document.querySelector('#message-list .error'), messages: document.querySelectorAll('#message-list .message').length, login: document.querySelector('#onboarding').getClientRects().length > 0 }));
+        return [!rooms.length && !seen.error && !seen.messages && seen.login === (who === 'nobody') && (who === 'nobody' || await signedInAs() === '합성 손님'), { rooms, ...seen }]; };
       cases['only the activity request fails'] = async ({ at, page }) => {
         at.rule = asked => asked === path(still) + '/activity' ? { status: 503 } : undefined; await choose(page, still); await filled(page, 30, 5000); await sleep(1500); const seen = await settled(page, still); return [seen.right, seen]; };
       cases['draft, reply, tab, focus, photo and reading position'] = async ({ at, page }) => {
@@ -458,6 +488,8 @@ try {
       for (const [what, action] of Object.entries(cases)) queue.push([`retry ${name}: ${what}`, start, action]);
     }
     // The hub takes eight live connections of one person. A ninth page would be refused and refresh its list again and again.
+    // TEAM_CHAT_PART=2/3 runs the second third of these cases, so that three runs can go side by side.
+    const [part, parts] = (process.env.TEAM_CHAT_PART ?? '1/1').split('/').map(Number); queue.splice(0, Infinity, ...queue.filter((_, i) => i % parts === part - 1));
     await Promise.all(Array.from({ length: engine === 'firefox' ? 5 : 7 }, async () => { for (let item; (item = queue.shift());) { const [label, start, action] = item; await step(label, async () => {
         const opening = await start(); try { const [ok, detail] = await action(opening), errors = opening.page.errors.filter(text => !/access control checks|Load failed|Failed to fetch|NetworkError/.test(text)); record(label, ok && !errors.length, { ...detail, ...(errors.length ? { errors } : {}) }); if (!ok) await opening.page.screenshot({ path: join(out, label.replace(/[^a-z0-9]+/gi, '-') + '.png') }); } finally { await opening.page.context().close(); } }); } }));
   };

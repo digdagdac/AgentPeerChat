@@ -84,7 +84,7 @@ $('#show-archived').addEventListener('change',renderThreads);
 // A scroll event that arrives before the observer still describes the old height, so it does not count.
 let atLatest = true, listHeight = 0; $('#message-list').dataset.keepsLatest = ''; // tells update-guard.js that this is done here
 $('#message-list').addEventListener('scroll', () => { const list = $('#message-list'); if (list.clientHeight === listHeight) atLatest = list.scrollHeight - list.scrollTop - list.clientHeight < 100; });
-new ResizeObserver(() => { const list = $('#message-list'); listHeight = list.clientHeight; if (atLatest) list.scrollTop = list.scrollHeight; }).observe($('#message-list'));
+new ResizeObserver(() => { const list = $('#message-list'); const covered = !listHeight; listHeight = list.clientHeight; if (atLatest) list.scrollTop = list.scrollHeight; if (covered && listHeight) readOpenRoom(); }).observe($('#message-list'));
 // On phones the buttons of a tapped message float beside it, inside the visible part of the list, so nothing moves.
 $('#message-list').addEventListener('focusin', event => {
   const message = event.target.closest('.message'), actions = message?.querySelector('.message-actions');
@@ -94,13 +94,20 @@ $('#message-list').addEventListener('focusin', event => {
   actions.style.top = `${below ? box.height - 6 : above ? 6 - height : Math.max(list.top, Math.min(box.bottom, list.bottom) - height) - box.top}px`;
 });
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { $('#toast').hidden = true; }, 4500); }
+// Retry-After is a number of seconds or a date. A date counts from the server's own clock. In the past it means no wait,
+// and it never asks for more than five minutes: a wrong date must not keep the app away for hours.
+function retryAfterSeconds(value, date, now = Date.now()) {
+  const seconds = Number(value), until = Date.parse(value ?? '');
+  if (!Number.isNaN(seconds) || Number.isNaN(until)) return seconds;
+  return Math.min(300, Math.max(0, Math.ceil((until - (Date.parse(date ?? '') || now)) / 1000)));
+}
 async function api(path, options = {}) {
   const { method = 'GET', data, key, formData } = options;
   const headers = { ...(data === undefined ? {} : { 'Content-Type': 'application/json' }), ...(key ? { 'Idempotency-Key': key } : {}) };
   const response = await fetch(`${appBase}/api/v1${path}`, { method, headers, body: formData ?? (data === undefined ? undefined : JSON.stringify(data)), credentials: 'same-origin',signal:AbortSignal.timeout?.(15000) });
   let result = {};
   try { result = await response.json(); } catch {}
-  if (!response.ok) { const error = new Error(result.error?.message ?? t("Request failed.")); error.status = response.status; error.code = result.error?.code; error.retryAfter = Number(response.headers.get('Retry-After')); throw error; }
+  if (!response.ok) { const error = new Error(result.error?.message ?? t("Request failed.")); error.status = response.status; error.code = result.error?.code; error.retryAfter = retryAfterSeconds(response.headers.get('Retry-After'), response.headers.get('Date')); throw error; }
   return result;
 }
 async function allPages(path, initial = '0') {
@@ -109,7 +116,7 @@ async function allPages(path, initial = '0') {
   return { items, next_cursor: cursor, last };
 }
 function authMode(mode) {
-  openRoom = null; roomRetry.stop();
+  leaveRoom();
   chatSync.stop();
   state.realtimeBrowser=false;chatSync.setRealtime(false);
   messageCatchUp.clear();
@@ -371,7 +378,10 @@ const chatSync = createChatSync({
 });
 const appExperience=createAppExperience({installButton:$('#install-app'),settingsButton:$('#install-app-settings'),banner:$('#connection-banner'),showHelp:(title,description)=>{openModal(title,description,async()=>$('#modal').close());$('#modal-submit').textContent=t('Close');},onPush:onBrowserPush,onResume:()=>{composer.update();if(!state.me)return Promise.resolve();taskBoard.availabilityChanged();return chatSync.refresh();}});
 const pushClient=createPushClient({api,experience:appExperience,language:()=>getLanguage()});
-const notifications=createNotifications({enablePush:()=>pushClient.enable(),hasPush:()=>pushClient.enabled(),registration:()=>appExperience.ready(),bell:$('#notification-toggle'),soundButton:$('#sound-toggle'),onChange:()=>{if(state.me)renderThreads();},onOpen:id=>{showView('conversations');selectThread(id).catch(error=>toast(error.message));},isReading:id=>state.view==='conversations'&&state.selected===id&&!document.hidden&&document.hasFocus(),notifyError:toast});
+const notifications=createNotifications({enablePush:()=>pushClient.enable(),hasPush:()=>pushClient.enabled(),registration:()=>appExperience.ready(),bell:$('#notification-toggle'),soundButton:$('#sound-toggle'),onChange:()=>{if(state.me)renderThreads();},onOpen:id=>{showView('conversations');selectThread(id).catch(error=>toast(error.message));},isReading:id=>openRoom===id&&state.selected===id&&messagesShown()&&document.hasFocus(),notifyError:toast});
+// Read means that its messages were on screen: loaded, and not behind the room list, another tab, another page of the app or a hidden window.
+const messagesShown=()=>!document.hidden&&$('#message-list').getClientRects().length>0;
+function readOpenRoom(){if(state.me&&openRoom)notifications.read(state.threads.find(thread=>thread.id===openRoom)??state.currentThread);}
 const browserEvents=createBrowserEvents({url:appBase+'/api/v1/browser/events',onChange:onBrowserEvent,onState:connected=>{state.realtimeBrowser=connected;chatSync.setRealtime(connected);taskBoard.setRealtimeState(connected);}});
 const taskBoard = createTaskBoardHost({
   root: $('#tasks'),
@@ -450,38 +460,51 @@ function renderThreads() {
     button.addEventListener('click', () => selectThread(thread.id)); $('#thread-list').append(button);
   }
 }
-let selection = 0, openRoom = null;
+let selection = 0, openRoom = null, refusedSelection = null;
+// A session has ended. Answers and retries that are still on their way belong to nobody, and the next person starts without a room.
+function leaveRoom() {
+  selection++; openRoom = null; roomRetry.stop();
+  state.selected = null; state.currentThread = null; state.messages = []; state.members = []; state.cursor = '0';
+  $('#message-list').replaceChildren(); $('#chat-empty').hidden = false; $('#chat-active').hidden = true; $('#conversations').classList.remove('chat-open');
+}
+// No answer, a timeout, 429 and 5xx pass by themselves. Any other refusal means that this person may not read here now.
+const passing = error => !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
 // A room whose first load failed is tried again by itself, because the next sync can be four minutes away.
 // Only that room has a chain, and only one. It lives here and not in another file: while a release goes out,
 // an app.js that imports a name the older file does not have would not start at all.
-function createRoomRetry({ load, available, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
-  const first = 3000, longest = 30000; let chain = null;
+// The delays are 3, 6, 12, 24 and then 30 seconds, and 120 seconds after five minutes, each up to 20 % shorter or longer.
+function createRoomRetry({ load, available, passing, now = Date.now, random = Math.random, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  const first = 3000, longest = 30000, patience = 300000, rare = 120000; let chain = null;
   const stop = () => { if (chain) clearTimer(chain.timer); chain = null; };
   const arm = (current, wait) => { clearTimer(current.timer); current.timer = setTimer(() => { void attempt(current); }, wait); };
   function failed(current, error) {
-    if (error.status >= 400 && error.status < 500 && error.status !== 429) { stop(); return; }
+    if (!passing(error) || !current.wanted()) { stop(); return; }
     const pause = error.retryAfter > 0 ? error.retryAfter * 1000 : 0; current.notBefore = now() + pause;
-    if (available()) arm(current, Math.max(current.wait, pause));
+    const wait = now() - current.since >= patience ? rare : current.wait;
+    // The server's pause is never cut short, only drawn out.
+    if (available()) arm(current, Math.max(wait * (0.8 + 0.4 * random()), pause * (1 + 0.2 * random())));
     current.wait = Math.min(current.wait * 2, longest);
   }
   async function attempt(current) {
+    if (!current.wanted()) { if (chain === current) stop(); return; }
     current.busy = true;
     try { await load(); if (chain === current) stop(); }
     catch (error) { current.busy = false; if (chain === current) failed(current, error); }
   }
   return {
     stop,
-    start(error) { stop(); chain = { timer: null, wait: first, notBefore: 0, busy: false }; failed(chain, error); },
+    // wanted: whether the same person still has the same room selected.
+    start(error, wanted) { stop(); chain = { timer: null, wait: first, since: now(), notBefore: 0, busy: false, wanted }; failed(chain, error); },
     // Nothing waits while the page is hidden or offline. Coming back tries at once, unless the server asked for a pause.
     availabilityChanged() {
       if (!chain || chain.busy) return;
       clearTimer(chain.timer); if (!available()) return;
-      chain.wait = first; const left = chain.notBefore - now();
+      chain.wait = first; chain.since = now(); const left = chain.notBefore - now();
       if (left > 0) arm(chain, left); else void attempt(chain);
     }
   };
 }
-const roomRetry = createRoomRetry({ load: () => loadMessages(true, false, true), available: () => !document.hidden && navigator.onLine !== false });
+const roomRetry = createRoomRetry({ load: () => loadRoom(true), available: () => !document.hidden && navigator.onLine !== false, passing });
 document.addEventListener('visibilitychange', roomRetry.availabilityChanged);
 for (const type of ['online', 'offline']) window.addEventListener(type, roomRetry.availabilityChanged);
 const nameRoomAddress = threadId => history.replaceState(null,'',location.pathname+location.search+'#thread='+encodeURIComponent(threadId));
@@ -508,13 +531,29 @@ async function selectThread(threadId) {
   void workroom.load(threadId, knownThread?.kind ?? null);
   replyLimit.load(threadId);
   $('#chat-empty').hidden = true; $('#chat-active').hidden = false; $('#chat-title').textContent = t('Loading conversation…'); $('#chat-members').textContent = ''; showCount(''); renderThreads(); $('#message-list').replaceChildren(el('p', 'empty-list', t('Loading messages…'))); $('#message-list').setAttribute('aria-busy', 'true');
-  try { await loadMessages(true); } catch (error) { if (selection === currentSelection) { if (openRoom !== threadId) { $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.'))); roomRetry.start(error); } toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
+  const me = state.me, wanted = () => state.me === me && selection === currentSelection && state.selected === threadId;
+  try { await loadRoom(); } catch (error) { if (wanted()) { if (openRoom !== threadId) { showRoomError(); roomRetry.start(error, wanted); } toast(error.message); } } finally { if (selection === currentSelection) $('#message-list').setAttribute('aria-busy', 'false'); }
+}
+const showRoomError = () => $('#message-list').replaceChildren(el('p', 'empty-list error', t('Could not load this conversation. Select it again to retry.')));
+// The first load of a selected room. Messages that have arrived stay when the rest fails for a while.
+// They go when access is refused, even if only the activity request was, and nothing can be sent.
+async function loadRoom(byItself = false) {
+  const threadId = state.selected, me = state.me, currentSelection = selection;
+  try { await loadMessages(true, false, byItself); }
+  catch (error) {
+    if (!passing(error) && state.me === me && selection === currentSelection) {
+      openRoom = null; refusedSelection = currentSelection; state.messages = []; state.cursor = '0';
+      photos.clear(); composer.context(state.currentThread ?? { id: threadId }, false); $('#jump-latest').hidden = true; showRoomError();
+    }
+    throw error;
+  }
 }
 // The owner can read a direct chat between agents without taking part. This alone decides who may send, never what is on screen.
 const onlyWatching = () => state.currentThread?.kind === 'direct' && !state.members.some(p => p.id === state.me.id);
 let messageRead;
 async function loadMessages(forceScroll = false, incremental = false, byItself = false) {
   const threadId = state.selected, cursor = state.cursor, me = state.me, currentSelection = selection;
+  if (!threadId || !me) return;
   // Photos can expire or be deleted without a new message, so a full refresh rereads the
   // room while one is visible. A realtime hint names a new message and reads from the cursor.
   const revalidatePhotos = !incremental && state.messages.some(message => message.attachments?.[0]?.state === 'available');
@@ -531,6 +570,12 @@ async function loadMessages(forceScroll = false, incremental = false, byItself =
     if (!incremental) await loadActivity(threadId);
     return;
   }
+  // After a refusal a later sync shows nothing until the activity request is answered too.
+  if (refusedSelection === currentSelection) {
+    await loadActivity(threadId);
+    if (state.me !== me || selection !== currentSelection || state.cursor !== cursor) return;
+    refusedSelection = null;
+  }
   const added = revalidatePhotos ? result.items.filter(message => message.seq > Number(cursor)) : result.items;
   realtimeTiming.covered(threadId, Number(result.next_cursor), 'response', { rows: result.items.length });
   $('#chat-title').textContent = chatName(result.last.thread,state.me.id);
@@ -546,7 +591,6 @@ async function loadMessages(forceScroll = false, incremental = false, byItself =
   $('#join-discussion').hidden = false;
   composer.context(result.last.thread,!observing);
   $('#add-members').hidden = result.last.thread.kind === 'direct';
-  notifications.read(result.last.thread,{force:forceScroll&&!byItself});renderThreads();
   renderMembers();renderChatPresence();
   if (added.length || forceScroll || revalidatePhotos) {
     const changed = !revalidatePhotos || JSON.stringify(state.messages) !== JSON.stringify(result.items);
@@ -557,6 +601,8 @@ async function loadMessages(forceScroll = false, incremental = false, byItself =
     const reached = Number(state.cursor);
     afterPaint(() => realtimeTiming.covered(threadId, reached, 'render'));
   }
+  // Choosing the room counts as reading without the window's focus, a load by itself does not. Neither counts while the messages are out of sight.
+  notifications.read(result.last.thread,{force:forceScroll&&!byItself&&messagesShown()});renderThreads();
   if (added.length && cursor !== '0') await syncOpenEntry(threadId, result.last.thread, added, Number(cursor)).catch(() => {});
   if (!incremental || state.inspector) await loadActivity(threadId);
 }
@@ -1017,7 +1063,7 @@ window.addEventListener('hashchange',()=>{
  receivingPage.clearSecrets();
  const params=new URLSearchParams(location.hash.slice(1));
  if(params.has('access_key')||params.has('invite')||params.has('agent-invite')||params.has('owner-login')){
-  chatSync.stop();roomRetry.stop();$('#shell').hidden=true;$('#boot-state').hidden=false;
+  chatSync.stop();leaveRoom();composer.reset();photos.clear();$('#shell').hidden=true;$('#boot-state').hidden=false;
   void boot();
   return;
  }

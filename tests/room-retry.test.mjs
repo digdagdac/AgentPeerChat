@@ -5,14 +5,16 @@ import test from 'node:test';
 // app.js starts the whole app when it is loaded, so the function is taken out of its text.
 const app = await readFile('public/app.js', 'utf8');
 const source = /^function createRoomRetry\([\s\S]*?^\}/m.exec(app)?.[0];
-const createRoomRetry = source && new Function(`${source}; return createRoomRetry;`)();
+const passing = /^const passing = .*$/m.exec(app)?.[0], dates = /^function retryAfterSeconds\([\s\S]*?^\}/m.exec(app)?.[0];
+const createRoomRetry = source && new Function(`${source}; return createRoomRetry;`)(), retryAfterSeconds = dates && new Function(`${dates}; return retryAfterSeconds;`)();
 
-function setup({ answer = () => { throw Error('Failed to fetch'); } } = {}) {
-  let time = 0, id = 0; const timers = new Map(), asked = [], page = { hidden: false, online: true };
-  const retry = createRoomRetry({
-    load: async () => { asked.push(time / 1000); return answer(asked.length); }, available: () => !page.hidden && page.online,
+function setup({ answer = () => { throw Error('Failed to fetch'); }, random = () => 0.5 } = {}) {
+  let time = 0, id = 0; const timers = new Map(), asked = [], page = { hidden: false, online: true, wanted: true };
+  const made = createRoomRetry({
+    load: async () => { asked.push(time / 1000); return answer(asked.length); }, available: () => !page.hidden && page.online, random, passing: new Function(`${passing}; return passing;`)(),
     now: () => time, setTimer: (run, wait) => { timers.set(++id, { run, at: time + wait }); return id; }, clearTimer: key => timers.delete(key)
   });
+  const retry = { ...made, start: error => made.start(error, () => page.wanted) };
   const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
   const pass = async seconds => {
     const end = time + seconds * 1000;
@@ -23,9 +25,31 @@ function setup({ answer = () => { throw Error('Failed to fetch'); } } = {}) {
 }
 const lost = () => Error('Failed to fetch'), refused = (status, retryAfter) => Object.assign(Error('refused'), { status, retryAfter });
 
-test('room retry: waits 3, 6, 12, 24 and then 30 seconds, about 22 requests in ten minutes', async () => {
+test('room retry: waits 3, 6, 12, 24, then 30 seconds and after five minutes 120: 15 requests in ten minutes, 40 in an hour', async () => {
   const { retry, asked, pass, timers } = setup(); retry.start(lost()); await pass(600);
-  assert.deepEqual(asked.slice(0, 6), [3, 9, 21, 45, 75, 105]); assert.equal(asked.length, 22); assert.equal(timers.size, 1);
+  assert.deepEqual(asked, [3, 9, 21, 45, 75, 105, 135, 165, 195, 225, 255, 285, 315, 435, 555]); assert.equal(timers.size, 1);
+  await pass(3000); assert.equal(asked.length, 40);
+});
+test('room retry: every delay is up to a fifth shorter or longer', async () => {
+  for (const [value, share] of [[0, 0.8], [1, 1.2]]) {
+    const { retry, asked, pass } = setup({ random: () => value }); retry.start(lost()); await pass(60 * share);
+    assert.deepEqual(asked.map(at => Math.round(at / share)), [3, 9, 21, 45]);
+  }
+  // The pause that the server asked for only gets longer.
+  for (const [value, at] of [[0, 20], [1, 24]]) { const { retry, asked, pass } = setup({ random: () => value }); retry.start(refused(429, 20)); await pass(25); assert.equal(asked[0], at); }
+});
+test('Retry-After: seconds stay as they are, a date counts from the clock of the server, at most five minutes', () => {
+  const now = Date.parse('2026-12-25T00:00:00Z'), later = seconds => new Date(now + seconds * 1000).toUTCString(), read = (value, date = null) => retryAfterSeconds(value, date, now);
+  for (const [value, seconds] of [['60', 60], ['0', 0], ['7200', 7200], [null, 0]]) assert.equal(read(value), seconds, String(value));
+  assert.equal(read(later(20)), 20); assert.equal(read(later(-3600)), 0); assert.equal(read(later(0)), 0); assert.equal(read(later(86400 * 365)), 300);
+  // The clock of this device is an hour behind and an hour ahead.
+  for (const wrong of [3600, -3600]) assert.equal(read(later(wrong + 20), later(wrong)), 20);
+  assert.ok(Number.isNaN(read('soon')));
+});
+test('room retry: another person or another room ends it before the next request', async () => {
+  const { retry, asked, page, timers, pass, settle } = setup(); retry.start(lost()); await pass(4); page.wanted = false; await pass(600); assert.deepEqual(asked, [3]); assert.equal(timers.size, 0);
+  page.wanted = true; retry.start(lost()); page.wanted = false; retry.availabilityChanged(); await settle(); assert.equal(asked.length, 1);
+  retry.start(lost()); assert.equal(timers.size, 0);
 });
 test('room retry: ends with the first answer', async () => {
   const { retry, asked, pass, timers } = setup({ answer: n => { if (n < 3) throw lost(); } }); retry.start(lost()); await pass(600);
@@ -60,9 +84,4 @@ test('room retry: a request on its way gets no second one, and a stopped chain s
   // Another room: its own chain, and the late failure of the first one does not touch it.
   retry.start(lost()); await pass(3); const late = fail; retry.start(lost()); late(lost()); await settle(); assert.equal(timers.size, 1);
   retry.stop(); retry.availabilityChanged(); await pass(100); assert.equal(asked.length, 2); assert.equal(timers.size, 0);
-});
-test('app.js stops the chain on another room, on sign-out, on a new sign-in link and when the room has loaded', () => {
-  for (const place of [/function authMode\(mode\) \{\s*openRoom = null; roomRetry\.stop\(\);/, /openRoom = null; roomRetry\.stop\(\); workroom\.setTab/, /chatSync\.stop\(\);roomRetry\.stop\(\);/, /openRoom = threadId; roomRetry\.stop\(\);/]) assert.match(app, place);
-  // Loaded by itself, a room is not marked as read behind another page of the app.
-  assert.match(app, /force:forceScroll&&!byItself/);
 });
