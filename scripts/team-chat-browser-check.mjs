@@ -2,12 +2,13 @@
 //   node scripts/team-chat-browser-check.mjs <chromium|firefox|webkit> [outputDirectory]
 // TEAM_CHAT_ASSETS serves another copy of public/ (for a before/after run), TEAM_CHAT_OLD_ASSETS the
 // release that an already installed app starts from, TEAM_CHAT_EXECUTABLE a browser outside Playwright's cache.
-// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,press,mobile,unchanged,reopen. The mobile group uses an
+// TEAM_CHAT_GROUPS runs some of flow,background,sizes,fresh,release,mixed,press,mobile,unchanged,reopen. The mobile group uses an
 // Android profile in Chromium and an iPhone profile in WebKit. Firefox has no mobile emulation.
+// The mixed group starts from an installed TEAM_CHAT_OLD_ASSETS app and leaves it with one file of the other release.
 // The unchanged group compares desktop windows with TEAM_CHAT_OLD_ASSETS pixel by pixel.
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -32,13 +33,15 @@ let workerLog = ''; for (const stream of [worker.stdout, worker.stderr]) stream.
 const types = { js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', svg: 'image/svg+xml', html: 'text/html; charset=utf-8', png: 'image/png', webmanifest: 'application/manifest+json' };
 const gateways = [];
 async function origin() {
-const proxy = { assets: current, down: false, sockets: new Set(), prefix: {} };
+const proxy = { assets: current, down: false, sockets: new Set(), prefix: {}, from: {}, lose: {} };
 const gateway = http.createServer(async (request, response) => {
   if (proxy.down) { request.socket.destroy(); return; }
   const path = new URL(request.url, 'http://local').pathname;
   if (!path.startsWith('/api/')) {
     const name = path === '/' ? 'index.html' : path.slice(1), type = types[name.split('.').at(-1)];
-    if (type && !name.includes('..')) try { const file = await readFile(join(proxy.assets, name)), bytes = proxy.prefix[name] ? proxy.prefix[name] + file : file; response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=0, must-revalidate' }); response.end(bytes); return; } catch {}
+    // lose: '503', 'drop' (connection cut) or 'stall' (no answer at all). from: another release for one file.
+    const lost = proxy.lose[name]; if (lost) { proxy.lost = (proxy.lost ?? 0) + 1; if (lost === 'drop') request.socket.destroy(); else if (lost === '503') { response.writeHead(503); response.end(); } return; }
+    if (type && !name.includes('..')) try { const file = await readFile(join(proxy.from[name] ?? proxy.assets, name)), bytes = proxy.prefix[name] ? proxy.prefix[name] + file : file; response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'public, max-age=0, must-revalidate' }); response.end(bytes); return; } catch {}
     response.writeHead(404); response.end(); return;
   }
   const forward = http.request({ host: '127.0.0.1', port: upstream, path: request.url, method: request.method, headers: request.headers }, reply => { response.writeHead(reply.statusCode, reply.headers); reply.pipe(response); });
@@ -220,6 +223,41 @@ try {
       await app.reload(); await listed(app); await compare('installed app second open', app, still); await app.context().close();
     });
   };
+  // While a release goes out, the installed worker answers a lost request with the file it stored, so the page mixes two releases.
+  // Every changed file is once the only old one and once the only new one. A failing mix is repeated without a release, to tell an older limit from a new fault.
+  const mixed = async () => {
+    if (!previous) return;
+    const files = async (root, base = '') => (await Promise.all((await readdir(join(root, base), { withFileTypes: true })).map(entry => entry.isDirectory() ? files(root, base + entry.name + '/') : [base + entry.name]))).flat();
+    const bytes = (root, name) => readFile(join(root, name)).catch(() => null), listOf = async root => JSON.parse(/PWA_ASSETS=(\[.*?\])/.exec(await readFile(join(root, 'pwa-assets.js'), 'utf8'))[1]).map(path => path.slice(1));
+    const shell = new Set([...await listOf(previous), ...await listOf(current), 'sw.js', 'pwa-assets.js']), changed = [];
+    for (const name of new Set([...await files(previous), ...await files(current)])) { const [a, b] = [await bytes(previous, name), await bytes(current, name)]; if (shell.has(name) && !(a && b && a.equals(b))) changed.push(name); }
+    // A lost page itself never falls back to the stored one, except when the server does not answer in time.
+    const cases = changed.flatMap(name => [{ name, how: name === 'index.html' ? 'stall' : '503' }, { name, how: 'only new' }]); if (changed.includes('pwa.js')) cases.push({ name: 'pwa.js', how: 'drop' });
+    record('mixed files', changed.length > 0, { changed });
+    const device = phones[engine] && playwright.devices[phones[engine][0]];
+    // The older app loses a press when it redraws the list before the release. A click without a press leaves that fault out.
+    const choose = (page, title) => page.locator('.thread-item').filter({ hasText: title }).first().evaluate(node => node.click());
+    const attempt = async ({ name, how }, next) => {
+      const at = await origin(); at.assets = previous; const page = await signIn({ at, device }); try {
+        await listed(page); await choose(page, '합성 고정 방'); await page.waitForFunction(() => location.hash.startsWith('#thread='));
+        const controlled = await page.waitForFunction(() => navigator.serviceWorker?.controller, null, { timeout: 8000 }).then(() => true, () => false); await sleep(300); page.errors.length = 0;
+        if (how === 'only new') { if (next === current) at.from[name] = current; } else { at.assets = next; at.lose[name] = how; }
+        await page.reload({ timeout: 20000 }); await listed(page); const wanted = await messagesOf(still);
+        const arrived = n => page.waitForFunction(n => document.querySelectorAll('#message-list .message').length === n, n, { timeout: 6000 }).catch(() => {}); await arrived(wanted.length); await sleep(500);
+        // The older app does not always scroll to the newest message, so that is noted and not required here.
+        const good = seen => seen.list.length === titles.length && same(seen.ids, wanted) && seen.bodyShown && seen.visibleBubbles > 0;
+        // A new worker reloads the page once, so a bad look is repeated. Only a lasting state counts.
+        let seen = await view(page).catch(() => null), looks = 1; if (!seen || !good(seen)) { await sleep(4000); seen = await view(page); looks = 2; } const first = good(seen);
+        await page.screenshot({ path: join(out, `mixed ${name} ${how} ${next === current ? '' : 'same release'}`.trim().replace(/[^a-z0-9]+/gi, '-') + '.png') });
+        // Another room has to open as well.
+        if (first && device) await page.click('#chat-back'); if (first) { await choose(page, '합성 일반 방'); await arrived(1); } const other = await view(page);
+        const stored = how === 'only new' || name === 'sw.js' || name === 'pwa-assets.js' ? undefined : await page.evaluate(path => fetch(path).then(reply => reply.text()), '/' + name).then(async text => how === 'stall' || text === await readFile(join(previous, name), 'utf8'), () => false);
+        return { ok: controlled && first && other.bodyShown && other.ids.length === 1 && other.visibleBubbles > 0 && stored !== false && (how === 'only new' || at.lost > 0), controlled, looks, rooms: `${seen.list.length}/${titles.length}`, messages: `${seen.ids.length}/${wanted.length}`, visibleBubbles: seen.visibleBubbles, latestShown: seen.latestShown, other: first ? other.ids.length : 'not tried', ...(stored === undefined ? {} : { stored }), ...(page.errors.length ? { errors: [...new Set(page.errors)] } : {}) };
+      } finally { await page.context().close(); }
+    };
+    const queue = [...cases]; await Promise.all(Array.from({ length: 7 }, async () => { for (let item; (item = queue.shift());) await step(`mixed ${item.name} ${item.how}`, async () => {
+      const { ok, ...detail } = await attempt(item, current); if (!ok) detail.withoutRelease = await attempt(item, previous).catch(error => ({ ok: false, error: error.message.split('\n')[0] })); record(`mixed ${item.name} ${item.how}`, ok, detail); }); }));
+  };
   // Tells apart: the list is missing, the room did not open, the body is empty, or part of it is out of sight.
   const phoneView = page => page.evaluate(() => {
     const shown = node => !!node && node.getClientRects().length > 0, list = document.querySelector('#message-list');
@@ -359,7 +397,7 @@ try {
     for (const page of pages) await page.context().close();
   };
   const big = join(work, 'too-large.png'); await writeFile(big, ''); await truncate(big, 65 * 1024 * 1024);
-  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
+  const groups = { unchanged, flow, reopen, background, sizes, fresh, release, mixed, press, mobile }, only = process.env.TEAM_CHAT_GROUPS?.split(',') ?? Object.keys(groups);
   // Messages from the other groups would change the list between the two captures, so this comparison runs first and alone.
   if (only.includes('unchanged')) await groups.unchanged().catch(error => record('group', false, { error: error.message }));
   await Promise.all(only.filter(name => name !== 'unchanged').map(name => groups[name]().catch(error => record('group', false, { error: error.message }))));
