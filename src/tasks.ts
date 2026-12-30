@@ -956,7 +956,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       const rework = await guardedRework(env, task);
       return json({
         // Connectors give the model only the description, so the reviewer's note goes there too.
-        task: rework ? { ...safeTask, description: `${task.description}\n\n[REWORK attempt ${rework.attempt} of ${GUARDED_MAX_ATTEMPTS}]\nReviewer note: ${rework.review_note || '-'}\n\nPrevious submission:\n${rework.previous_summary}`.slice(0, ASSIGNMENT_TEXT_LIMIT) } : safeTask,
+        task: rework ? { ...safeTask, description: `${task.description}\n\n[REWORK attempt ${rework.attempt}]\nReviewer note: ${rework.review_note || '-'}\n\nPrevious submission:\n${rework.previous_summary}`.slice(0, ASSIGNMENT_TEXT_LIMIT) } : safeTask,
         assignment: assignmentRow ? decodeAssignment(assignmentRow) : null,
         handoffs,
         held,
@@ -1752,7 +1752,7 @@ function assignmentMessageText(task: Task, data: TaskEvent['data'], reviewerName
     }
   }
   lines.push(`[TASK ${task.id}] ${task.title}`, task.description, `workspace: ${task.workspace || '-'}`, `reviewer: ${reviewerName}`);
-  if (data.rework) lines.push(`[REWORK attempt ${task.attempt} of ${GUARDED_MAX_ATTEMPTS}] ${data.note || '-'}`);
+  if (data.rework) lines.push(`[REWORK attempt ${task.attempt}] ${data.note || '-'}`);
   if (data.include_last_report) {
     lines.push(`마지막 보고: ${task.last_report || '-'}`, '작업공간을 확인하고 이어서 진행하세요.');
   }

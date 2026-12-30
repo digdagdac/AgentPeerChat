@@ -294,6 +294,19 @@ test('guarded chain: FAIL twice stops with one owner message and no further wake
   assert.equal((await mail(task, '[REWORK STOPPED ')).length, 1);
 });
 
+test('guarded: the owner as reviewer is told once as well, and a long note still reaches the assignee', async () => {
+  const { say, create } = await fixture();
+  const description = 'd'.repeat(4000), note = 'n'.repeat(3900), asOwner = { actor: 'owner' };
+  const task = ok(await create(await say('Owner reviews'), { reviewer_id: ownerId, description }), 201).task;
+  const { saved } = await work(task, 's'.repeat(4000));
+  const again = ok(await review(saved, 'changes', note, asOwner)).task;
+  const second = await work(again, 'two');
+  assert.equal(second.payload.task.description.length, 8000);
+  assert.ok(second.payload.task.description.includes(note));
+  assert.equal(ok(await review(second.saved, 'changes', 'FAIL: again', asOwner)).task.status, 'failed');
+  assert.deepEqual((await mail(task, '[REWORK STOPPED ')).map(m => [m.sender_id, m.recipient_id]), [[ids.worker, ownerId]]);
+});
+
 test('plain grants and owner tasks keep the old behaviour', async () => {
   const { thread, say, create, policy } = await fixture({});
   const peer = await say('Peer request', {}, 'third');

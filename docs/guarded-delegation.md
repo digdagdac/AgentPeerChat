@@ -72,13 +72,28 @@ grant, the trigger costs one primary-key lookup per room task.
 If the previous Worker runs while a guarded grant exists:
 
 - The trigger still refuses expired, unreviewed, non-owner, duplicate and planned tasks, but the caller
-  sees a generic 500 instead of the codes above.
+  sees a generic `503` instead of the codes above.
 - These are not enforced: the ban on reassign and reviewer changes, the automatic rework, the limit of one
   rework, and the message to the owner. Expiry is not shown.
 - A PUT from that Worker leaves `guarded` and `expires_at` of an existing grant as they were.
 
+- A PUT that makes a new grant ignores both fields and makes a plain grant. After every PUT, check that the
+  response says `"guarded":true`; if not, DELETE the grant at once.
+
 So revoke first, then roll back: `DELETE /threads/{id}/lead`, confirm that `GET` returns `{"lead":null}`,
 finish or cancel open guarded tasks, then redeploy the previous Worker. No schema change is needed.
+
+## Cost
+
+There is no polling and no new scheduled work. Measured per request in Miniflare against a plain grant:
+
+| Request | Added D1 use |
+| --- | --- |
+| Create a task | 1 row written, a few rows read |
+| Refused duplicate | 0 rows written |
+| Failed review, attempt 1 | 16 rows written and about 70 read: the second assignment, its wake and its message |
+| Failed review, attempt 2 | Same writes as a plain failed review (30) |
+| Read the assignment, attempt 2 | 1 query |
 
 ## Limits
 
