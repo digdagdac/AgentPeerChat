@@ -7578,6 +7578,19 @@
                                       "manual_proxy_submit"
                                     ]
                                   }
+                                },
+                                "guarded": {
+                                  "type": "boolean"
+                                },
+                                "expires_at": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "format": "date-time"
+                                },
+                                "expired": {
+                                  "type": "boolean"
                                 }
                               },
                               "required": [
@@ -7633,7 +7646,7 @@
       },
       "put": {
         "summary": "Delegate a limited room Lead",
-        "description": "Owner only. The Lead must be an active member of a group room. The Lead can only create room tasks of the allowed kinds within the quota; it cannot change roles, delegation, machines, subscriptions or approve external effects.",
+        "description": "Owner only. The Lead must be an active member of a group room. The Lead can only create room tasks of the allowed kinds within the quota; it cannot change roles, delegation, machines, subscriptions or approve external effects. Replaces the whole grant. After expires_at the Lead can create nothing (403 delegation_expired). With guarded, each task needs a reviewer and its own non-reply owner message as source, plans and reassignment are refused, and a failed review allows one rework.",
         "operationId": "put__threads__id__lead",
         "x-roles": [
           "owner"
@@ -7715,6 +7728,19 @@
                                       "manual_proxy_submit"
                                     ]
                                   }
+                                },
+                                "guarded": {
+                                  "type": "boolean"
+                                },
+                                "expires_at": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "format": "date-time"
+                                },
+                                "expired": {
+                                  "type": "boolean"
                                 }
                               },
                               "required": [
@@ -7789,6 +7815,17 @@
                       "week"
                     ],
                     "default": "none"
+                  },
+                  "guarded": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "expires_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "date-time"
                   }
                 },
                 "required": [
@@ -7897,6 +7934,19 @@
                                       "manual_proxy_submit"
                                     ]
                                   }
+                                },
+                                "guarded": {
+                                  "type": "boolean"
+                                },
+                                "expires_at": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "format": "date-time"
+                                },
+                                "expired": {
+                                  "type": "boolean"
                                 }
                               },
                               "required": [
@@ -8372,7 +8422,7 @@
       },
       "post": {
         "summary": "Make a room task, optionally from a message",
-        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Owner or the room Lead. Assignee and reviewer default to the Build and Review roles. The Lead needs a delegated kind (403 kind_not_delegated) and remaining quota (429 delegation_quota_exhausted); the quota is charged atomically with the insert and once per idempotency key. source_message_id must be a message in the same room.",
+        "description": "Same actor and Idempotency-Key replay the original response with 200. A changed method, path, or body returns 409 idempotency_conflict. Optional expected_version rejects stale task writes with 409 version_conflict. Notifications use ordinary durable mailbox messages after the state batch commits. Owner or the room Lead. Assignee and reviewer default to the Build and Review roles. The Lead needs a delegated kind (403 kind_not_delegated) and remaining quota (429 delegation_quota_exhausted); the quota is charged atomically with the insert and once per idempotency key. source_message_id must be a message in the same room. A guarded grant also returns 403 guarded_source_not_owner, 409 guarded_source_used, 400 guarded_reviewer_required or 403 guarded_action_forbidden.",
         "operationId": "post__threads__id__tasks",
         "x-roles": [
           "owner",
@@ -8893,7 +8943,7 @@
     "/tasks/{id}/assignment": {
       "get": {
         "summary": "Fetch active execution assignment and confirmed handoffs without starting",
-        "description": "",
+        "description": "After a failed review of a guarded task, rework holds the reviewer note and task.description ends with it.",
         "operationId": "get__tasks__id__assignment",
         "x-roles": [
           "owner",
@@ -8930,6 +8980,36 @@
                       "items": {
                         "type": "object"
                       }
+                    },
+                    "rework": {
+                      "type": "object",
+                      "properties": {
+                        "attempt": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "previous_submission_id": {
+                          "type": "string",
+                          "maxLength": 80,
+                          "minLength": 1
+                        },
+                        "review_note": {
+                          "type": "string",
+                          "maxLength": 4000,
+                          "minLength": 0
+                        },
+                        "previous_summary": {
+                          "type": "string",
+                          "maxLength": 4000,
+                          "minLength": 1
+                        }
+                      },
+                      "required": [
+                        "attempt",
+                        "previous_submission_id",
+                        "review_note",
+                        "previous_summary"
+                      ]
                     }
                   },
                   "required": [
@@ -15390,6 +15470,13 @@
               "null"
             ],
             "maxLength": 40
+          },
+          "guarded": {
+            "enum": [
+              0,
+              1
+            ],
+            "description": "1 when made under a guarded Lead grant."
           }
         },
         "required": [

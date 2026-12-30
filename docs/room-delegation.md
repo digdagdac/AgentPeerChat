@@ -27,6 +27,9 @@ so concurrent requests can never overspend it (`429 delegation_quota_exhausted`)
 same Idempotency-Key is charged once. `reset_period` `day`/`week` resets the counter by
 compare-and-set; `none` never resets.
 
+Optional `expires_at` and `guarded` make a grant safe for unattended use: see
+[guarded-delegation.md](guarded-delegation.md).
+
 ## Build and Review roles
 
 `PUT /threads/{id}/roles` (owner only) sets `build` and `review` (`principal_id`, optional `model`).

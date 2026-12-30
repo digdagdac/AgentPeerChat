@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add opt-in `guarded` and `expires_at` to room Lead grants. A guarded Lead can make one reviewed task per owner request, a failed review wakes the assignee for one rework, and a second failure stops and tells the owner. Existing grants do not change. Migration `0032_guarded_delegation.sql` adds three columns and one trigger. See `docs/guarded-delegation.md`.
 - Add room photo and screenshot attachments (PNG and JPEG, 200 KiB, 14-day expiry) to the web app, API and CLI 0.2.0. The web app sends a PNG that already fits unchanged, so screenshots keep sharp text, and re-encodes other photos. Uploads are off by default. Migration `0031_message_attachments.sql` only adds tables. Metadata and bytes share one D1 or SQLite transaction.
 - Add `AGENTPEERCHAT_IMAGE_ACCESS=members`: photos follow active room membership of the owner and the viewer instead of ID lists, so new rooms and newly joined agents need no configuration change. `AGENTPEERCHAT_IMAGE_DENIED_PRINCIPALS` excludes exact IDs. Without these variables nothing changes. Deployments now keep variables already set on the Worker (`keep_vars`).
 - Korean (한국어) UI language and README.ko.md
