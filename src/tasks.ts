@@ -65,7 +65,7 @@ function expiry(value: unknown, timestamp: string) {
 }
 const scheduleColumns = ['id', 'text', 'every_hours', 'next_run_at', 'enabled', 'created_at'];
 const sqlJSON = (columns: string[], alias: string, arrays: string[] = []) => `json_object(${columns.map(c => `'${c}',${arrays.includes(c) ? `json(${alias}.${c})` : `${alias}.${c}`}`).join(',')})`;
-export const taskJSON = sqlJSON(taskColumns, 't', ['depends_on', 'result_urls']);
+export const taskJSON = sqlJSON([...taskColumns, 'guarded'], 't', ['depends_on', 'result_urls']);
 const goalJSON = sqlJSON(goalColumns, 'g');
 const approvalJSON = sqlJSON(approvalColumns, 'a');
 const scheduleJSON = sqlJSON(scheduleColumns, 's');
@@ -79,6 +79,28 @@ function identifier(value: unknown, prefix: string) {
 }
 function ownerOnly(p: Principal) { if (p.kind !== 'owner') fail(403, 'owner_only', 'Only the owner can do this.'); }
 function pKindIsOwner(p: Principal) { return p.kind === 'owner'; }
+// Guarded Lead grants (docs/guarded-delegation.md). The database trigger guarded_lead_task raises these names.
+const guardedErrors: Record<string, [number, string]> = {
+  delegation_expired: [403, 'The Lead\'s delegation has expired.'],
+  guarded_source_not_owner: [403, 'A guarded Lead can only make a task from an owner message in this room that is not a reply.'],
+  guarded_source_used: [409, 'This source message already has a task.'],
+  guarded_reviewer_required: [400, 'A guarded Lead must give every task a reviewer.'],
+  guarded_action_forbidden: [403, 'A guarded Lead can only create single tasks; it cannot plan, reassign or change a reviewer.']
+};
+function guardedFail(code: string): never { const [status, message] = guardedErrors[code]; fail(status, code, message); }
+const leadMayEdit = "rl.guarded=0 AND (rl.expires_at IS NULL OR rl.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))";
+function assertLeadMayEdit(m: Mutation, task: Task, lead: { guarded: number; expires_at: string | null }) {
+  if (lead.expires_at && Date.parse(lead.expires_at) <= Date.parse(m.timestamp)) guardedFail('delegation_expired');
+  if (lead.guarded || task.guarded) guardedFail('guarded_action_forbidden');
+}
+const GUARDED_MAX_ATTEMPTS = 2;   // The first run and one rework.
+const ASSIGNMENT_TEXT_LIMIT = 8000;   // Connectors cut the description here.
+async function guardedRework(env: Env, task: Task) {
+  if (!task.guarded || task.attempt < 2) return null;
+  const last = await env.DB.prepare("SELECT id,summary,review_note FROM task_submissions WHERE task_id=? AND review_status='changes_requested' ORDER BY created_at DESC,id DESC LIMIT 1")
+    .bind(task.id).first<{ id: string; summary: string; review_note: string | null }>();
+  return last && { attempt: task.attempt, previous_submission_id: last.id, review_note: last.review_note ?? '', previous_summary: last.summary };
+}
 export function optionalText(value: unknown, field: string, max: number): string | null {
   if (value == null) return null;
   if (typeof value !== 'string' || value.length > max) fail(400, 'invalid_field', `${field} must be a string of at most ${max} characters.`);
@@ -284,6 +306,8 @@ export class Mutation {
       const message = error instanceof Error ? error.message : '';
       if (message.includes('task_daily_cap')) fail(429, 'daily_cap', 'Daily task start limit reached.');
       if (message.includes('delegation_quota')) fail(429, 'delegation_quota_exhausted', 'The Lead’s assignment quota is used up.');
+      const guarded = Object.keys(guardedErrors).find(code => message.includes(code));
+      if (guarded) guardedFail(guarded);
       if (message.includes('task_paused')) fail(409, 'paused', 'Tasks are paused.');
       if (message.includes('approval_effect_leases')) fail(409, 'effect_already_started', 'An execution start lease was already granted for this approval.');
       if (message.includes('tasks.version') || message.includes('malformed JSON')) fail(409, 'version_conflict', 'The resource changed. Read it again before retrying.');
@@ -434,6 +458,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   let data: Record<string, unknown> = {};
   let recheckDependencies = false;
   let assignedData: Record<string, unknown> = {};
+  let reworkData: Record<string, unknown> | null = null;
   let extraEvents: { kind: TaskEventKind; text: string; data: Record<string, unknown> }[] = [];
   let proxyBy: string | null = null;
   let effectiveActorId = m.p.id;
@@ -631,14 +656,26 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         if (task.room_id === UNATTENDED_ROOM) {
           m.add("UPDATE unattended_plan_approvals SET invalidated_reason='review_rejected' WHERE goal_id=? AND invalidated_reason IS NULL", task.goal_id);
         }
-        task.status = 'in_progress';
-        task.attempt++;
-        task.active_submission_id = null;
         if (activeSubRow) {
           m.add("UPDATE task_submissions SET review_status='changes_requested',reviewed_by=?,reviewed_at=?,review_note=? WHERE id=?", m.p.id, m.timestamp, text, activeSubRow.id);
         }
+        if (task.guarded && task.attempt >= GUARDED_MAX_ATTEMPTS) {
+          task.status = 'failed';
+          data = { ...reviewMeta, rework_exhausted: true };
+          extraEvents.push({ kind: 'changes_requested', text, data: reviewMeta });
+          event = 'failed'; break;
+        }
+        // A guarded rework is offered and woken like a new task; otherwise the assignee keeps working.
+        task.status = task.guarded ? 'assigned' : 'in_progress';
+        if (task.guarded) {
+          task.started_at = null;
+          m.statements.push(...cancelTaskWakeStatements(m.env, task.id, 'changes_requested', m.timestamp));
+          reworkData = { rework: true, note: text };
+        }
+        task.attempt++;
+        task.active_submission_id = null;
         const gen = await nextAssignmentGeneration(m.env, task.id);
-        const opened = buildOpenAssignmentStatements(m.env, { taskId: task.id, assigneeId: task.assignee_id, generation: gen, attempt: task.attempt, state: 'leased', closeReason: 'changes_requested', nowIso: m.timestamp });
+        const opened = buildOpenAssignmentStatements(m.env, { taskId: task.id, assigneeId: task.assignee_id, generation: gen, attempt: task.attempt, state: task.guarded ? 'offered' : 'leased', closeReason: 'changes_requested', nowIso: m.timestamp });
         task.active_assignment_id = opened.assignmentId;
         m.statements.push(...opened.statements);
         data = { ...reviewMeta, next_attempt: task.attempt, next_assignment_id: opened.assignmentId };
@@ -668,8 +705,9 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       else if (task.room_id) {
         const leadMember = await m.env.DB.prepare('SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1').bind(task.room_id, m.p.id).first();
         if (!leadMember) fail(403, 'forbidden', 'The Lead must be an active member of this room.');
-        const roomLead = await m.env.DB.prepare('SELECT principal_id,allowed_task_kinds FROM room_leads WHERE thread_id=?').bind(task.room_id).first<{ principal_id: string; allowed_task_kinds: string }>();
+        const roomLead = await m.env.DB.prepare('SELECT principal_id,allowed_task_kinds,guarded,expires_at FROM room_leads WHERE thread_id=?').bind(task.room_id).first<{ principal_id: string; allowed_task_kinds: string; guarded: number; expires_at: string | null }>();
         if (!roomLead || roomLead.principal_id !== m.p.id) fail(403, 'forbidden', 'Only the owner or this room\'s Lead can reassign room tasks.');
+        assertLeadMayEdit(m, task, roomLead);
         const allowedKinds = JSON.parse(roomLead.allowed_task_kinds || '[]') as string[];
         if (!task.kind || !allowedKinds.includes(task.kind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
         leadReassignKind = task.kind;
@@ -692,7 +730,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
         if (newReviewer) m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, newReviewer);
         if (leadReassignKind) {
           m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, m.p.id);
-          m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=?)', task.room_id, m.p.id, leadReassignKind);
+          m.guard(`EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=? AND ${leadMayEdit})`, task.room_id, m.p.id, leadReassignKind);
           if (managedReassignment) {
             m.add(`UPDATE room_leads SET assignment_used=0,period_started_at=? WHERE thread_id=? AND principal_id=?
               AND reset_period<>'none' AND unixepoch(period_started_at)+CASE reset_period WHEN 'day' THEN 86400 ELSE 604800 END<=unixepoch(?)`,
@@ -747,8 +785,9 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       if (task.room_id && !pKindIsOwner(m.p)) {
         const leadMember = await m.env.DB.prepare('SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1').bind(task.room_id, m.p.id).first();
         if (!leadMember) fail(403, 'forbidden', 'The Lead must be an active member of this room.');
-        const roomLead = await m.env.DB.prepare('SELECT principal_id,allowed_task_kinds FROM room_leads WHERE thread_id=?').bind(task.room_id).first<{ principal_id: string; allowed_task_kinds: string }>();
+        const roomLead = await m.env.DB.prepare('SELECT principal_id,allowed_task_kinds,guarded,expires_at FROM room_leads WHERE thread_id=?').bind(task.room_id).first<{ principal_id: string; allowed_task_kinds: string; guarded: number; expires_at: string | null }>();
         if (!roomLead || roomLead.principal_id !== m.p.id) fail(403, 'forbidden', 'Only the owner or this room\'s Lead can change room reviewers.');
+        assertLeadMayEdit(m, task, roomLead);
         const allowedKinds = JSON.parse(roomLead.allowed_task_kinds || '[]') as string[];
         if (!task.kind || !allowedKinds.includes(task.kind)) fail(403, 'kind_not_delegated', 'This task kind is outside the Lead\'s delegation.');
         leadReviewerKind = task.kind;
@@ -765,7 +804,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
       }
       if (task.room_id && leadReviewerKind) {
         m.guard('EXISTS(SELECT 1 FROM thread_members tm JOIN principals pr ON pr.id=tm.principal_id WHERE tm.thread_id=? AND tm.principal_id=? AND pr.active=1)', task.room_id, m.p.id);
-        m.guard('EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=?)', task.room_id, m.p.id, leadReviewerKind);
+        m.guard(`EXISTS(SELECT 1 FROM room_leads rl, json_each(rl.allowed_task_kinds) k WHERE rl.thread_id=? AND rl.principal_id=? AND k.value=? AND ${leadMayEdit})`, task.room_id, m.p.id, leadReviewerKind);
       }
       if (newReviewer && newReviewer === task.assignee_id) fail(400, 'reviewer_conflict', 'Reviewer must differ from assignee.');
       if (newReviewer && task.status === 'in_review') {
@@ -786,6 +825,7 @@ async function taskAction(m: Mutation, task: Task, action: string, b: Record<str
   m.updateTask(task, oldVersion);
   for (const extra of extraEvents) m.event(extra.kind, task, task.goal_id, extra.text, extra.data);
   m.event(event, task, task.goal_id, text, data);
+  if (reworkData) m.event('assigned', task, task.goal_id, '', reworkData);
   if (recheckDependencies) {
     m.add(`UPDATE tasks AS t SET status=CASE WHEN NOT (${unattendedDependencyReady}) OR EXISTS(SELECT 1 FROM json_each(t.depends_on) d LEFT JOIN tasks dep ON dep.id=d.value WHERE dep.id IS NULL OR dep.status!='done' OR (dep.stage_approval_mode='owner_gate' AND NOT EXISTS(SELECT 1 FROM task_handoffs h WHERE h.from_task_id=dep.id AND h.to_task_id=t.id AND h.stage_approved_at IS NOT NULL))) THEN 'waiting' ELSE 'assigned' END WHERE t.id=?`, task.id);
     m.add("INSERT INTO task_events(task_id,goal_id,kind,actor_id,data,created_at) SELECT id,goal_id,'assigned',?,?,? FROM tasks WHERE id=? AND status='assigned'", m.p.id, JSON.stringify({ ...assignedData, mutation: m.marker }), m.timestamp, task.id);
@@ -913,12 +953,15 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
       const filteredTaskUrls = await filterAccessibleUrls(env, p, visible.result_urls);
       const safeTask = filteredTaskUrls.hiddenCount > 0 ? { ...visible, result_urls: filteredTaskUrls.urls } : visible;
       const unattended = held ? null : await unattendedAssignment(env, task, effectiveAsgId);
+      const rework = await guardedRework(env, task);
       return json({
-        task: safeTask,
+        // Connectors give the model only the description, so the reviewer's note goes there too.
+        task: rework ? { ...safeTask, description: `${task.description}\n\n[REWORK attempt ${rework.attempt} of ${GUARDED_MAX_ATTEMPTS}]\nReviewer note: ${rework.review_note || '-'}\n\nPrevious submission:\n${rework.previous_summary}`.slice(0, ASSIGNMENT_TEXT_LIMIT) } : safeTask,
         assignment: assignmentRow ? decodeAssignment(assignmentRow) : null,
         handoffs,
         held,
         ...(unattended ? { unattended } : {}),
+        ...(rework ? { rework } : {}),
         ...(holdReason ? { hold_reason: holdReason } : {}),
         ...(evalHandoffs.hidden_count > 0 ? { hidden_handoff_count: evalHandoffs.hidden_count } : {})
       });
@@ -1471,7 +1514,7 @@ export async function taskRoutes(request: Request, env: Env, path: string, p: Pr
   fail(404, 'not_found', 'Task endpoint not found.');
 }
 
-function dateTime(value: unknown, field = 'first_run_at') {
+export function dateTime(value: unknown, field = 'first_run_at') {
   const text = str(value, field, 40), parsed = Date.parse(text);
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(text) || !Number.isFinite(parsed)) fail(400, 'invalid_field', `${field} must be an ISO date-time.`);
   const calendarDay = new Date(`${text.slice(0, 10)}T00:00:00.000Z`);
@@ -1709,6 +1752,7 @@ function assignmentMessageText(task: Task, data: TaskEvent['data'], reviewerName
     }
   }
   lines.push(`[TASK ${task.id}] ${task.title}`, task.description, `workspace: ${task.workspace || '-'}`, `reviewer: ${reviewerName}`);
+  if (data.rework) lines.push(`[REWORK attempt ${task.attempt} of ${GUARDED_MAX_ATTEMPTS}] ${data.note || '-'}`);
   if (data.include_last_report) {
     lines.push(`마지막 보고: ${task.last_report || '-'}`, '작업공간을 확인하고 이어서 진행하세요.');
   }
@@ -1800,9 +1844,13 @@ async function notifyMutation(env: Env, ctx: ExecutionContext | undefined, origi
       if (!event.data.push) continue;
       title = '가용성';
     }
-    if (event.kind === 'changes_requested' && task) await send(event.actor_id, task.assignee_id, `[CHANGES ${task.id}] ${event.body}`);
+    // A guarded review is reported by its rework assignment or by the stop message below.
+    if (event.kind === 'changes_requested' && task && !task.guarded) await send(event.actor_id, task.assignee_id, `[CHANGES ${task.id}] ${event.body}`);
     if ((event.kind === 'approved' || event.kind === 'rejected') && task) await send(owner.id, task.assignee_id, `[${event.kind === 'approved' ? 'APPROVED' : 'REJECTED'} ${event.data.approval_id} ${task.id}] ${event.body}`);
-    if (event.kind === 'failed' && task) { await send(task.assignee_id, goal?.pm_id ?? config.pm_id, `[FAILED ${task.id}] ${event.body}`); title = '실패'; }
+    if (event.kind === 'failed' && task && event.data.rework_exhausted) {
+      // One message, which also pushes; no PM mail and no second push.
+      await send(event.actor_id === owner.id ? task.assignee_id : event.actor_id, owner.id, `[REWORK STOPPED ${task.id}] ${task.title}\n재작업까지 검토를 통과하지 못해 중단했습니다. 추가 작업은 시작되지 않습니다.\n검토 의견: ${event.body || '-'}`);
+    } else if (event.kind === 'failed' && task) { await send(task.assignee_id, goal?.pm_id ?? config.pm_id, `[FAILED ${task.id}] ${event.body}`); title = '실패'; }
     if (event.kind === 'cancelled' && task) await send(owner.id, task.assignee_id, `[CANCELLED ${task.id}]`);
     if (event.kind === 'goal_planned') title = '계획됨';
     if (event.kind === 'done') title = '완료';

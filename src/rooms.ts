@@ -1,6 +1,6 @@
 import type { Env, Principal } from './types';
 import { body, fail, str } from './security';
-import { Mutation, approvalCard, createTasks, decodeTask, directTaskThread, goalColumns, goalResult, optionalText, redactResponse, redactTaskSources, scope, taskJSON, taskResult, type TaskRow } from './tasks';
+import { Mutation, approvalCard, createTasks, dateTime, decodeTask, directTaskThread, goalColumns, goalResult, optionalText, redactResponse, redactTaskSources, scope, taskJSON, taskResult, type TaskRow } from './tasks';
 import { computeParallelProgress, decodeAssignment, decodeHandoff, decodeSubmission, evaluateTaskHandoffsAccess, filterAccessibleUrls, sanitizeEventEvidenceUrls } from './workroom-domain';
 import { effectiveAvailabilityState, type AvailabilityEntry } from './task-fallback';
 import type { Approval, ApprovalEffectLease, Goal, StaleAttemptAudit, Task, TaskAssignment, TaskEvent, TaskHandoff, TaskSubmission } from './types';
@@ -18,7 +18,7 @@ import { unattendedApproval } from './unattended-handoff';
 export const FORBIDDEN_LEAD_ACTIONS = ['change_roles', 'change_delegation', 'register_machine', 'change_subscription', 'approve_external_effect', 'manual_proxy_submit'] as const;
 const periods = new Set(['none', 'day', 'week']);
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
-interface LeadRow { thread_id: string; principal_id: string; allowed_task_kinds: string; assignment_limit: number; assignment_used: number; reset_period: 'none' | 'day' | 'week'; period_started_at: string; updated_by: string; updated_at: string }
+interface LeadRow { thread_id: string; principal_id: string; allowed_task_kinds: string; assignment_limit: number; assignment_used: number; reset_period: 'none' | 'day' | 'week'; period_started_at: string; updated_by: string; updated_at: string; guarded: number; expires_at: string | null }
 interface RoleRow { thread_id: string; role: 'build' | 'review'; principal_id: string; model: string | null; updated_by: string; updated_at: string }
 
 function resetsAt(lead: LeadRow): string | null {
@@ -34,7 +34,8 @@ export function delegatedPolicy(lead: LeadRow, nowMs = Date.now()) {
   const nextReset = due(lead, nowMs) ? new Date(nowMs + (lead.reset_period === 'day' ? 1 : 7) * 86_400_000).toISOString() : resetsAt(lead);
   return { allowed_task_kinds: JSON.parse(lead.allowed_task_kinds) as string[],
     assignment_quota: { limit: lead.assignment_limit, remaining: Math.max(0, lead.assignment_limit - used), resets_at: nextReset },
-    forbidden_actions: [...FORBIDDEN_LEAD_ACTIONS] };
+    forbidden_actions: [...FORBIDDEN_LEAD_ACTIONS],
+    ...(lead.guarded || lead.expires_at ? { guarded: !!lead.guarded, expires_at: lead.expires_at, expired: !!lead.expires_at && Date.parse(lead.expires_at) <= nowMs } : {}) };
 }
 
 async function room(env: Env, p: Principal, threadId: string) {
@@ -85,12 +86,17 @@ export async function roomRoutes(request: Request, env: Env, path: string, p: Pr
     if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0 || limit > 10000) fail(400, 'invalid_field', 'assignment_limit must be an integer from 0 to 10000.');
     const period = b.reset_period === undefined ? 'none' : str(b.reset_period, 'reset_period', 10);
     if (!periods.has(period)) fail(400, 'invalid_field', 'reset_period must be none, day or week.');
+    if (b.guarded !== undefined && typeof b.guarded !== 'boolean') fail(400, 'invalid_field', 'guarded must be a boolean.');
+    const guarded = b.guarded ? 1 : 0, expiresAt = b.expires_at == null ? null : dateTime(b.expires_at, 'expires_at');
+    if (expiresAt && Date.parse(expiresAt) <= nowMs) fail(400, 'invalid_field', 'expires_at must be in the future.');
+    // The owner's own tasks are never limited, so such a grant would only look safe.
+    if ((guarded || expiresAt) && principalId === p.id) fail(400, 'invalid_lead', 'A guarded or expiring grant must go to another member.');
     const sameLead = current?.principal_id === principalId && current.reset_period === period;
     const used = sameLead ? Math.min(current!.assignment_used, limit) : 0, started = sameLead ? current!.period_started_at : new Date(nowMs).toISOString();
-    await env.DB.prepare(`INSERT INTO room_leads(thread_id,principal_id,allowed_task_kinds,assignment_limit,assignment_used,reset_period,period_started_at,updated_by,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET principal_id=excluded.principal_id,allowed_task_kinds=excluded.allowed_task_kinds,
+    await env.DB.prepare(`INSERT INTO room_leads(thread_id,principal_id,allowed_task_kinds,assignment_limit,assignment_used,reset_period,period_started_at,updated_by,updated_at,guarded,expires_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET principal_id=excluded.principal_id,allowed_task_kinds=excluded.allowed_task_kinds,
       assignment_limit=excluded.assignment_limit,assignment_used=excluded.assignment_used,reset_period=excluded.reset_period,period_started_at=excluded.period_started_at,
-      updated_by=excluded.updated_by,updated_at=excluded.updated_at`).bind(threadId, principalId, JSON.stringify(kinds), limit, used, period, started, p.id, new Date(nowMs).toISOString()).run();
+      updated_by=excluded.updated_by,updated_at=excluded.updated_at,guarded=excluded.guarded,expires_at=excluded.expires_at`).bind(threadId, principalId, JSON.stringify(kinds), limit, used, period, started, p.id, new Date(nowMs).toISOString(), guarded, expiresAt).run();
     const saved = (await lead(env, threadId))!;
     return json({ lead: { principal_id: saved.principal_id, delegated_policy: delegatedPolicy(saved, nowMs), updated_at: saved.updated_at } });
   }

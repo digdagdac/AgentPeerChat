@@ -84,6 +84,8 @@ export interface Task {
   // Workroom recovery (migration 0025).
   stage_approval_mode?: StageApprovalMode; active_assignment_id?: string | null;
   active_submission_id?: string | null; inspection_status?: InspectionStatus | null;
+  // Made under a guarded Lead grant (migration 0032). Only the database trigger sets it.
+  guarded?: number;
 }
 export interface TaskAssignment {
   id: string; task_id: string; assignee_id: string; generation: number; attempt: number;
